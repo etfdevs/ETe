@@ -1497,70 +1497,111 @@ void Sys_SetClipboardText( const char *text )
 #ifndef DEDICATED
 // Structure to hold the copied bitmap in memory
 typedef struct {
-    void *data;
-    size_t length;
+	byte *data;
+	size_t length;
 } ClipboardData;
 
 // 1. Callback to provide data to the OS when another app pastes
-static const void * SDLCALL ProvideClipboardData(void *userdata, const char *mime_type, size_t *size) {
-    ClipboardData *ctx = (ClipboardData *)userdata;
-    
-    // Check if the requested format is our advertised BMP format
-    if (ctx && SDL_strcmp(mime_type, "image/bmp") == 0) {
-        *size = ctx->length;
-        return ctx->data;
-    }
-    
-    *size = 0;
-    return NULL;
+static const void * SDLCALL ProvideClipboardData( void *userdata, const char *mime_type, size_t *size )
+{
+	ClipboardData *ctx = (ClipboardData *)userdata;
+
+	if ( !ctx || !size ) {
+		return NULL;
+	}
+
+	*size = 0;
+
+	// mime_type is NULL when the clipboard is cleared or new data is set
+	if ( mime_type && SDL_strcmp( mime_type, "image/bmp" ) == 0 ) {
+		*size = ctx->length;
+		return ctx->data;
+	}
+
+	return NULL;
 }
 
 // 2. Callback to free the memory when the clipboard is cleared or overwritten
-static void SDLCALL CleanupClipboardData(void *userdata) {
-    ClipboardData *ctx = (ClipboardData *)userdata;
-    if (ctx) {
-        if (ctx->data) {
-            SDL_free(ctx->data);
-        }
-        SDL_free(ctx);
-    }
+static void SDLCALL CleanupClipboardData( void *userdata )
+{
+	ClipboardData *ctx = (ClipboardData *)userdata;
+
+	if ( ctx ) {
+		SDL_free( ctx->data );
+		SDL_free( ctx );
+	}
 }
 #endif
 
 /*
 ===============
 Sys_SetClipboardBitmap
-
-todo use SDL_SetClipboardData
 ===============
 */
 void Sys_SetClipboardBitmap( const byte *bitmap, int length )
 {
 #ifndef DEDICATED
 	// SDL3 identifies clipboard types via standard MIME types
-	ClipboardData *ctx = NULL;
 	const char *mime_types[] = { "image/bmp" };
-	if (!bitmap || length <= 0) {
-        return;
-    }
+	const size_t file_header_size = 14; // BITMAPFILEHEADER
+	const size_t info_header_size = 40; // BITMAPINFOHEADER
+	ClipboardData *ctx;
+	qboolean has_file_header;
+	size_t data_offset;
 
-    // Allocate our tracking structure
-    ctx = (ClipboardData *)SDL_malloc(sizeof(ClipboardData));
-    if (!ctx) return;
+	if ( !bitmap || length <= 0 ) {
+		return;
+	}
 
-    // Allocate and copy the actual bitmap data so it lives beyond this function
-    ctx->length = (size_t)length;
-    ctx->data = SDL_malloc(ctx->length);
-    if (!ctx->data) {
-        SDL_free(ctx);
-        return;
-    }
-    SDL_memcpy(ctx->data, bitmap, ctx->length);
+	// SDL serves "image/bmp" as a complete BMP file, but the renderers pass a
+	// raw DIB starting at BITMAPINFOHEADER, as expected by CF_DIB on Win32.
+	has_file_header = ( length >= (int)file_header_size && bitmap[0] == 'B' && bitmap[1] == 'M' );
+	data_offset = has_file_header ? 0 : file_header_size;
 
-    // Offer the data to the OS via SDL3
-    if (!SDL_SetClipboardData(ProvideClipboardData, CleanupClipboardData, ctx, mime_types, 1)) {
-        // If initialization fails, clean up the allocated memory immediately
-        CleanupClipboardData(ctx);
-    }
+	// Allocate our tracking structure
+	ctx = (ClipboardData *)SDL_malloc( sizeof( *ctx ) );
+	if ( !ctx ) {
+		return;
+	}
+
+	// Allocate and copy the actual bitmap data so it lives beyond this function
+	ctx->length = (size_t)length + data_offset;
+	ctx->data = (byte *)SDL_malloc( ctx->length );
+	if ( !ctx->data ) {
+		SDL_free( ctx );
+		return;
+	}
+
+	if ( data_offset ) {
+		byte *bmp = ctx->data;
+		const size_t pixel_offset = file_header_size + info_header_size;
+
+		// build the missing BITMAPFILEHEADER in front of the DIB
+		bmp[0] = 'B';
+		bmp[1] = 'M';
+		bmp[2] = (byte)( ctx->length >> 0 );
+		bmp[3] = (byte)( ctx->length >> 8 );
+		bmp[4] = (byte)( ctx->length >> 16 );
+		bmp[5] = (byte)( ctx->length >> 24 );
+		bmp[6] = 0; // reserved
+		bmp[7] = 0;
+		bmp[8] = 0;
+		bmp[9] = 0;
+		bmp[10] = (byte)( pixel_offset >> 0 );
+		bmp[11] = (byte)( pixel_offset >> 8 );
+		bmp[12] = (byte)( pixel_offset >> 16 );
+		bmp[13] = (byte)( pixel_offset >> 24 );
+		SDL_memcpy( bmp + file_header_size, bitmap, (size_t)length );
+	} else {
+		SDL_memcpy( ctx->data, bitmap, (size_t)length );
+	}
+
+	// Offer the data to the OS via SDL3
+	if ( !SDL_SetClipboardData( ProvideClipboardData, CleanupClipboardData, ctx, mime_types, 1 ) ) {
+		// SDL keeps the callback and userdata registered when setting the
+		// data fails, so release them through SDL instead of freeing ctx here;
+		// otherwise the cleanup callback would free it a second time later
+		SDL_ClearClipboardData();
+	}
 #endif
 }
