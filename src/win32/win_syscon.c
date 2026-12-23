@@ -1159,6 +1159,10 @@ void Sys_SetErrorText( const char *buf )
 void HandleConsoleEvents( void ) {
 	MSG msg;
 
+	if ( !s_wcd.hWnd ) {
+		return;
+	}
+
 	// pump the message loop
 	while ( PeekMessage( &msg, s_wcd.hWnd, 0, 0, PM_NOREMOVE ) ) {
 		if ( GetMessage( &msg, s_wcd.hWnd, 0, 0 ) <= 0 ) {

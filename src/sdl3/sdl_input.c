@@ -787,6 +787,41 @@ static qboolean KeyToAxisAndSign(int keynum, int *outAxis, int *outSign)
 
 /*
 ===============
+IN_GamepadButtonToKey
+
+Map an SDL gamepad button to an engine key; return 0 for buttons without
+a corresponding engine key (GUIDE, MISC2..MISC6).
+===============
+*/
+static int IN_GamepadButtonToKey( int button )
+{
+	switch ( button ) {
+		case SDL_GAMEPAD_BUTTON_SOUTH:          return K_PAD0_A;
+		case SDL_GAMEPAD_BUTTON_EAST:           return K_PAD0_B;
+		case SDL_GAMEPAD_BUTTON_WEST:           return K_PAD0_X;
+		case SDL_GAMEPAD_BUTTON_NORTH:          return K_PAD0_Y;
+		case SDL_GAMEPAD_BUTTON_BACK:           return K_PAD0_BACK;
+		case SDL_GAMEPAD_BUTTON_START:          return K_PAD0_START;
+		case SDL_GAMEPAD_BUTTON_LEFT_STICK:     return K_PAD0_LEFTSTICK_CLICK;
+		case SDL_GAMEPAD_BUTTON_RIGHT_STICK:    return K_PAD0_RIGHTSTICK_CLICK;
+		case SDL_GAMEPAD_BUTTON_LEFT_SHOULDER:  return K_PAD0_LEFTSHOULDER;
+		case SDL_GAMEPAD_BUTTON_RIGHT_SHOULDER: return K_PAD0_RIGHTSHOULDER;
+		case SDL_GAMEPAD_BUTTON_DPAD_UP:        return K_PAD0_DPAD_UP;
+		case SDL_GAMEPAD_BUTTON_DPAD_DOWN:      return K_PAD0_DPAD_DOWN;
+		case SDL_GAMEPAD_BUTTON_DPAD_LEFT:      return K_PAD0_DPAD_LEFT;
+		case SDL_GAMEPAD_BUTTON_DPAD_RIGHT:     return K_PAD0_DPAD_RIGHT;
+		case SDL_GAMEPAD_BUTTON_MISC1:          return K_PAD0_MISC1;
+		case SDL_GAMEPAD_BUTTON_RIGHT_PADDLE1:  return K_PAD0_PADDLE1;
+		case SDL_GAMEPAD_BUTTON_LEFT_PADDLE1:   return K_PAD0_PADDLE2;
+		case SDL_GAMEPAD_BUTTON_RIGHT_PADDLE2:  return K_PAD0_PADDLE3;
+		case SDL_GAMEPAD_BUTTON_LEFT_PADDLE2:   return K_PAD0_PADDLE4;
+		case SDL_GAMEPAD_BUTTON_TOUCHPAD:       return K_PAD0_TOUCHPAD;
+		default:                                return 0;
+	}
+}
+
+/*
+===============
 IN_GamepadMove
 ===============
 */
@@ -808,13 +843,13 @@ static void IN_GamepadMove( void )
 	// check buttons
 	for (i = 0; i < SDL_GAMEPAD_BUTTON_COUNT; i++)
 	{
-		qboolean pressed = SDL_GetGamepadButton(gamepad, SDL_GAMEPAD_BUTTON_SOUTH + i);
-		if ( i == SDL_GAMEPAD_BUTTON_GUIDE )
-			continue;
+		SDL_GamepadButton button = (SDL_GamepadButton)(SDL_GAMEPAD_BUTTON_SOUTH + i);
+		qboolean pressed = SDL_GetGamepadButton(gamepad, button);
 		if (pressed != stick_state.buttons[i])
 		{
+			int key = IN_GamepadButtonToKey( button );
 			if ( uiConvert ) {
-				switch( i ) {
+				switch( button ) {
 					case SDL_GAMEPAD_BUTTON_SOUTH:
 						Com_QueueEvent(in_eventTime, SE_KEY, K_MOUSE1, pressed, 0, NULL);
 						break;
@@ -835,22 +870,14 @@ static void IN_GamepadMove( void )
 						Com_QueueEvent(in_eventTime, SE_KEY, K_RIGHTARROW, pressed, 0, NULL);
 						break;
 					default:
-						if ( i >= SDL_GAMEPAD_BUTTON_MISC1 ) {
-							Com_QueueEvent(in_eventTime, SE_KEY, K_PAD0_MISC1 + i - SDL_GAMEPAD_BUTTON_MISC1, pressed, 0, NULL);
-						}
-						else {
-							Com_QueueEvent(in_eventTime, SE_KEY, K_PAD0_A + i, pressed, 0, NULL);
+						if ( key ) {
+							Com_QueueEvent(in_eventTime, SE_KEY, key, pressed, 0, NULL);
 						}
 						break;
 				}
 			}
-			else {
-				if ( i >= SDL_GAMEPAD_BUTTON_MISC1 ) {
-					Com_QueueEvent(in_eventTime, SE_KEY, K_PAD0_MISC1 + i - SDL_GAMEPAD_BUTTON_MISC1, pressed, 0, NULL);
-			}
-			else {
-					Com_QueueEvent(in_eventTime, SE_KEY, K_PAD0_A + i, pressed, 0, NULL);
-				}
+			else if ( key ) {
+				Com_QueueEvent(in_eventTime, SE_KEY, key, pressed, 0, NULL);
 			}
 			stick_state.buttons[i] = pressed;
 		}
@@ -1479,6 +1506,8 @@ void HandleEvents( void )
 			case SDL_EVENT_WINDOW_SHOWN:
 			case SDL_EVENT_WINDOW_RESTORED:
 			case SDL_EVENT_WINDOW_MAXIMIZED:
+			case SDL_EVENT_WINDOW_OCCLUDED:
+			case SDL_EVENT_WINDOW_EXPOSED:
 			case SDL_EVENT_WINDOW_FOCUS_LOST:
 			case SDL_EVENT_WINDOW_FOCUS_GAINED:
 			case SDL_EVENT_WINDOW_MOUSE_ENTER:

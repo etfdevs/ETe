@@ -26,7 +26,7 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 #include "../client/snd_local.h"
 #include "../client/client.h"
 
-qboolean snd_inited = qfalse;
+static SDL_AtomicInt snd_inited;
 
 extern cvar_t *s_khz;
 extern cvar_t *s_device;
@@ -37,7 +37,7 @@ static cvar_t *s_sdlMixSamps;
 static cvar_t *s_sdlLevelSamps;
 
 /* The audio callback. All the magic happens here. */
-static int dmapos = 0;
+static SDL_AtomicInt dmapos;
 static int dmasize = 0;
 
 static SDL_AudioStream *sdlPlaybackStream = NULL;
@@ -49,46 +49,87 @@ static SDL_AudioStream *sdlCaptureStream = NULL;
 static cvar_t *s_sdlCapture;
 #endif
 
+/*
+===============
+SNDDMA_QueueSilence
+===============
+*/
+static void SNDDMA_QueueSilence( SDL_AudioStream *stream, int len )
+{
+	Uint8 silence[4096];
+
+	SDL_memset( silence, 0, sizeof( silence ) );
+
+	while ( len > 0 )
+	{
+		int chunk = len;
+
+		if ( chunk > (int) sizeof( silence ) )
+			chunk = sizeof( silence );
+
+		if ( !SDL_PutAudioStreamData( stream, silence, chunk ) )
+			return;
+
+		len -= chunk;
+	}
+}
+
 
 /*
 ===============
 SNDDMA_AudioCallback
 ===============
 */
-static void SNDDMA_AudioCallback(void *userdata, SDL_AudioStream *stream, int /*len*/additional_amount, int total_amount)
+static void SDLCALL SNDDMA_AudioCallback(void *userdata, SDL_AudioStream *stream, int additional_amount, int total_amount)
 {
-	int pos = (dmapos * (dma.samplebits/8));
-	if (pos >= dmasize)
-		dmapos = pos = 0;
+	int bytesPerSample;
+	int bytesPerFrame;
+	int samplePos;
 
-	if (!snd_inited)  /* shouldn't happen, but just in case... */
-	{
-		//memset(stream, '\0', len);
+	(void)userdata;
+	(void)total_amount;
+
+	if ( additional_amount <= 0 ) {
 		return;
 	}
-	else
-	{
-		int tobufend = dmasize - pos;  /* bytes to buffer's end. */
-		int len1 = additional_amount;
-		int len2 = 0;
 
-		if (len1 > tobufend)
-		{
-			len1 = tobufend;
-			len2 = additional_amount - len1;
+	bytesPerSample = dma.samplebits / 8;
+	bytesPerFrame = bytesPerSample * (int)dma.channels;
+
+	if ( !SDL_GetAtomicInt( &snd_inited ) || !dma.buffer ||
+		bytesPerSample <= 0 || bytesPerFrame <= 0 || dmasize <= 0 || dma.samples <= 0 ) {
+		SNDDMA_QueueSilence( stream, additional_amount );
+		return;
+	}
+
+	samplePos = SDL_GetAtomicInt( &dmapos );
+	if ( samplePos < 0 || samplePos >= dma.samples ) {
+		samplePos = 0;
+	}
+
+	while ( additional_amount > 0 ) {
+		int pos = samplePos * bytesPerSample;
+		int chunk = dmasize - pos;
+
+		if ( chunk > additional_amount ) {
+			chunk = additional_amount;
 		}
-		SDL_PutAudioStreamData(stream, dma.buffer + pos, len1);
-		if (len2 <= 0)
-			dmapos += (len1 / (dma.samplebits/8));
-		else  /* wraparound? */
-		{
-			SDL_PutAudioStreamData(stream, dma.buffer, len2);
-			dmapos = (len2 / (dma.samplebits/8));
+		if ( chunk <= 0 ) {
+			samplePos = 0;
+			continue;
+		}
+		if ( !SDL_PutAudioStreamData( stream, dma.buffer + pos, chunk ) ) {
+			break;
+		}
+
+		additional_amount -= chunk;
+		samplePos += chunk / bytesPerSample;
+		if ( samplePos >= dma.samples ) {
+			samplePos = 0;
 		}
 	}
 
-	if (dmapos >= dmasize)
-		dmapos = 0;
+	SDL_SetAtomicInt( &dmapos, samplePos );
 }
 
 static const struct
@@ -152,7 +193,8 @@ static void SND_DeviceList(void)
 		for (i = 0; i < num_playbacks; i++)
 		{
 			SDL_AudioDeviceID instance = playbacks[i];
-			Com_Printf("  Audio device %u: %s\n", instance, SDL_GetAudioDeviceName(instance));
+			const char *name = SDL_GetAudioDeviceName(instance);
+			Com_Printf("  Audio device %d: %s (ID %u)\n", i + 1, name ? name : "[unknown device]", (unsigned)instance);
 		}
 		SDL_free( playbacks );
 	}
@@ -225,13 +267,15 @@ qboolean SNDDMA_Init( void )
 	SDL_AudioDeviceID devid = SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK;
 	int tmp, samples;
 
-	if ( snd_inited )
+	if ( SDL_GetAtomicInt( &snd_inited ) )
 		return qtrue;
 
 	s_sdlDevSamps = Cvar_Get( "s_sdlDevSamps", "0", CVAR_ARCHIVE_ND | CVAR_LATCH );
 	Cvar_SetDescription( s_sdlDevSamps, "Number of audio samples to provide to the SDL audio output device. When set to 0 it picks a value based on s_khz" );
+	Cvar_CheckRange( s_sdlDevSamps, "0", "65536", CV_INTEGER );
 	s_sdlMixSamps = Cvar_Get( "s_sdlMixSamps", "0", CVAR_ARCHIVE_ND | CVAR_LATCH );
 	Cvar_SetDescription( s_sdlMixSamps, "Number of audio samples for Enemy Territory's audio mixer when using SDL audio output" );
+	Cvar_CheckRange( s_sdlMixSamps, "0", "1048576", CV_INTEGER );
 	s_sdlLevelSamps = Cvar_Get( "s_sdlLevelSamps", "0", CVAR_ARCHIVE_ND | CVAR_LATCH );
 	Cvar_CheckRange( s_sdlLevelSamps, "0", "2", CV_INTEGER );
 
@@ -286,9 +330,13 @@ qboolean SNDDMA_Init( void )
 
 		if ( playbacks ) {
 			if ( Q_isanumber( s_device->string ) && Q_isintegral( s_device->value ) ) {
-				if ( s_device->integer > 0 && s_device->integer < num_playbacks ) {
-					devid = (SDL_AudioDeviceID)s_device->integer;
-					Com_Printf( "Acquiring audio device %u: %s\n", devid, SDL_GetAudioDeviceName( devid ) );
+				const int index = s_device->integer - 1;
+				if ( index >= 0 && index < num_playbacks ) {
+					const char *name;
+					devid = playbacks[index];
+					name = SDL_GetAudioDeviceName( devid );
+					Com_Printf( "Acquiring audio device %i (%u): %s\n",
+						s_device->integer, (unsigned)devid, name ? name : "[unknown device]" );
 				}
 				else {
 					Com_Printf( "SDL audio device out of range: %i\n", s_device->integer );
@@ -317,6 +365,7 @@ qboolean SNDDMA_Init( void )
 	if ( sdlPlaybackStream == NULL )
 	{
 		Com_Printf( "SDL_OpenAudioDeviceStream() failed: %s\n", SDL_GetError() );
+		Cmd_RemoveCommand( "s_devlist" );
 		SDL_QuitSubSystem( SDL_INIT_AUDIO );
 		return qfalse;
 	}
@@ -334,12 +383,18 @@ qboolean SNDDMA_Init( void )
 	if ( !tmp )
 		tmp = (samples * spec.channels) * 10;
 
+	if ( tmp <= 0 ) {
+		Com_Printf( "SNDDMA_Init: invalid audio buffer size\n" );
+		SNDDMA_Shutdown();
+		return qfalse;
+	}
+
 	// samples must be divisible by number of channels
 	tmp -= tmp % spec.channels;
 	// round up to next power of 2
 	tmp = log2pad( tmp, 1 );
 
-	dmapos = 0;
+	SDL_SetAtomicInt( &dmapos, 0 );
 	dma.samplebits = SDL_AUDIO_BITSIZE( spec.format );
 	dma.isfloat = SDL_AUDIO_ISFLOAT( spec.format );
 	dma.channels = spec.channels;
@@ -349,6 +404,11 @@ qboolean SNDDMA_Init( void )
 	dma.speed = spec.freq;
 	dmasize = (dma.samples * (dma.samplebits/8));
 	dma.buffer = calloc(1, dmasize);
+	if ( !dma.buffer ) {
+		Com_Printf( "SNDDMA_Init: failed to allocate %d byte audio buffer\n", dmasize );
+		SNDDMA_Shutdown();
+		return qfalse;
+	}
 
 #ifdef USE_SDL_AUDIO_CAPTURE
 	// !!! FIXME: some of these SDL_OpenAudioDevice() values should be cvars.
@@ -379,11 +439,16 @@ qboolean SNDDMA_Init( void )
 #endif
 
 	Com_Printf("Starting SDL audio callback...\n");
-	SDL_ResumeAudioStreamDevice(sdlPlaybackStream);
+	SDL_SetAtomicInt( &snd_inited, 1 );
+	if ( !SDL_ResumeAudioStreamDevice( sdlPlaybackStream ) )
+	{
+		Com_Printf( "SDL_ResumeAudioStreamDevice() failed: %s\n", SDL_GetError() );
+		SNDDMA_Shutdown();
+		return qfalse;
+	}
 	// don't unpause the capture device; we'll do that in StartCapture.
 
 	Com_Printf("SDL audio initialized.\n");
-	snd_inited = qtrue;
 	return qtrue;
 }
 
@@ -395,7 +460,7 @@ SNDDMA_GetDMAPos
 */
 int SNDDMA_GetDMAPos( void )
 {
-	return dmapos;
+	return SDL_GetAtomicInt( &dmapos );
 }
 
 
@@ -406,6 +471,8 @@ SNDDMA_Shutdown
 */
 void SNDDMA_Shutdown( void )
 {
+	SDL_SetAtomicInt( &snd_inited, 0 );
+
 	if (sdlPlaybackStream != NULL)
 	{
 		Com_Printf("Closing SDL audio playback device...\n");
@@ -431,8 +498,8 @@ void SNDDMA_Shutdown( void )
 	SDL_QuitSubSystem(SDL_INIT_AUDIO);
 	free(dma.buffer);
 	dma.buffer = NULL;
-	dmapos = dmasize = 0;
-	snd_inited = qfalse;
+	SDL_SetAtomicInt( &dmapos, 0 );
+	dmasize = 0;
 	Com_Printf("SDL audio shut down.\n");
 }
 
@@ -446,7 +513,9 @@ Send sound to device if buffer isn't really the dma buffer
 */
 void SNDDMA_Submit( void )
 {
-	SDL_UnlockAudioStream( sdlPlaybackStream );
+	if ( sdlPlaybackStream != NULL ) {
+		SDL_UnlockAudioStream( sdlPlaybackStream );
+	}
 }
 
 
@@ -457,8 +526,9 @@ SNDDMA_BeginPainting
 */
 void SNDDMA_BeginPainting( void )
 {
-
-	SDL_LockAudioStream( sdlPlaybackStream );
+	if ( sdlPlaybackStream != NULL ) {
+		SDL_LockAudioStream( sdlPlaybackStream );
+	}
 }
 
 

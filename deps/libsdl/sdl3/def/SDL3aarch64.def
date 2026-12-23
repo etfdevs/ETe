@@ -1,4 +1,4 @@
-; Generated from SDL3 3.4.20 (SDL3.dll)
+; Generated from SDL3 3.4.22 (SDL3.dll)
 LIBRARY SDL3aarch64.dll
 EXPORTS
     JNI_OnLoad

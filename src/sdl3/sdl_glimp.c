@@ -42,7 +42,6 @@ static SDL_GLContext SDL_glContext = NULL;
 #ifdef USE_VULKAN_API
 static PFN_vkGetInstanceProcAddr qvkGetInstanceProcAddr;
 #endif
-static qboolean glw_floatFramebufferActive = qfalse;
 
 // framebuffer attributes the current SDL_window was created with;
 // the window can only be reused across \vid_restart while these still match
@@ -56,7 +55,6 @@ typedef struct {
 	int stencilBits;
 	qboolean stereo;
 	qboolean software;
-	qboolean floatFramebuffer;
 } windowRecipe_t;
 
 static windowRecipe_t glw_windowRecipe;
@@ -103,7 +101,6 @@ static void GLW_DestroyWindow( void )
 		SDL_GL_DestroyContext( SDL_glContext );
 		SDL_glContext = NULL;
 	}
-	glw_floatFramebufferActive = qfalse;
 
 	if ( SDL_window ) {
 		SDL_DestroyWindow( SDL_window );
@@ -262,178 +259,22 @@ static qboolean GLW_EnterFullscreen( SDL_Window *window, const SDL_DisplayMode *
 	return qtrue;
 }
 
-#if 0
-static SDL_DisplayID FindNearestDisplay( int *x, int *y, int w, int h )
-{
-	const int cx = *x + w / 2;
-	const int cy = *y + h / 2;
-	int i, index, numDisplays;
-	SDL_Rect *list, *m;
-	SDL_DisplayID display = 0;
-	SDL_DisplayID *displays;
+/*
+===============
+GLW_ConstrainWindowPosition
 
-	index = -1; // selected display index
-
-	displays = SDL_GetDisplays( &numDisplays );
-	if ( !displays || numDisplays <= 0 ) {
-		if ( displays ) {
-			SDL_free( displays );
-		}
-		return 0;
-	}
-
-	glw_state.monitorCount = numDisplays;
-
-	list = Z_Malloc( numDisplays * sizeof( list[0] ) );
-
-	for ( i = 0; i < numDisplays; i++ )
-	{
-		if ( !SDL_GetDisplayBounds( displays[i], list + i ) ) {
-			list[i].x = 0;
-			list[i].y = 0;
-			list[i].w = 0;
-			list[i].h = 0;
-		}
-		//Com_Printf( "[%i]: x=%i, y=%i, w=%i, h=%i\n", i, list[i].x, list[i].y, list[i].w, list[i].h );
-	}
-
-	// select display by window center intersection
-	for ( i = 0; i < numDisplays; i++ )
-	{
-		m = list + i;
-		if ( cx >= m->x && cx < (m->x + m->w) && cy >= m->y && cy < (m->y + m->h) )
-		{
-			index = i;
-			break;
-		}
-	}
-
-	// select display by nearest distance between window center and display center
-	if ( index == -1 )
-	{
-		unsigned long nearest, dist;
-		int dx, dy;
-		nearest = ~0UL;
-		for ( i = 0; i < numDisplays; i++ )
-		{
-			m = list + i;
-			dx = (m->x + m->w/2) - cx;
-			dy = (m->y + m->h/2) - cy;
-			dist = ( dx * dx ) + ( dy * dy );
-			if ( dist < nearest )
-			{
-				nearest = dist;
-				index = i;
-			}
-		}
-	}
-
-	// adjust x and y coordinates if needed
-	if ( index >= 0 )
-	{
-		m = list + index;
-		display = displays[index];
-		if ( *x < m->x )
-			*x = m->x;
-
-		if ( *y < m->y )
-			*y = m->y;
-	}
-
-	Z_Free( list );
-	SDL_free( displays );
-
-	return display;
-}
-#endif
-
-typedef struct window_Position_s {
-	int x;
-	int y;
-} windowPosition_t;
-
-typedef struct window_Bounds_s {
-	int x;
-    int y;
-    int width;
-    int height;
-} windowBounds_t;
-
-typedef struct window_Insets_s {
-	int left;
-	int top;
-	int right;
-	int bottom;
-} windowInsets_t;
-
-static ID_INLINE int64_t Window_NonNegative(int value) {
-    return value > 0 ? (int64_t)value : 0;
-}
-
-static ID_INLINE int Window_SaturateToInt(int64_t value) {
-    return value < INT_MIN
-        ? INT_MIN
-        : value > INT_MAX
-            ? INT_MAX
-            : (int)value;
-}
-
-static ID_INLINE int64_t Window_ConstrainAxis(int64_t desired,
-    int64_t boundsOrigin, int64_t boundsExtent,
-    int64_t contentExtent, int64_t leadingInset,
-    int64_t trailingInset) {
-    
-    const int64_t minimum = boundsOrigin + leadingInset;
-    const int64_t maximum = boundsOrigin + boundsExtent
-        - contentExtent - trailingInset;
-
-    // An oversized window cannot fit completely. Keep its leading frame and
-    // title bar reachable instead of centring an inaccessible decoration.
-    if (maximum < minimum) {
-        return minimum;
-    }
-    if (desired < minimum) {
-        return minimum;
-    }
-    if (desired > maximum) {
-        return maximum;
-    }
-    return desired;
-}
-
-static ID_INLINE windowPosition_t Window_ConstrainClientOrigin(
-    windowPosition_t desired, int clientWidth,
-    int clientHeight, windowBounds_t usable, 
-    windowInsets_t decorations) {
-
-	windowPosition_t result = desired;
-    
-    if (usable.width <= 0 || usable.height <= 0) {
-        return result;
-    }
-
-	result.x = Window_SaturateToInt( Window_ConstrainAxis( desired.x, usable.x, usable.width, 
-        Window_NonNegative( clientWidth ), Window_NonNegative( decorations.left ), 
-        Window_NonNegative( decorations.right ) ) );
-
-    result.y = Window_SaturateToInt( Window_ConstrainAxis( desired.y, usable.y, usable.height, 
-        Window_NonNegative( clientHeight ), Window_NonNegative( decorations.top ), 
-        Window_NonNegative( decorations.bottom ) ) );
-
-	return result;
-}
-
-static SDL_DisplayID GLW_ConstrainWindowPosition( SDL_Window *window,
-	int *x, int *y, int w, int h )
+Clamp a window into the usable bounds of the display it would appear on and
+return that display. This keeps stale archived vid_xpos/vid_ypos coordinates
+from opening the window off-screen after monitor layout changes.
+===============
+*/
+static SDL_DisplayID GLW_ConstrainWindowPosition( SDL_Window *window, int *x, int *y, int w, int h )
 {
 	SDL_Rect requested = { *x, *y, w, h };
 	SDL_Rect usable;
 	SDL_DisplayID display;
-	
-	windowInsets_t decorations = {0, 0, 0, 0};
-	windowPosition_t desired;
-	windowBounds_t bounds;
-	windowPosition_t constrained;
+	int left = 0, top = 0, right = 0, bottom = 0;
+	int minX, maxX, minY, maxY;
 
 	display = SDL_GetDisplayForRect( &requested );
 	if ( !display ) {
@@ -449,29 +290,32 @@ static SDL_DisplayID GLW_ConstrainWindowPosition( SDL_Window *window,
 		return display;
 	}
 
-	if ( window ) {
-		SDL_GetWindowBordersSize( window, &decorations.top, &decorations.left,
-			&decorations.bottom, &decorations.right );
+	if ( window && !SDL_GetWindowBordersSize( window, &top, &left, &bottom, &right ) ) {
+		left = top = right = bottom = 0;
 	}
 
-	desired.x = *x;
-	desired.y = *y;
-	
-	bounds.x = usable.x;
-	bounds.y = usable.y;
-	bounds.width = usable.w;
-	bounds.height = usable.h;
+	minX = usable.x + left;
+	maxX = usable.x + usable.w - w - right;
+	minY = usable.y + top;
+	maxY = usable.y + usable.h - h - bottom;
 
-	constrained = Window_ConstrainClientOrigin( desired, w, h, bounds, decorations );
+	if ( maxX < minX || *x < minX ) {
+		*x = minX;
+	} else if ( *x > maxX ) {
+		*x = maxX;
+	}
 
-	*x = constrained.x;
-	*y = constrained.y;
+	if ( maxY < minY || *y < minY ) {
+		*y = minY;
+	} else if ( *y > maxY ) {
+		*y = maxY;
+	}
 
 	return display;
 }
 
 
-void GLW_EnsureWindowOnScreen( void )
+static void GLW_EnsureWindowOnScreen( void )
 {
 	SDL_WindowFlags flags;
 	int x, y, w, h;
@@ -527,27 +371,36 @@ reported display frequency.
 */
 static qboolean GLW_ApplyFullscreen( glconfig_t *config, SDL_DisplayID display, int colorBits )
 {
-	SDL_DisplayMode mode;
+	SDL_DisplayMode closest;
+	const SDL_DisplayMode *selectedMode = NULL;
 	const SDL_DisplayMode *currentMode;
 	SDL_DisplayID fullscreenDisplay;
+	float refreshRate;
 
-	SDL_zero( mode );
-	mode.displayID = display;
-
-	switch ( colorBits )
-	{
-		case 16: mode.format = SDL_PIXELFORMAT_RGB565; break;
-		case 24: mode.format = SDL_PIXELFORMAT_RGB24;  break;
-		default:
-			Com_DPrintf( "colorBits is %d, can't fullscreen\n", colorBits );
-			return qfalse;
+	if ( colorBits != 16 && colorBits != 24 ) {
+		Com_DPrintf( "colorBits is %d, can't fullscreen\n", colorBits );
+		return qfalse;
 	}
 
-	mode.w = config->vidWidth;
-	mode.h = config->vidHeight;
-	mode.refresh_rate = /* config->displayFrequency = */ Cvar_VariableIntegerValue( "r_displayRefresh" );
+	if ( !display ) {
+		display = SDL_window ? SDL_GetDisplayForWindow( SDL_window ) : 0;
+	}
+	if ( !display ) {
+		display = SDL_GetPrimaryDisplay();
+	}
 
-	if ( !GLW_EnterFullscreen( SDL_window, &mode ) ) {
+	refreshRate = (float)Cvar_VariableIntegerValue( "r_displayRefresh" );
+
+	// SDL only accepts display modes that exist in the display's mode list;
+	// ask SDL for the closest real mode instead of fabricating one.
+	if ( display && SDL_GetClosestFullscreenDisplayMode( display, config->vidWidth, config->vidHeight, refreshRate, false, &closest ) ) {
+		selectedMode = &closest;
+	} else {
+		Com_DPrintf( "Couldn't find fullscreen mode %dx%d for display %u: %s\n",
+			config->vidWidth, config->vidHeight, (unsigned)display, SDL_GetError() );
+	}
+
+	if ( !GLW_EnterFullscreen( SDL_window, selectedMode ) ) {
 		return qfalse;
 	}
 
@@ -576,7 +429,7 @@ Create the OpenGL context on the current window - or just publish the
 framebuffer attributes for Vulkan - and report the resulting configuration.
 ===============
 */
-static qboolean GLW_SetupDrawableContext( glconfig_t *config, qboolean vulkan, int testColorBits, int testDepthBits, int testStencilBits, qboolean requestFloatFramebuffer )
+static qboolean GLW_SetupDrawableContext( glconfig_t *config, qboolean vulkan, int testColorBits, int testDepthBits, int testStencilBits )
 {
 #ifdef USE_VULKAN_API
 	if ( vulkan )
@@ -595,28 +448,9 @@ static qboolean GLW_SetupDrawableContext( glconfig_t *config, qboolean vulkan, i
 			SDL_glContext = SDL_GL_CreateContext( SDL_window );
 			if ( !SDL_glContext )
 			{
-				/*if ( GLW_ShouldRequestGLxDebugContext() )
-				{
-					Com_DPrintf( "SDL_GL_CreateContext with debug flag failed: %s\n", SDL_GetError( ) );
-					SDL_GL_SetAttribute( SDL_GL_CONTEXT_FLAGS, 0 );
-					SDL_glContext.reset( SDL_GL_CreateContext( SDL_window ) );
-				}*/
-
-				if ( !SDL_glContext )
-				{
-					Com_DPrintf( "SDL_GL_CreateContext failed: %s\n", SDL_GetError( ) );
-					return qfalse;
-				}
-
-				/*if ( GLW_ShouldRequestGLxDebugContext() )
-				{
-					Com_Printf( "...SDL debug context unavailable, using regular OpenGL context\n" );
-				}*/
+				Com_DPrintf( "SDL_GL_CreateContext failed: %s\n", SDL_GetError( ) );
+				return qfalse;
 			}
-			/*else if ( GLW_ShouldRequestGLxDebugContext() )
-			{
-				Com_Printf( "...created SDL OpenGL debug context\n" );
-			}*/
 		}
 
 		if ( !SDL_GL_SetSwapInterval( r_swapInterval->integer ) )
@@ -629,18 +463,6 @@ static qboolean GLW_SetupDrawableContext( glconfig_t *config, qboolean vulkan, i
 		SDL_GL_GetAttribute( SDL_GL_BLUE_SIZE, &realColorBits[2] );
 		SDL_GL_GetAttribute( SDL_GL_DEPTH_SIZE, &config->depthBits );
 		SDL_GL_GetAttribute( SDL_GL_STENCIL_SIZE, &config->stencilBits );
-		{
-			int realFloatFramebuffer = 0;
-			if ( SDL_GL_GetAttribute( SDL_GL_FLOATBUFFERS, &realFloatFramebuffer ) ) {
-				glw_floatFramebufferActive = realFloatFramebuffer ? qtrue : qfalse;
-			} else {
-				glw_floatFramebufferActive = qfalse;
-			}
-			if ( requestFloatFramebuffer && !glw_floatFramebufferActive ) {
-				Com_DPrintf( "SDL did not provide a floating-point OpenGL framebuffer for HDR output: %s\n",
-					SDL_GetError() );
-			}
-		}
 
 		config->colorBits = realColorBits[0] + realColorBits[1] + realColorBits[2];
 	}
@@ -656,7 +478,7 @@ static qboolean GLW_SetupDrawableContext( glconfig_t *config, qboolean vulkan, i
 GLW_CanReuseWindow
 ===============
 */
-static qboolean GLW_CanReuseWindow( qboolean vulkan, int colorBits, int depthBits, int stencilBits, qboolean requestFloatFramebuffer )
+static qboolean GLW_CanReuseWindow( qboolean vulkan, int colorBits, int depthBits, int stencilBits )
 {
 	if ( SDL_window == NULL || !glw_windowRecipe.valid ) {
 		return qfalse;
@@ -676,8 +498,7 @@ static qboolean GLW_CanReuseWindow( qboolean vulkan, int colorBits, int depthBit
 		glw_windowRecipe.depthBits != depthBits ||
 		glw_windowRecipe.stencilBits != stencilBits ||
 		glw_windowRecipe.stereo != ( r_stereoEnabled->integer ? qtrue : qfalse ) ||
-		glw_windowRecipe.software != ( ( r_allowSoftwareGL && r_allowSoftwareGL->integer ) ? qtrue : qfalse ) ||
-		glw_windowRecipe.floatFramebuffer != requestFloatFramebuffer ) {
+		glw_windowRecipe.software != ( ( r_allowSoftwareGL && r_allowSoftwareGL->integer ) ? qtrue : qfalse ) ) {
 		return qfalse;
 	}
 
@@ -695,11 +516,11 @@ it instead of destroying it. Any failure makes the caller fall back to a
 full window re-creation, so a partially morphed window is never kept.
 ===============
 */
-static qboolean GLW_ReuseExistingWindow( glconfig_t *config, SDL_DisplayID display, qboolean fullscreen, qboolean vulkan, int colorBits, int depthBits, int stencilBits, qboolean requestFloatFramebuffer )
+static qboolean GLW_ReuseExistingWindow( glconfig_t *config, SDL_DisplayID display, qboolean fullscreen, qboolean vulkan, int colorBits, int depthBits, int stencilBits )
 {
 	SDL_WindowFlags windowFlags;
 
-	if ( !GLW_CanReuseWindow( vulkan, colorBits, depthBits, stencilBits, requestFloatFramebuffer ) ) {
+	if ( !GLW_CanReuseWindow( vulkan, colorBits, depthBits, stencilBits ) ) {
 		return qfalse;
 	}
 
@@ -714,7 +535,6 @@ static qboolean GLW_ReuseExistingWindow( glconfig_t *config, SDL_DisplayID displ
 	else
 	{
 		int x, y;
-		//const qboolean retainOsGeometry = CL_IsWindowResizeRestart();
 
 		if ( !SDL_SetWindowFullscreen( SDL_window, false ) ) {
 			Com_DPrintf( "SDL_SetWindowFullscreen failed: %s\n", SDL_GetError() );
@@ -728,33 +548,23 @@ static qboolean GLW_ReuseExistingWindow( glconfig_t *config, SDL_DisplayID displ
 			Com_DPrintf( "SDL_SetWindowResizable failed: %s\n", SDL_GetError() );
 		}
 
-		//if ( !retainOsGeometry ) {
-			if ( !SDL_SetWindowSize( SDL_window, config->vidWidth, config->vidHeight ) ) {
-				Com_DPrintf( "SDL_SetWindowSize failed: %s\n", SDL_GetError() );
-			}
-			GLW_SyncWindow( "windowed style transition" );
-			x = vid_xpos->integer;
-			y = vid_ypos->integer;
-			GLW_ConstrainWindowPosition( SDL_window, &x, &y,
-				config->vidWidth, config->vidHeight );
-			if ( !SDL_SetWindowPosition( SDL_window, x, y ) ) {
-				Com_DPrintf( "SDL_SetWindowPosition failed: %s\n", SDL_GetError() );
-			}
-		//}
+		if ( !SDL_SetWindowSize( SDL_window, config->vidWidth, config->vidHeight ) ) {
+			Com_DPrintf( "SDL_SetWindowSize failed: %s\n", SDL_GetError() );
+		}
+		GLW_SyncWindow( "windowed style transition" );
+		x = vid_xpos->integer;
+		y = vid_ypos->integer;
+		GLW_ConstrainWindowPosition( SDL_window, &x, &y,
+			config->vidWidth, config->vidHeight );
+		if ( !SDL_SetWindowPosition( SDL_window, x, y ) ) {
+			Com_DPrintf( "SDL_SetWindowPosition failed: %s\n", SDL_GetError() );
+		}
 
 		GLW_SyncWindow( "windowed transition" );
 		GLW_UpdateWindowState();
 	}
 
-/*#ifdef USE_VULKAN_API
-	if ( !vulkan )
-#endif
-	{
-		SDL_GL_SetAttribute( SDL_GL_CONTEXT_FLAGS,
-			GLW_ShouldRequestGLxDebugContext() ? SDL_GL_CONTEXT_DEBUG_FLAG : 0 );
-	}*/
-
-	if ( !GLW_SetupDrawableContext( config, vulkan, colorBits, depthBits, stencilBits, requestFloatFramebuffer ) ) {
+	if ( !GLW_SetupDrawableContext( config, vulkan, colorBits, depthBits, stencilBits ) ) {
 		return qfalse;
 	}
 
@@ -786,7 +596,6 @@ static int GLW_SetMode( int mode, const char *modeFS, qboolean fullscreen, qbool
 	int x = vid_xpos->integer;
 	int y = vid_ypos->integer;
 	SDL_WindowFlags flags = 0;
-	qboolean requestFloatFramebuffer = qfalse;
 	qboolean reusedWindow;
 	char windowTitle[sizeof(cl_title)+(sizeof(ARCH_STRING)-1)+6] = { 0 };
 
@@ -816,16 +625,6 @@ static int GLW_SetMode( int mode, const char *modeFS, qboolean fullscreen, qbool
 		// according to previously stored \vid_xpos and \vid_ypos coordinates
 		display = GLW_ConstrainWindowPosition( NULL, &x, &y, 640, 480 );
 	}
-
-/*#ifdef USE_VULKAN_API
-	if ( !vulkan )
-#endif
-	{
-		requestFloatFramebuffer = GLW_ShouldRequestFloatFramebuffer( display );
-		if ( requestFloatFramebuffer ) {
-			Com_Printf( "...requesting floating-point OpenGL framebuffer for HDR output\n" );
-		}
-	}*/
 
 	desktopMode = display ? SDL_GetDesktopDisplayMode( display ) : NULL;
 	if ( desktopMode ) {
@@ -887,13 +686,11 @@ static int GLW_SetMode( int mode, const char *modeFS, qboolean fullscreen, qbool
 
 	if ( SDL_window != NULL )
 	{
-		//GLW_RestoreGamma();
-
 		// \vid_restart fast keeps the window alive: morph it in place -
 		// the usual case for windowed/fullscreen toggles - and only fall
 		// back to a full re-creation when that is not possible
 		reusedWindow = GLW_ReuseExistingWindow( config, display, fullscreen, vulkan,
-			colorBits, depthBits, stencilBits, requestFloatFramebuffer );
+			colorBits, depthBits, stencilBits );
 
 		if ( !reusedWindow )
 		{
@@ -923,8 +720,6 @@ static int GLW_SetMode( int mode, const char *modeFS, qboolean fullscreen, qbool
 	for ( i = 0; i < 16 && !reusedWindow; i++ )
 	{
 		int testColorBits, testDepthBits, testStencilBits;
-		//int realColorBits[3];
-		qboolean testFloatFramebuffer;
 
 		// 0 - default
 		// 1 - minus colorBits
@@ -978,8 +773,6 @@ static int GLW_SetMode( int mode, const char *modeFS, qboolean fullscreen, qbool
 			perChannelColorBits = 8;
 		else
 			perChannelColorBits = 4;
-
-		testFloatFramebuffer = ( requestFloatFramebuffer && i < 4 ) ? qtrue : qfalse;
 
 #ifdef USE_VULKAN_API
 		if ( !vulkan )
@@ -1056,7 +849,7 @@ static int GLW_SetMode( int mode, const char *modeFS, qboolean fullscreen, qbool
 			GLW_UpdateWindowState();
 		}
 
-		if ( !GLW_SetupDrawableContext( config, vulkan, testColorBits, testDepthBits, testStencilBits, testFloatFramebuffer ) )
+		if ( !GLW_SetupDrawableContext( config, vulkan, testColorBits, testDepthBits, testStencilBits ) )
 		{
 			GLW_DestroyWindow();
 			continue;
@@ -1069,7 +862,6 @@ static int GLW_SetMode( int mode, const char *modeFS, qboolean fullscreen, qbool
 		glw_windowRecipe.stencilBits = testStencilBits;
 		glw_windowRecipe.stereo = config->stereoEnabled;
 		glw_windowRecipe.software = ( r_allowSoftwareGL && r_allowSoftwareGL->integer ) ? qtrue : qfalse;
-		glw_windowRecipe.floatFramebuffer = testFloatFramebuffer;
 
 		break;
 	}
@@ -1169,11 +961,11 @@ static rserr_t GLimp_StartDriverAndSetMode( int mode, const char *modeFS, qboole
 		}
 
 		/*
-			Starting from SDL2 2.0.14 The default value for SDL_HINT_VIDEO_MINIMIZE_ON_FOCUS_LOSS 
-			is now false for better compatibility with modern window managers, however it 
-			prevented the game from alt-tab/minimize, set to 1 before calling SDL_Init fix it.
+			SDL3's default ("auto") minimizes exclusive fullscreen windows when
+			they lose focus so the desktop video mode is restored, without
+			minimizing desktop-fullscreen/windowed windows when the external
+			Win32 viewlog console takes focus.
 		*/
-		SDL_SetHint( SDL_HINT_VIDEO_MINIMIZE_ON_FOCUS_LOSS, "1" );
 
 		if ( !SDL_Init( SDL_INIT_VIDEO ) )
 		{

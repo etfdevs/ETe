@@ -41,6 +41,7 @@ If you have questions concerning this license or the applicable additional terms
 #include <io.h>
 
 #if defined(USE_SDL3) && !defined(DEDICATED)
+#include <SDL3/SDL.h>
 #include <SDL3/SDL_main.h>
 #endif
 
@@ -177,6 +178,10 @@ void Q_NO_RETURN Q_PRINTF_FUNC(1, 2) QDECL Sys_Error( const char *error, ... ) {
 		DispatchMessage( &msg );
 	}
 
+#if defined(USE_SDL3) && !defined(DEDICATED)
+	SDL_Quit();
+#endif
+
 	SetUnhandledExceptionFilter( NULL );
 
 	Sys_DestroyConsole();
@@ -193,6 +198,10 @@ Sys_Quit
 void Q_NO_RETURN Sys_Quit( void ) {
 
 	timeEndPeriod( 1 );
+
+#if defined(USE_SDL3) && !defined(DEDICATED)
+	SDL_Quit();
+#endif
 
 	SetUnhandledExceptionFilter( NULL );
 
@@ -889,7 +898,6 @@ void Sys_SendKeyEvents( void )
 #ifndef DEDICATED
 	if ( !com_dedicated->integer )
 		HandleEvents();
-	else
 #endif
 	HandleConsoleEvents();
 }
@@ -1068,7 +1076,7 @@ static LONG WINAPI ExceptionFilter( struct _EXCEPTION_POINTERS *ExceptionInfo )
 WinMain
 ==================
 */
-#if defined( USE_SDL3 ) && !defined( DEDICATED )
+#if ( defined( USE_SDL2 ) || defined( USE_SDL3 ) ) && !defined( DEDICATED )
 void Sys_GetSDLVersion( uint32_t *major, uint32_t *minor, uint32_t *patch );
 #endif
 
@@ -1084,7 +1092,7 @@ int WINAPI WinMain( HINSTANCE hInstance, HINSTANCE hPrevInstance, LPSTR lpCmdLin
 	qboolean useXYpos;
 	HANDLE hProcess;
 	DWORD dwPriority;
-#if defined( USE_SDL3 ) && !defined( DEDICATED )
+#if ( defined( USE_SDL2 ) || defined( USE_SDL3 ) ) && !defined( DEDICATED )
 	uint32_t major, minor, patch;
 	Sys_GetSDLVersion( &major, &minor, &patch );
 #endif

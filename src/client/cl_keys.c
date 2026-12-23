@@ -819,6 +819,10 @@ Called by the system for both key up and key down events
 */
 void CL_KeyEvent( int key, qboolean down, unsigned time )
 {
+	if ( key < 0 || key >= MAX_KEYS ) {
+		return;
+	}
+
 	if ( down )
 		CL_KeyDownEvent( key, time );
 	else
