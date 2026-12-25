@@ -1,14 +1,10 @@
-List of changes applied over original jpegsrc.v9d.tar.gz distribution files
+List of changes applied over original jpegsrc.v10.tar.gz distribution files
 
 ------
 
 --- code/libjpeg-orig/jdatasrc.c
 +++ code/libjpeg/jdatasrc.c
-@@ -12,14 +12,15 @@
-  * some will want to use a different source manager.
-  * IMPORTANT: we assume that fread() will correctly transcribe an array of
-  * JOCTETs from 8-bit-wide elements on external storage.  If char is wider
-  * than 8 bits on your machine, you may need to do some tweaking.
+@@ -16,6 +16,7 @@
   */
  
  /* this is not a core library module, so it doesn't define JPEG_INTERNALS */
@@ -16,17 +12,11 @@ List of changes applied over original jpegsrc.v9d.tar.gz distribution files
  #include "jinclude.h"
  #include "jpeglib.h"
  #include "jerror.h"
- 
- 
- /* Expanded data source object for stdio input */
- 
+
+
 --- code/libjpeg-orig/jerror.c
 +++ code/libjpeg/jerror.c
-@@ -25,14 +25,16 @@
- 
- /* this is not a core library module, so it doesn't define JPEG_INTERNALS */
- #include "jinclude.h"
- #include "jpeglib.h"
+@@ -29,6 +29,8 @@
  #include "jversion.h"
  #include "jerror.h"
  
@@ -35,7 +25,4 @@ List of changes applied over original jpegsrc.v9d.tar.gz distribution files
  #ifndef EXIT_FAILURE		/* define exit() codes if not provided */
  #define EXIT_FAILURE  1
  #endif
- 
- 
- /*
-  * Create the message string table.
+

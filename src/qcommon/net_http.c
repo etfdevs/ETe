@@ -303,7 +303,7 @@ static void NET_HTTP_ServerEvent(struct mg_connection *nc, int ev, void *ev_data
 		case MG_EV_POLL: {
 			int64_t last_progress;
 
-			if (nc->is_accepted && !nc->is_resp && !nc->is_draining) {
+			if (nc->is_accepted && nc->pfn_data == NULL && !nc->is_draining) {
 				memcpy(&last_progress, nc->data, sizeof(last_progress));
 				now = mg_millis();
 

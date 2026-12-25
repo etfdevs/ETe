@@ -45,7 +45,7 @@ if(WIN32)
 
     include(FetchContent)
     FetchContent_Declare(curl
-        URL https://curl.se/download/curl-8.21.0.tar.gz
+        URL https://curl.se/download/curl-8.24.0.tar.gz
         DOWNLOAD_EXTRACT_TIMESTAMP true
         OVERRIDE_FIND_PACKAGE
     )

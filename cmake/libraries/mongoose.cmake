@@ -5,7 +5,7 @@ endif()
 include(FetchContent)
 FetchContent_Declare(mongoose
     GIT_REPOSITORY https://github.com/cesanta/mongoose.git
-    GIT_TAG 7.22
+    GIT_TAG 7.24
     DOWNLOAD_EXTRACT_TIMESTAMP true
     #OVERRIDE_FIND_PACKAGE
 )
