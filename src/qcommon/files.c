@@ -7030,6 +7030,11 @@ static const int numKnownGames = (int)ARRAY_LEN(knownGames);
 
 gameMod_t FS_GetGameMod(void)
 {
+	if (!fs_gamedirvar)
+	{
+		return GAMEMOD_UNKNOWN;
+	}
+
 	if (fs_gamedirvar->string[0])
 	{
 		int i;

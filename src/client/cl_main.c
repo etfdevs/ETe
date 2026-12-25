@@ -4252,7 +4252,7 @@ static qboolean CL_IsMininized( void ) {
 }
 
 static int CL_CurrentGameMod( void ) {
-	return currentGameMod;
+	return (int)currentGameMod;
 }
 
 

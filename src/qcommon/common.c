@@ -162,7 +162,25 @@ qboolean	gw_minimized = qfalse; // this will be always true for dedicated server
 qboolean	gw_active = qtrue;
 #endif
 
-int currentGameMod = GAMEMOD_UNKNOWN;
+gameMod_t currentGameMod = GAMEMOD_UNKNOWN;
+
+
+/*
+==================
+Com_UpdateGameMod
+
+Detect the active game module and log special-case compatibility notes.
+==================
+*/
+static void Com_UpdateGameMod( void ) {
+	currentGameMod = FS_GetGameMod();
+	if ( currentGameMod == GAMEMOD_UNKNOWN ) {
+		Com_Printf( S_COLOR_YELLOW "Detected unknown mod: \"%s\", please report to ETe developers\n", FS_GetCurrentGameDir() );
+	} else if ( currentGameMod == GAMEMOD_LEGACY ) {
+		Com_Printf( S_COLOR_YELLOW "The ET:Legacy mod is considered experimental with this engine\n"
+									"Not all ET:Legacy features will be functional\n" );
+	}
+}
 
 static char com_errorMessage[ MAXPRINTMSG ];
 
@@ -3533,6 +3551,7 @@ qboolean Com_GameRestart( int checksumFeed, qboolean clientRestart )
 #endif
 
 		FS_Restart( checksumFeed );
+		Com_UpdateGameMod();
 
 		Com_GetGameInfo();
 		// Load new configuration
@@ -3542,15 +3561,6 @@ qboolean Com_GameRestart( int checksumFeed, qboolean clientRestart )
 		// after a clean shutdown later.
 		Com_CheckDefaultProfile();
 #endif
-
-		currentGameMod = FS_GetGameMod();
-		if ( currentGameMod == GAMEMOD_UNKNOWN ) {
-			Com_Printf( "Detected unknown mod: \"%s\", please report to ETe developers\n", FS_GetCurrentGameDir() );
-		}
-		else if ( currentGameMod == GAMEMOD_LEGACY ) {
-			Com_Printf( S_COLOR_YELLOW "The ET:Legacy mod is considered experimental with this engine\n"
-									"Not all ET:Legacy features will be functional\n" );
-		}
 
 		if ( clientRestart && !com_dedicated->integer ) {
 #ifndef DEDICATED
@@ -4445,20 +4455,12 @@ void Com_Init( char *commandLine ) {
 		" 4 - append mode, synced\n" );
 
 	Com_InitJournaling();
+	Com_UpdateGameMod();
 
 	Com_GetGameInfo();
 	
 	safeMode = Com_SafeMode();
 	Com_ExecuteCfg(safeMode);
-
-	currentGameMod = FS_GetGameMod();
-	if ( currentGameMod == GAMEMOD_UNKNOWN ) {
-		Com_Printf( S_COLOR_YELLOW "Detected unknown mod: \"%s\", please report to ETe developers\n", FS_GetCurrentGameDir() );
-	}
-	else if ( currentGameMod == GAMEMOD_LEGACY ) {
-		Com_Printf( S_COLOR_YELLOW "The ET:Legacy mod is considered experimental with this engine\n"
-									"Not all ET:Legacy features may be functional\n" );
-	}
 
 	// override anything from the config files with command line args
 	Com_StartupVariable( NULL );
