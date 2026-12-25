@@ -72,7 +72,7 @@ static fileHandle_t logfile = FS_INVALID_HANDLE;
 static fileHandle_t com_journalFile = FS_INVALID_HANDLE ; // events are written here
 fileHandle_t com_journalDataFile = FS_INVALID_HANDLE; // config files are written here
 
-cvar_t	*com_crashed = NULL;        // ydnar: set in case of a crash, prevents CVAR_UNSAFE variables from being set from a cfg
+cvar_t	*com_crashed = NULL;        // ydnar: set in case of a crash, kept for legacy mod/UI compatibility
 //bani - explicit NULL to make win32 teh happy
 
 cvar_t	*com_ignorecrash = NULL;    // bani - let experienced users ignore crashes, explicit NULL to make win32 teh happy
@@ -3418,7 +3418,7 @@ void Com_ExecuteCfg(qboolean safeMode)
 				// bani - check existing pid file and make sure it's ok
 				if ( !Com_CheckProfile( va( "profiles/%s/profile.pid", cl_profileStr ) ) ) {
 #ifndef _DEBUG
-					Com_Printf( "^3WARNING: profile.pid found for profile '%s' - system settings will revert to defaults\n", cl_profileStr );
+					Com_Printf( "^3WARNING: profile.pid found for profile '%s' - previous session may not have exited cleanly\n", cl_profileStr );
 					// ydnar: set crashed state
 					Cvar_Set( "com_crashed", "1" );
 #endif
@@ -4327,7 +4327,7 @@ void Com_Init( char *commandLine ) {
 	Com_StartupVariable( "com_ignorecrash" );
 	com_ignorecrash = Cvar_Get( "com_ignorecrash", "0", 0 );
 	Cvar_CheckRange( com_ignorecrash, "0", "1", CV_INTEGER );
-	Cvar_SetDescription( com_ignorecrash, "Ignore crashed state of a previous session. Won't wipe unsafe cvars" );
+	Cvar_SetDescription( com_ignorecrash, "Ignore crashed state of a previous session" );
 
 	// ydnar: init crashed variable as early as possible
 	com_crashed = Cvar_Get( "com_crashed", "0", CVAR_TEMP );

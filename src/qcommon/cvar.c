@@ -770,15 +770,8 @@ cvar_t *Cvar_Set2( const char *var_name, const char *value, qboolean force ) {
 	}
 #endif
 
-	if ( var->flags & (CVAR_ROM | CVAR_INIT | CVAR_CHEAT | CVAR_DEVELOPER | CVAR_UNSAFE) && !force )
+	if ( var->flags & (CVAR_ROM | CVAR_INIT | CVAR_CHEAT | CVAR_DEVELOPER) && !force )
 	{
-		// ydnar: don't set unsafe variables when com_crashed is set
-		if ( (var->flags & CVAR_UNSAFE) && com_crashed != NULL && com_crashed->integer )
-		{
-			Com_Printf( "%s is unsafe. Check com_crashed.\n", var_name );
-			return var;
-		}
-
 		if ( var->flags & CVAR_ROM )
 		{
 			Com_Printf( "%s is read only.\n", var_name );
@@ -1250,13 +1243,9 @@ static void Cvar_Set_f( void ) {
 		Cvar_Print_f();
 		return;
 	}
-	// ydnar: handle unsafe vars
+	// Strip the legacy "unsafe" marker written by older configs.
 	if ( c >= 4 && !strcmp( Cmd_Argv( c - 1 ), "unsafe" ) ) {
 		c--;
-		if ( com_crashed != NULL && com_crashed->integer ) {
-			Com_Printf( "%s is unsafe. Check com_crashed.\n", Cmd_Argv( 1 ) );
-			return;
-		}
 	}
 
 	v = Cvar_Set2 (Cmd_Argv(1), Cmd_ArgsRange(2, c), qfalse);
@@ -1522,9 +1511,6 @@ static void Cvar_Func_f( void ) {
 		return;
 	} else if ( ( cvar->flags & CVAR_CHEAT ) && !cvar_cheats->integer ) {
 		Com_Printf( "Cvar '%s' is cheat protected.\n", cvar_name );
-		return;
-	} else if ( ( cvar->flags & CVAR_UNSAFE ) && com_crashed != NULL && com_crashed->integer ) {
-		Com_Printf( "Cvar '%s' is unsafe. Check com_crashed.\n", cvar_name );
 		return;
 	}
 	

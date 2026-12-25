@@ -1180,7 +1180,7 @@ typedef enum module_e {
 #define CVAR_NORESTART      0x0400    // do not clear when a cvar_restart is issued
 #define CVAR_WOLFINFO       0x0800    // DHM - NERVE :: Like userinfo, but for wolf multiplayer info
 
-#define CVAR_UNSAFE         0x1000    // ydnar: unsafe system cvars (renderer, sound settings, anything that might cause a crash)
+#define CVAR_UNSAFE         0x1000    // legacy config marker for renderer/sound settings
 #define CVAR_SERVERINFO_NOUPDATE        0x2000    // gordon: WONT automatically send this to clients, but server browsers will see it
 
 #define CVAR_SERVER_CREATED	0x4000	// cvar was created by a server the client connected to.
