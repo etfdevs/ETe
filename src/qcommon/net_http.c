@@ -1,12 +1,168 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#include <stdint.h>
+#include <process.h>
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
 #include <threads.h>
+#endif
 //#include <stdatomic.h>
 
 #include <mongoose.h>
 #include "q_shared.h"
 #include "qcommon.h"
+
+#ifdef _WIN32
+typedef CRITICAL_SECTION net_mtx_t;
+
+typedef struct {
+	HANDLE event;
+} net_cnd_t;
+
+typedef struct {
+	HANDLE handle;
+	int (*func)(void *);
+	void *arg;
+} net_thrd_t;
+
+static void net_mtx_init(net_mtx_t *mutex) {
+	InitializeCriticalSection(mutex);
+}
+
+static void net_mtx_destroy(net_mtx_t *mutex) {
+	DeleteCriticalSection(mutex);
+}
+
+static void net_mtx_lock(net_mtx_t *mutex) {
+	EnterCriticalSection(mutex);
+}
+
+static void net_mtx_unlock(net_mtx_t *mutex) {
+	LeaveCriticalSection(mutex);
+}
+
+static void net_cnd_init(net_cnd_t *cond) {
+	cond->event = CreateEvent(NULL, FALSE, FALSE, NULL);
+}
+
+static void net_cnd_destroy(net_cnd_t *cond) {
+	if (cond->event) {
+		CloseHandle(cond->event);
+		cond->event = NULL;
+	}
+}
+
+static void net_cnd_signal(net_cnd_t *cond) {
+	if (cond->event) {
+		SetEvent(cond->event);
+	}
+}
+
+static void net_cnd_broadcast(net_cnd_t *cond) {
+	if (cond->event) {
+		SetEvent(cond->event);
+	}
+}
+
+static void net_cnd_wait(net_cnd_t *cond, net_mtx_t *mutex) {
+	LeaveCriticalSection(mutex);
+	if (cond->event) {
+		WaitForSingleObject(cond->event, INFINITE);
+	}
+	EnterCriticalSection(mutex);
+}
+
+static unsigned __stdcall net_thrd_entry(void *arg) {
+	net_thrd_t *thread = (net_thrd_t *)arg;
+
+	thread->func(thread->arg);
+	return 0;
+}
+
+static qboolean net_thrd_create(net_thrd_t *thread, int (*func)(void *), void *arg) {
+	uintptr_t handle;
+
+	thread->func = func;
+	thread->arg = arg;
+	handle = _beginthreadex(NULL, 0, net_thrd_entry, thread, 0, NULL);
+	thread->handle = (HANDLE)handle;
+	return (thread->handle != NULL) ? qtrue : qfalse;
+}
+
+static void net_thrd_join(net_thrd_t *thread, int *result) {
+	(void)result;
+	if (thread->handle) {
+		WaitForSingleObject(thread->handle, INFINITE);
+		CloseHandle(thread->handle);
+		thread->handle = NULL;
+	}
+}
+
+static void net_sleep_ms(unsigned int msec) {
+	Sleep(msec);
+}
+#else
+typedef mtx_t net_mtx_t;
+typedef cnd_t net_cnd_t;
+typedef thrd_t net_thrd_t;
+
+static void net_mtx_init(net_mtx_t *mutex) {
+	mtx_init(mutex, mtx_plain);
+}
+
+static void net_mtx_destroy(net_mtx_t *mutex) {
+	mtx_destroy(mutex);
+}
+
+static void net_mtx_lock(net_mtx_t *mutex) {
+	mtx_lock(mutex);
+}
+
+static void net_mtx_unlock(net_mtx_t *mutex) {
+	mtx_unlock(mutex);
+}
+
+static void net_cnd_init(net_cnd_t *cond) {
+	cnd_init(cond);
+}
+
+static void net_cnd_destroy(net_cnd_t *cond) {
+	cnd_destroy(cond);
+}
+
+static void net_cnd_signal(net_cnd_t *cond) {
+	cnd_signal(cond);
+}
+
+static void net_cnd_broadcast(net_cnd_t *cond) {
+	cnd_broadcast(cond);
+}
+
+static void net_cnd_wait(net_cnd_t *cond, net_mtx_t *mutex) {
+	cnd_wait(cond, mutex);
+}
+
+static qboolean net_thrd_create(net_thrd_t *thread, int (*func)(void *), void *arg) {
+	return (thrd_create(thread, func, arg) == thrd_success) ? qtrue : qfalse;
+}
+
+static void net_thrd_join(net_thrd_t *thread, int *result) {
+	thrd_join(*thread, result);
+}
+
+static void net_sleep_ms(unsigned int msec) {
+	struct timespec ts;
+
+	ts.tv_sec = msec / 1000;
+	ts.tv_nsec = (msec % 1000) * 1000000;
+	thrd_sleep(&ts, NULL);
+}
+#endif
 
 #define POLL_MSEC 100
 #define HTTPSRV_CONN_LIMIT 64 /* simultaneous connections limit */
@@ -31,7 +187,7 @@ Webserver
 #define HTTPSRV_STDPORT 18200
 
 static struct {
-	thrd_t thread;
+	net_thrd_t thread;
 	volatile qboolean end_poll_loop;
 
 	struct mg_mgr mgr;
@@ -40,8 +196,8 @@ static struct {
 	int port;
 
 	struct {
-		mtx_t mutex;
-		cnd_t cv_processed;
+		net_mtx_t mutex;
+		net_cnd_t cv_processed;
 		qboolean processed;
 
 		char reqPath[MAX_OSPATH];
@@ -50,7 +206,7 @@ static struct {
 	} event;
 	
 	/* connected clients. NA_BAD means slot is not used */
-	mtx_t m_clients;
+	net_mtx_t m_clients;
 	netadr_t clients[MAX_CLIENTS];
 
 	/* debug */
@@ -63,7 +219,7 @@ static void NET_HTTP_ServerProcessEvent(void) {
 		return;
 	}
 
-	mtx_lock(&srv.event.mutex);
+	net_mtx_lock(&srv.event.mutex);
 
 	if (!srv.event.processed) {
 		const char *filePath = FS_VerifyDownloadPath(srv.event.reqPath);
@@ -76,10 +232,10 @@ static void NET_HTTP_ServerProcessEvent(void) {
 
 		/* notify thread about processed event */
 		srv.event.processed = qtrue;
-		cnd_signal(&srv.event.cv_processed);
+		net_cnd_signal(&srv.event.cv_processed);
 	}
 	
-	mtx_unlock(&srv.event.mutex);
+	net_mtx_unlock(&srv.event.mutex);
 }
 
 void NET_HTTP_AllowClient(int clientNum, netadr_t addr) {
@@ -88,9 +244,9 @@ void NET_HTTP_AllowClient(int clientNum, netadr_t addr) {
 	}
 
 	if (addr.type == NA_IP) {
-		mtx_lock(&srv.m_clients);
+		net_mtx_lock(&srv.m_clients);
 		srv.clients[clientNum] = addr;
-		mtx_unlock(&srv.m_clients);
+		net_mtx_unlock(&srv.m_clients);
 	}
 }
 
@@ -99,9 +255,9 @@ void NET_HTTP_DenyClient(int clientNum) {
 		return;
 	}
 
-	mtx_lock(&srv.m_clients);
+	net_mtx_lock(&srv.m_clients);
 	srv.clients[clientNum].type = NA_BAD;
-	mtx_unlock(&srv.m_clients);
+	net_mtx_unlock(&srv.m_clients);
 }
 
 static qboolean NET_HTTP_IsMgAddrAllowed(const struct mg_addr *addr) {
@@ -109,7 +265,7 @@ static qboolean NET_HTTP_IsMgAddrAllowed(const struct mg_addr *addr) {
 	unsigned int i;
 	qboolean allowed = qfalse;
 
-	mtx_lock(&srv.m_clients);
+	net_mtx_lock(&srv.m_clients);
 
 	if (!memcmp(&addr->addr.ip4, loopback, 4)) {
 		allowed = qtrue;
@@ -123,7 +279,7 @@ static qboolean NET_HTTP_IsMgAddrAllowed(const struct mg_addr *addr) {
 		}
 	}
 
-	mtx_unlock(&srv.m_clients);
+	net_mtx_unlock(&srv.m_clients);
 	return allowed;
 }
 
@@ -146,7 +302,6 @@ static void NET_HTTP_ServerEvent(struct mg_connection *nc, int ev, void *ev_data
 		}
 		case MG_EV_POLL: {
 			int64_t last_progress;
-			struct timespec ts;
 
 			if (nc->is_accepted && !nc->is_resp && !nc->is_draining) {
 				memcpy(&last_progress, nc->data, sizeof(last_progress));
@@ -159,10 +314,8 @@ static void NET_HTTP_ServerEvent(struct mg_connection *nc, int ev, void *ev_data
 			}
 
 			if (srv.poll_delay_ms > 0) {
-				/* debug rate limiting using C11 threads sleep */
-				ts.tv_sec = srv.poll_delay_ms / 1000;
-				ts.tv_nsec = (srv.poll_delay_ms % 1000) * 1000000;
-				thrd_sleep(&ts, NULL);
+				/* debug rate limiting */
+				net_sleep_ms(srv.poll_delay_ms);
 			}
 			break;
 		}
@@ -213,10 +366,10 @@ static void NET_HTTP_ServerEvent(struct mg_connection *nc, int ev, void *ev_data
 			qboolean allowed = qfalse;
 
 			/* wait for free event, set event, wait for result, free event */
-			mtx_lock(&srv.event.mutex);
+			net_mtx_lock(&srv.event.mutex);
 
 			if (srv.end_poll_loop) {
-				mtx_unlock(&srv.event.mutex);
+				net_mtx_unlock(&srv.event.mutex);
 				nc->is_closing = 1;
 				break;
 			}
@@ -228,14 +381,14 @@ static void NET_HTTP_ServerEvent(struct mg_connection *nc, int ev, void *ev_data
 			memmove(srv.event.reqPath, srv.event.reqPath + 1, strlen(srv.event.reqPath));
 
 			while (!srv.event.processed && !srv.end_poll_loop) {
-				cnd_wait(&srv.event.cv_processed, &srv.event.mutex);
+				net_cnd_wait(&srv.event.cv_processed, &srv.event.mutex);
 			}
 
 			if (!srv.end_poll_loop && srv.event.allowed) {
 				Q_strncpyz(filePath, srv.event.filePath, sizeof(filePath));
 				allowed = qtrue;
 			}
-			mtx_unlock(&srv.event.mutex);
+			net_mtx_unlock(&srv.event.mutex);
 
 			if (srv.end_poll_loop) {
 				nc->is_closing = 1;
@@ -285,9 +438,9 @@ int NET_HTTP_StartServer(int port) {
 	srv.poll_delay_ms = Cvar_VariableIntegerValue("mg_throttle");
 
 	/* Initialize synchronization primitives */
-	mtx_init(&srv.event.mutex, mtx_plain);
-	cnd_init(&srv.event.cv_processed);
-	mtx_init(&srv.m_clients, mtx_plain);
+	net_mtx_init(&srv.event.mutex);
+	net_cnd_init(&srv.event.cv_processed);
+	net_mtx_init(&srv.m_clients);
 
 	mg_mgr_init(&srv.mgr);
 
@@ -313,14 +466,14 @@ int NET_HTTP_StartServer(int port) {
 		srv.end_poll_loop = qfalse;
 		srv.running = qtrue;
 		srv.port = port;
-		if (thrd_create(&srv.thread, NET_HTTP_ServerPollLoop, NULL) != thrd_success) {
+		if (!net_thrd_create(&srv.thread, NET_HTTP_ServerPollLoop, NULL)) {
 			srv.running = qfalse;
 			srv.port = 0;
 			srv.con = NULL;
 			mg_mgr_free(&srv.mgr);
-			mtx_destroy(&srv.event.mutex);
-			cnd_destroy(&srv.event.cv_processed);
-			mtx_destroy(&srv.m_clients);
+			net_mtx_destroy(&srv.event.mutex);
+			net_cnd_destroy(&srv.event.cv_processed);
+			net_mtx_destroy(&srv.m_clients);
 			Com_Printf(S_COLOR_YELLOW "HTTP Downloads: webserver thread startup failed.\n");
 			return 0;
 		}
@@ -329,9 +482,9 @@ int NET_HTTP_StartServer(int port) {
 		return port;
 	} else {
 		mg_mgr_free(&srv.mgr);
-		mtx_destroy(&srv.event.mutex);
-		cnd_destroy(&srv.event.cv_processed);
-		mtx_destroy(&srv.m_clients);
+		net_mtx_destroy(&srv.event.mutex);
+		net_cnd_destroy(&srv.event.cv_processed);
+		net_mtx_destroy(&srv.m_clients);
 		Com_Printf(S_COLOR_YELLOW "HTTP Downloads: webserver startup failed.\n");
 		return 0;
 	}
@@ -351,18 +504,18 @@ void NET_HTTP_StopServer(void) {
 	srv.end_poll_loop = qtrue;
 
 	/* Wake a request handler that may be waiting for main-loop processing. */
-	mtx_lock(&srv.event.mutex);
+	net_mtx_lock(&srv.event.mutex);
 	srv.event.processed = qtrue;
-	cnd_broadcast(&srv.event.cv_processed);
-	mtx_unlock(&srv.event.mutex);
+	net_cnd_broadcast(&srv.event.cv_processed);
+	net_mtx_unlock(&srv.event.mutex);
 
-	thrd_join(srv.thread, NULL);
+	net_thrd_join(&srv.thread, NULL);
 
 	mg_mgr_free(&srv.mgr);
 	
-	mtx_destroy(&srv.event.mutex);
-	cnd_destroy(&srv.event.cv_processed);
-	mtx_destroy(&srv.m_clients);
+	net_mtx_destroy(&srv.event.mutex);
+	net_cnd_destroy(&srv.event.cv_processed);
+	net_mtx_destroy(&srv.m_clients);
 
 	srv.con = NULL;
 	srv.running = qfalse;
@@ -377,7 +530,7 @@ Clientside Downloads
 */
 #define MAX_PARALLEL_DOWNLOADS 8
 
-static mtx_t m_cldls;
+static net_mtx_t m_cldls;
 static qboolean m_cldlsInitialized = qfalse;
 
 typedef struct clientDL_s {
@@ -389,7 +542,7 @@ typedef struct clientDL_s {
 	qboolean thread_running;
 	qboolean headers_parsed;
 
-	thrd_t thread;
+	net_thrd_t thread;
 	volatile qboolean end_poll_loop;
 
 	FILE *file;
@@ -423,7 +576,7 @@ static void NET_HTTP_DownloadProcessEvent(void) {
 
 		err_msg[0] = '\0';
 
-		mtx_lock(&m_cldls);
+		net_mtx_lock(&m_cldls);
 		if (cldl->inuse) {
 			if (cldl->downloading) {
 				total_bytes = cldl->total_bytes;
@@ -436,7 +589,7 @@ static void NET_HTTP_DownloadProcessEvent(void) {
 				Q_strncpyz(err_msg, cldl->err_msg, sizeof(err_msg));
 			}
 		}
-		mtx_unlock(&m_cldls);
+		net_mtx_unlock(&m_cldls);
 
 		if (status_callback && total_bytes > 0) {
 			status_callback(total_bytes, downloaded_bytes);
@@ -466,7 +619,7 @@ static void NET_HTTP_DownloadRecvData(struct mg_iobuf *io, struct mg_connection 
 		FILE *f = cldl->file;
 
 		/* Unlock mutex while writing to disk */
-		mtx_unlock(&m_cldls);
+		net_mtx_unlock(&m_cldls);
 		while (total < bytesAvailable) {
 			wrote = fwrite((char *)io->buf + total, 1, bytesAvailable - total, f);
 			if (wrote == 0) {
@@ -474,7 +627,7 @@ static void NET_HTTP_DownloadRecvData(struct mg_iobuf *io, struct mg_connection 
 			}
 			total += wrote;
 		}
-		mtx_lock(&m_cldls);
+		net_mtx_lock(&m_cldls);
 
 		if (total < bytesAvailable) {
 			Q_strncpyz(cldl->err_msg, "HTTP Error: failed to write downloaded data to file", sizeof(cldl->err_msg));
@@ -500,18 +653,18 @@ static void NET_HTTP_DownloadEvent(struct mg_connection *nc, int ev, void *ev_da
 
 	switch (ev) {
 	case MG_EV_ERROR: {
-		mtx_lock(&m_cldls);
+		net_mtx_lock(&m_cldls);
 		Q_strncpyz(cldl->err_msg, (char *)ev_data, sizeof(cldl->err_msg));
 		if (!cldl->err_msg[0]) {
 			Q_strncpyz(cldl->err_msg, "HTTP connection error", sizeof(cldl->err_msg));
 		}
 		cldl->error = qtrue;
 		nc->is_closing = 1;
-		mtx_unlock(&m_cldls);
+		net_mtx_unlock(&m_cldls);
 		break;
 	}
 	case MG_EV_CONNECT: {
-		mtx_lock(&m_cldls);
+		net_mtx_lock(&m_cldls);
 		host = mg_url_host(cldl->url);
 		mg_printf(nc,
 			"GET %s HTTP/1.0\r\n"
@@ -519,17 +672,17 @@ static void NET_HTTP_DownloadEvent(struct mg_connection *nc, int ev, void *ev_da
 			"User-Agent: " ETe_VERSION "\r\n"
 			"\r\n",
 			mg_url_uri(cldl->url), (int) host.len, host.buf);
-		mtx_unlock(&m_cldls);
+		net_mtx_unlock(&m_cldls);
 		break;
 	}
 	case MG_EV_READ: {
 		int status;
 
-		mtx_lock(&m_cldls);
+		net_mtx_lock(&m_cldls);
 		io = &nc->recv;
 
 		if (cldl->error || cldl->end_poll_loop) {
-			mtx_unlock(&m_cldls);
+			net_mtx_unlock(&m_cldls);
 			break;
 		}
 
@@ -539,11 +692,11 @@ static void NET_HTTP_DownloadEvent(struct mg_connection *nc, int ev, void *ev_da
 				Q_strncpyz(cldl->err_msg, "HTTP Error: malformed response", sizeof(cldl->err_msg));
 				cldl->error = qtrue;
 				nc->is_closing = 1;
-				mtx_unlock(&m_cldls);
+				net_mtx_unlock(&m_cldls);
 				return;
 			}
 			if (status == 0) {
-				mtx_unlock(&m_cldls);
+				net_mtx_unlock(&m_cldls);
 				break;
 			}
 
@@ -553,7 +706,7 @@ static void NET_HTTP_DownloadEvent(struct mg_connection *nc, int ev, void *ev_da
 				cldl->err_msg[sizeof(cldl->err_msg) - 1] = '\0';
 				cldl->error = qtrue;
 				nc->is_closing = 1;
-				mtx_unlock(&m_cldls);
+				net_mtx_unlock(&m_cldls);
 				return;
 			}
 
@@ -561,7 +714,7 @@ static void NET_HTTP_DownloadEvent(struct mg_connection *nc, int ev, void *ev_da
 				Q_strncpyz(cldl->err_msg, "HTTP Error: response has no Content-Length", sizeof(cldl->err_msg));
 				cldl->error = qtrue;
 				nc->is_closing = 1;
-				mtx_unlock(&m_cldls);
+				net_mtx_unlock(&m_cldls);
 				return;
 			}
 
@@ -571,17 +724,17 @@ static void NET_HTTP_DownloadEvent(struct mg_connection *nc, int ev, void *ev_da
 		}
 
 		NET_HTTP_DownloadRecvData(io, nc);
-		mtx_unlock(&m_cldls);
+		net_mtx_unlock(&m_cldls);
 		break;
 	}
 	case MG_EV_CLOSE: {
-		mtx_lock(&m_cldls);
+		net_mtx_lock(&m_cldls);
 		if (!cldl->error && (!cldl->headers_parsed || cldl->downloaded_bytes < cldl->total_bytes)) {
 			Q_strncpyz(cldl->err_msg, "HTTP Error: incomplete download", sizeof(cldl->err_msg));
 			cldl->error = qtrue;
 		}
 		cldl->downloading = qfalse;
-		mtx_unlock(&m_cldls);
+		net_mtx_unlock(&m_cldls);
 		break;
 	}
 	default:
@@ -614,7 +767,7 @@ dlHandle_t NET_HTTP_StartDownload(const char *url, const char *toPath, dl_ended_
 		return -1;
 	}
 
-	mtx_lock(&m_cldls);
+	net_mtx_lock(&m_cldls);
 
 	/* search for free dl slot */
 	for (i = 0; i < ARRAY_LEN(cldls); i++) {
@@ -625,14 +778,14 @@ dlHandle_t NET_HTTP_StartDownload(const char *url, const char *toPath, dl_ended_
 	}
 
 	if (!cldl || strlen(url) >= sizeof(cldl->url)) {
-		mtx_unlock(&m_cldls);
+		net_mtx_unlock(&m_cldls);
 		return -1;
 	}
 
 	FS_CreatePath(toPath);
 	cldl->file = Sys_FOpen(toPath, "wb");
 	if (!cldl->file) {
-		mtx_unlock(&m_cldls);
+		net_mtx_unlock(&m_cldls);
 		return -1;
 	}
 
@@ -658,24 +811,24 @@ dlHandle_t NET_HTTP_StartDownload(const char *url, const char *toPath, dl_ended_
 		fclose(cldl->file);
 		cldl->file = NULL;
 		cldl->inuse = qfalse;
-		mtx_unlock(&m_cldls);
+		net_mtx_unlock(&m_cldls);
 		remove(toPath);
 		return -1;
 	}
 
-	if (thrd_create(&cldl->thread, NET_HTTP_DownloadPollLoop, (void *)cldl) != thrd_success) {
+	if (!net_thrd_create(&cldl->thread, NET_HTTP_DownloadPollLoop, (void *)cldl)) {
 		mg_mgr_free(&cldl->mgr);
 		fclose(cldl->file);
 		cldl->file = NULL;
 		cldl->con = NULL;
 		cldl->inuse = qfalse;
-		mtx_unlock(&m_cldls);
+		net_mtx_unlock(&m_cldls);
 		remove(toPath);
 		return -1;
 	}
 	cldl->thread_running = qtrue;
 
-	mtx_unlock(&m_cldls);
+	net_mtx_unlock(&m_cldls);
 	return (dlHandle_t)(cldl - cldls);
 }
 
@@ -693,17 +846,17 @@ void NET_HTTP_StopDownload(dlHandle_t handle) {
 
 	cldl = &cldls[handle];
 
-	mtx_lock(&m_cldls);
+	net_mtx_lock(&m_cldls);
 	if (!cldl->inuse) {
-		mtx_unlock(&m_cldls);
+		net_mtx_unlock(&m_cldls);
 		return;
 	}
 	cldl->end_poll_loop = qtrue;
 	cldl->downloading = qfalse;
-	mtx_unlock(&m_cldls);
+	net_mtx_unlock(&m_cldls);
 
 	if (cldl->thread_running) {
-		thrd_join(cldl->thread, NULL);
+		net_thrd_join(&cldl->thread, NULL);
 		cldl->thread_running = qfalse;
 	}
 
@@ -715,13 +868,13 @@ void NET_HTTP_StopDownload(dlHandle_t handle) {
 		cldl->file = NULL;
 	}
 
-	mtx_lock(&m_cldls);
+	net_mtx_lock(&m_cldls);
 	cldl->inuse = qfalse;
 	cldl->error = qfalse;
 	cldl->err_msg[0] = '\0';
 	cldl->ended_callback = NULL;
 	cldl->status_callback = NULL;
-	mtx_unlock(&m_cldls);
+	net_mtx_unlock(&m_cldls);
 }
 
 #endif /* !DEDICATED */
@@ -744,7 +897,7 @@ void NET_HTTP_Init(void) {
 #ifndef DEDICATED
 	/* Initialize the download mutex natively inside the setup loop */
 	if (!m_cldlsInitialized) {
-		mtx_init(&m_cldls, mtx_plain);
+		net_mtx_init(&m_cldls);
 		m_cldlsInitialized = qtrue;
 	}
 #endif
@@ -786,7 +939,7 @@ void NET_HTTP_Shutdown(void) {
 		}
 		
 		/* Destroy the download mutex explicitly */
-		mtx_destroy(&m_cldls);
+		net_mtx_destroy(&m_cldls);
 		m_cldlsInitialized = qfalse;
 	}
 #endif
