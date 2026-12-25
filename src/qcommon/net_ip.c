@@ -1808,7 +1808,7 @@ static void NET_Config( qboolean enableNetworking ) {
 			closesocket( socks_socket );
 			socks_socket = INVALID_SOCKET;
 		}
-		
+		NET_HTTP_Shutdown();
 	}
 
 	if( start )

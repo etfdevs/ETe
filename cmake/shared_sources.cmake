@@ -25,6 +25,7 @@ set(COMMON_SOURCES
 	"${SOURCE_DIR}/qcommon/md5.c"
 	"${SOURCE_DIR}/qcommon/msg.c"
 	"${SOURCE_DIR}/qcommon/net_chan.c"
+	"${SOURCE_DIR}/qcommon/net_http.c"
 	"${SOURCE_DIR}/qcommon/net_ip.c"
 	"${SOURCE_DIR}/qcommon/parser.c"
 	"${SOURCE_DIR}/qcommon/parser.h"

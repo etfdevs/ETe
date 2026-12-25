@@ -103,7 +103,7 @@ void SV_UpdateConfigstrings(client_t *client)
 		// RF, re-enabled
 		// Arnout: removed hardcoded gametype
 		// Arnout: added coop
-		if ( ( SV_GameIsSinglePlayer() || SV_GameIsCoop() ) && ( SV_GentityNum( client - svs.clients )->r.svFlags & SVF_BOT ) ) {
+		if ( ( Com_GameIsSinglePlayer() || Com_GameIsCoop() ) && ( SV_GentityNum( client - svs.clients )->r.svFlags & SVF_BOT ) ) {
 			continue;
 		}
 
@@ -181,7 +181,7 @@ void SV_SetConfigstring (int index, const char *val) {
 			// RF, re-enabled
 			// Arnout: removed hardcoded gametype
 			// Arnout: added coop
-			if ( ( SV_GameIsSinglePlayer() || SV_GameIsCoop() ) && ( SV_GentityNum( client - svs.clients )->r.svFlags & SVF_BOT ) ) {
+			if ( ( Com_GameIsSinglePlayer() || Com_GameIsCoop() ) && ( SV_GentityNum( client - svs.clients )->r.svFlags & SVF_BOT ) ) {
 				continue;
 			}
 		
@@ -297,7 +297,7 @@ static int SV_BoundMaxClients( int minimum ) {
 	// set here, which may be wrong - we can certainly just set it to a sensible number
 	// when it is not in single player mode in the else part of the if statement when
 	// necessary
-	if ( SV_GameIsSinglePlayer() || SV_GameIsCoop() ) {
+	if ( Com_GameIsSinglePlayer() || Com_GameIsCoop() ) {
 		Cvar_SetIntegerValue( "sv_maxclients", 64 );
 		sv_maxclients->modified = qfalse;
 		return minimum;
@@ -667,7 +667,7 @@ void SV_SpawnServer( const char *mapname ) {
 	// Ridah
 	// DHM - Nerve :: We want to use the completion bar in multiplayer as well
 	// Arnout: just always use it
-//	if( !SV_GameIsSinglePlayer() ) {
+//	if( !Com_GameIsSinglePlayer() ) {
 	SV_SetExpectedHunkUsage( bspname );
 //	} else {
 	// just set it to a negative number,so the cgame knows not to draw the percent bar
@@ -751,7 +751,7 @@ void SV_SpawnServer( const char *mapname ) {
 			const char *denied;
 
 			if ( svs.clients[i].netchan.remoteAddress.type == NA_BOT ) {
-				if ( SV_GameIsSinglePlayer() || SV_GameIsCoop() ) {
+				if ( Com_GameIsSinglePlayer() || Com_GameIsCoop() ) {
 					SV_DropClient( &svs.clients[i], "was kicked" );
 					continue;
 				}
@@ -879,11 +879,44 @@ void SV_SpawnServer( const char *mapname ) {
 		}
 	}
 
+	// Start/configure the HTTP download webserver before publishing serverinfo.
+	if (!sv_httpDownloads || !sv_httpServerPort || sv_httpDownloads->modified || sv_httpServerPort->modified) {
+		NET_HTTP_StopServer();
+		sv.http_port = 0;
+	}
+
+	// here because latched
+	sv_httpDownloads = Cvar_Get("sv_httpDownloads", "0", CVAR_SERVERINFO | CVAR_ARCHIVE | CVAR_LATCH);
+	sv_httpServerPort = Cvar_Get("sv_httpServerPort", "0", CVAR_ARCHIVE | CVAR_LATCH);
+	sv_httpDownloads->modified = qfalse;
+	sv_httpServerPort->modified = qfalse;
+
+	if (sv_httpDownloads->integer) {
+		if (sv_httpServerPort->string[0] && Q_stristr(sv_httpServerPort->string, "http://")) {
+			// External URL is advertised; no local webserver needed.
+			NET_HTTP_StopServer();
+			sv.http_port = 0;
+		} else {
+			int httpPort = atoi(sv_httpServerPort->string);
+			if (httpPort < 0 || httpPort > 65535) {
+				Com_Printf(S_COLOR_YELLOW "HTTP Downloads: invalid sv_httpServerPort '%s', using default port\n", sv_httpServerPort->string);
+				httpPort = 0;
+			}
+			sv.http_port = NET_HTTP_StartServer(httpPort);
+			if (!sv.http_port) {
+				Com_Printf(S_COLOR_YELLOW "HTTP Downloads: webserver unavailable, clients will fall back to legacy downloads\n");
+			}
+		}
+	} else {
+		NET_HTTP_StopServer();
+		sv.http_port = 0;
+	}
+
 	// save systeminfo and serverinfo strings
 	SV_SetConfigstring( CS_SYSTEMINFO, Cvar_InfoString_Big( CVAR_SYSTEMINFO, NULL ) );
 	cvar_modifiedFlags &= ~CVAR_SYSTEMINFO;
 
-	SV_SetConfigstring( CS_SERVERINFO, Cvar_InfoString( CVAR_SERVERINFO | CVAR_SERVERINFO_NOUPDATE, NULL ) );
+	SV_SetServerInfo( qfalse );
 	cvar_modifiedFlags &= ~CVAR_SERVERINFO;
 
 	// NERVE - SMF
@@ -1013,7 +1046,7 @@ void SV_Init( void )
 	Cvar_SetDescription( sv_zombietime, "Seconds to sink messages after disconnect" );
 	Cvar_Get ("nextmap", "", CVAR_TEMP );
 
-	sv_allowDownload = Cvar_Get( "sv_allowDownload", "1", CVAR_ARCHIVE );
+	sv_allowDownload = Cvar_Get( "sv_allowDownload", "1", CVAR_ARCHIVE | CVAR_SERVERINFO );
 	Cvar_SetDescription( sv_allowDownload, "Toggle the ability for clients to download files maps etc. from server" );
 
 	// moved to Com_Init()
@@ -1071,7 +1104,7 @@ void SV_Init( void )
 	Cvar_CheckRange( sv_dl_maxRate, "0", NULL, CV_INTEGER );
 	Cvar_SetDescription( sv_dl_maxRate, "Bandwidth allotted to PK3 file downloads via UDP, in byte/s" );
 
-	sv_wwwDownload = Cvar_Get( "sv_wwwDownload", "0", CVAR_ARCHIVE );
+	sv_wwwDownload = Cvar_Get( "sv_wwwDownload", "0", CVAR_ARCHIVE | CVAR_SERVERINFO );
 	sv_wwwBaseURL = Cvar_Get( "sv_wwwBaseURL", "", CVAR_ARCHIVE );
 	sv_wwwDlDisconnected = Cvar_Get( "sv_wwwDlDisconnected", "0", CVAR_ARCHIVE );
 	sv_wwwFallbackURL = Cvar_Get( "sv_wwwFallbackURL", "", CVAR_ARCHIVE );
@@ -1232,6 +1265,9 @@ void SV_Shutdown( const char *finalmsg ) {
 #endif
 
 	Hunk_Clear( h_high );
+
+	NET_HTTP_StopServer();
+	sv.http_port = 0;
 
 	// clean some server cvars
 	Cvar_Set( "sv_referencedPaks", "" );

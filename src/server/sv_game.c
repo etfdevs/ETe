@@ -788,6 +788,7 @@ void SV_ShutdownGameProgs( void ) {
 		Cmd_UnregisterArray( etf_cmds );
 	}
 	if ( !gvm ) {
+		VM_ClearSlot( VM_GAME );
 		return;
 	}
 
@@ -901,26 +902,6 @@ qboolean SV_GameCommand( void ) {
 	}
 
 	return VM_Call( gvm, GAME_CONSOLE_COMMAND );
-}
-
-/*
-====================
-SV_GameIsSinglePlayer
-====================
-*/
-qboolean SV_GameIsSinglePlayer( void ) {
-	return( com_gameInfo.spGameTypes & ( 1 << sv_gameType->integer ) );
-}
-
-/*
-====================
-SV_GameIsCoop
-
-	This is a modified SinglePlayer, no savegame capability for example
-====================
-*/
-qboolean SV_GameIsCoop( void ) {
-	return( com_gameInfo.coopGameTypes & ( 1 << sv_gameType->integer ) );
 }
 
 /*

@@ -4389,6 +4389,7 @@ void Com_Init( char *commandLine ) {
 	Cvar_Get( "//trap_GetValue", va( "%i", COM_TRAP_GETVALUE ), CVAR_PROTECTED | CVAR_ROM | CVAR_NOTABCOMPLETE );
 
 	Sys_Init();
+	NET_HTTP_Init();
 
 	// CPU detection
 	Cvar_Get( "sys_cpustring", "detect", CVAR_PROTECTED | CVAR_ROM | CVAR_NORESTART );
@@ -4802,6 +4803,10 @@ void Com_Frame( qboolean noDelay ) {
 
 	Cbuf_Execute();
 
+	// Service HTTP server authorization requests and client HTTP download
+	// completions/status updates from the main thread.
+	NET_HTTP_ProcessEvents();
+
 	// mess with msec if needed
 	msec = Com_ModifyMsec( realMsec );
 
@@ -4963,6 +4968,8 @@ static void Com_Shutdown( qboolean badProfile ) {
 #ifndef DEDICATED
 	Com_CheckDefaultProfile();
 #endif
+
+	NET_HTTP_Shutdown();
 
 	if ( logfile != FS_INVALID_HANDLE ) {
 		FS_FCloseFile( logfile );

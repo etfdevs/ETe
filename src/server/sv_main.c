@@ -40,6 +40,8 @@ cvar_t  *sv_zombietime;         // seconds to sink messages after disconnect
 cvar_t  *sv_rconPassword;       // password for remote server commands
 cvar_t  *sv_privatePassword;    // password for the privateClient slots
 cvar_t  *sv_allowDownload;
+cvar_t  *sv_httpDownloads;
+cvar_t  *sv_httpServerPort;
 cvar_t  *sv_maxclients;
 cvar_t	*sv_maxclientsPerIP;
 cvar_t	*sv_clientTLD;
@@ -263,7 +265,7 @@ static void SV_MasterHeartbeat( const char *message )
 	int			res;
 	int			netenabled;
 
-	if ( SV_GameIsSinglePlayer() ) {
+	if ( Com_GameIsSinglePlayer() ) {
 		return;     // no heartbeats for SP
 	}
 
@@ -357,7 +359,7 @@ void SV_MasterGameCompleteStatus( void ) {
 	int			res;
 	int			netenabled;
 
-	if ( SV_GameIsSinglePlayer() ) {
+	if ( Com_GameIsSinglePlayer() ) {
 		return;     // no master game status for SP
 	}
 
@@ -805,7 +807,7 @@ static void SVC_Status( const netadr_t *from ) {
 	int		ping;
 
 	// ignore if we are in single player
-	if ( SV_GameIsSinglePlayer() ) {
+	if ( Com_GameIsSinglePlayer() ) {
 		return;
 	}
 
@@ -890,7 +892,7 @@ void SVC_GameCompleteStatus( const netadr_t *from ) {
 	int		ping;
 
 	// ignore if we are in single player
-	if ( SV_GameIsSinglePlayer() ) {
+	if ( Com_GameIsSinglePlayer() ) {
 		return;
 	}
 
@@ -956,6 +958,40 @@ void SVC_GameCompleteStatus( const netadr_t *from ) {
 
 /*
 ================
+SV_SetServerInfo
+
+Build CS_SERVERINFO from the CVAR_SERVERINFO cvars and append the HTTP
+download endpoint keys without letting later serverinfo updates drop them.
+================
+*/
+void SV_SetServerInfo( qboolean noUpdate ) {
+	char serverInfo[MAX_INFO_STRING];
+	const char *serverInfoStr = Cvar_InfoString( CVAR_SERVERINFO | CVAR_SERVERINFO_NOUPDATE, NULL );
+
+	Q_strncpyz( serverInfo, serverInfoStr, sizeof( serverInfo ) );
+
+	if ( sv_httpDownloads && sv_httpDownloads->integer ) {
+		if ( sv_httpServerPort && sv_httpServerPort->string[0] && Q_stristr( sv_httpServerPort->string, "http://" ) ) {
+			if ( !Info_SetValueForKey( serverInfo, "mvhttpurl", sv_httpServerPort->string ) ) {
+				Com_DPrintf( "SV_SetServerInfo: failed to advertise mvhttpurl (serverinfo full)\n" );
+			}
+		} else if ( sv.http_port ) {
+			if ( !Info_SetValueForKey( serverInfo, "mvhttp", va( "%i", sv.http_port ) ) ) {
+				Com_DPrintf( "SV_SetServerInfo: failed to advertise mvhttp (serverinfo full)\n" );
+			}
+		}
+	}
+
+	if ( noUpdate ) {
+		SV_SetConfigstringNoUpdate( CS_SERVERINFO, serverInfo );
+	} else {
+		SV_SetConfigstring( CS_SERVERINFO, serverInfo );
+	}
+}
+
+
+/*
+================
 SVC_Info
 
 Responds with a short info message that should be enough to determine
@@ -968,7 +1004,7 @@ static void SVC_Info( const netadr_t *from ) {
 	char	infostring[MAX_INFO_STRING];
 
 	// ignore if we are in single player
-	if ( SV_GameIsSinglePlayer() ) {
+	if ( Com_GameIsSinglePlayer() ) {
 		return;
 	}
 
@@ -1059,6 +1095,15 @@ static void SVC_Info( const netadr_t *from ) {
 	str = Cvar_VariableString( "g_oss" );
 	if ( *str != '\0' ) {
 		Info_SetValueForKey( infostring, "oss", str );
+	}
+
+	// webserver port
+	if (sv_httpDownloads && sv_httpDownloads->integer) {
+		if (sv_httpServerPort && sv_httpServerPort->string[0] && Q_stristr(sv_httpServerPort->string, "http://")) {
+			Info_SetValueForKey( infostring, "mvhttpurl", sv_httpServerPort->string );
+		} else if (sv.http_port) {
+			Info_SetValueForKey( infostring, "mvhttp", va("%i", sv.http_port) );
+		}
 	}
 
 	NET_OutOfBandPrint( NS_SERVER, from, "infoResponse\n%s", infostring );
@@ -1635,11 +1680,11 @@ void SV_Frame( int msec ) {
 
 	// update infostrings if anything has been changed
 	if ( cvar_modifiedFlags & CVAR_SERVERINFO ) {
-		SV_SetConfigstring( CS_SERVERINFO, Cvar_InfoString( CVAR_SERVERINFO | CVAR_SERVERINFO_NOUPDATE, NULL ) );
+		SV_SetServerInfo( qfalse );
 		cvar_modifiedFlags &= ~CVAR_SERVERINFO;
 	}
 	if ( cvar_modifiedFlags & CVAR_SERVERINFO_NOUPDATE ) {
-		SV_SetConfigstringNoUpdate( CS_SERVERINFO, Cvar_InfoString( CVAR_SERVERINFO | CVAR_SERVERINFO_NOUPDATE, NULL ) );
+		SV_SetServerInfo( qtrue );
 		cvar_modifiedFlags &= ~CVAR_SERVERINFO_NOUPDATE;
 	}
 	if ( cvar_modifiedFlags & CVAR_SYSTEMINFO ) {

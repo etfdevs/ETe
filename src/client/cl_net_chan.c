@@ -154,8 +154,6 @@ static qboolean CL_Netchan_TransmitNextFragment( netchan_t *chan )
 }
 
 
-extern qboolean SV_GameIsSinglePlayer( void );
-
 /*
 ================
 CL_WriteBinaryMessage
@@ -186,7 +184,7 @@ CL_Netchan_Transmit
 void CL_Netchan_Transmit( netchan_t *chan, msg_t* msg ) {
 	CL_WriteBinaryMessage( msg );
 
-	if( chan->compat && !SV_GameIsSinglePlayer() )
+	if ( chan->compat && !Com_GameIsSinglePlayer() )
 		CL_Netchan_Encode( msg );
 
 	Netchan_Transmit( chan, msg->cursize, msg->data );
@@ -212,7 +210,7 @@ void CL_Netchan_Enqueue( netchan_t *chan, msg_t* msg, int times ) {
 		;
 	}
 
-	if ( chan->compat && !SV_GameIsSinglePlayer() ) {
+	if ( chan->compat && !Com_GameIsSinglePlayer() ) {
 		CL_Netchan_Encode( msg );
 	}
 
@@ -236,7 +234,7 @@ qboolean CL_Netchan_Process( netchan_t *chan, msg_t *msg ) {
 	if ( !ret )
 		return qfalse;
 
-	if( chan->compat && !SV_GameIsSinglePlayer() )
+	if ( chan->compat && !Com_GameIsSinglePlayer() )
 		CL_Netchan_Decode( msg );
 
 	return qtrue;

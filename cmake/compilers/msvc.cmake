@@ -48,6 +48,7 @@ set(CMAKE_SOURCES
 	"${CMAKE_FILES_DIR}/libraries/discord.cmake"
 	"${CMAKE_FILES_DIR}/libraries/jpeg.cmake"
 	#"${CMAKE_FILES_DIR}/libraries/openal.cmake"
+	"${CMAKE_FILES_DIR}/libraries/mongoose.cmake"
 	"${CMAKE_FILES_DIR}/libraries/sdl.cmake"
 	"${CMAKE_FILES_DIR}/platforms/all.cmake"
 	#"${CMAKE_FILES_DIR}/platforms/emscripten.cmake"

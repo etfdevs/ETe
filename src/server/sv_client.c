@@ -127,7 +127,7 @@ void SV_GetChallenge( const netadr_t *from ) {
 	int		clientChallenge;
 
 	// ignore if we are in single player
-	if ( SV_GameIsSinglePlayer() ) {
+	if ( Com_GameIsSinglePlayer() ) {
 		return;
 	}
 
@@ -813,6 +813,7 @@ gotnewcl:
 	// save the address
 	newcl->compat = compat;
 	Netchan_Setup( NS_SERVER, &newcl->netchan, from, qport, challenge, compat );
+	NET_HTTP_AllowClient( clientNum, *from );
 
 	// init the netchan queue
 	newcl->netchan_end_queue = &newcl->netchan_start_queue;
@@ -894,6 +895,7 @@ void SV_FreeClient(client_t *client)
 {
 	SV_Netchan_FreeQueue(client);
 	SV_CloseDownload(client);
+	NET_HTTP_DenyClient( client - svs.clients );
 }
 
 
@@ -923,8 +925,8 @@ void SV_DropClient( client_t *drop, const char *reason ) {
 	SV_FreeClient( drop );
 
 	// tell everyone why they got dropped
-	if ( reason && !SV_GameIsSinglePlayer() && !isBot ) {
-	//if ( reason && ( !SV_GameIsSinglePlayer() ) || ( !isBot ) ) {
+	if ( reason && !Com_GameIsSinglePlayer() && !isBot ) {
+	//if ( reason && ( !Com_GameIsSinglePlayer() ) || ( !isBot ) ) {
 		// Gordon: we want this displayed elsewhere now
 		SV_SendServerCommand( NULL, "cpm \"%s" S_COLOR_WHITE " %s\n\"", name, reason );
 //		SV_SendServerCommand( NULL, "print \"[lof]%s" S_COLOR_WHITE " [lon]%s\n\"", drop->name, reason );
@@ -2500,7 +2502,7 @@ static void SV_UserMove( client_t *cl, msg_t *msg, qboolean delta ) {
 		//if ( cmds[i].serverTime > svs.time + 3000 ) {
 		//	continue;
 		//}
-		if ( !SV_GameIsSinglePlayer() ) { // We need to allow this in single player, where loadgame's can cause the player to freeze after reloading if we do this check
+		if ( !Com_GameIsSinglePlayer() ) { // We need to allow this in single player, where loadgame's can cause the player to freeze after reloading if we do this check
 			// don't execute if this is an old cmd which is already executed
 			// these old cmds are included when cl_packetdup > 0
 			//if ( cmds[i].serverTime <= cl->lastUsercmd.serverTime ) {

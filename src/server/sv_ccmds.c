@@ -261,7 +261,7 @@ NERVE - SMF
 ================
 */
 static qboolean SV_TransitionGameState( gamestate_t new_gs, gamestate_t old_gs, int delay ) {
-	if ( !SV_GameIsSinglePlayer() && !SV_GameIsCoop() ) {
+	if ( !Com_GameIsSinglePlayer() && !Com_GameIsCoop() ) {
 		// we always do a warmup before starting match
 		if ( old_gs == GS_INTERMISSION && new_gs == GS_PLAYING ) {
 			new_gs = GS_WARMUP;
@@ -330,7 +330,7 @@ static void SV_MapRestart_f( void ) {
 	// NERVE - SMF - read in gamestate or just default to GS_PLAYING
 	old_gs = atoi( Cvar_VariableString( "gamestate" ) );
 
-	if ( SV_GameIsSinglePlayer() || SV_GameIsCoop() ) {
+	if ( Com_GameIsSinglePlayer() || Com_GameIsCoop() ) {
 		new_gs = GS_PLAYING;
 	} else {
 		if ( Cmd_Argc() > 2 ) {
@@ -407,7 +407,7 @@ static void SV_MapRestart_f( void ) {
 		client->deltaStart = client->netchan.outgoingSequence;
 
 		if ( client->netchan.remoteAddress.type == NA_BOT ) {
-			if ( SV_GameIsSinglePlayer() || SV_GameIsCoop() ) {
+			if ( Com_GameIsSinglePlayer() || Com_GameIsCoop() ) {
 				continue;   // dont carry across bots in single player
 			}
 			isBot = qtrue;
@@ -424,7 +424,7 @@ static void SV_MapRestart_f( void ) {
 			// this generally shouldn't happen, because the client
 			// was connected before the level change
 			SV_DropClient( client, denied );
-			if ( ( !SV_GameIsSinglePlayer() ) || ( !isBot ) ) {
+			if ( ( !Com_GameIsSinglePlayer() ) || ( !isBot ) ) {
 				Com_Printf( "SV_MapRestart_f(%d): dropped client %i - denied!\n", delay, i ); // bk010125
 			}
 			continue;

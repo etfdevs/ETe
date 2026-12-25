@@ -102,6 +102,8 @@ typedef struct {
 	int restartTime;
 	int				time;
 
+	int				http_port;
+
 	// NERVE - SMF - net debugging
 	int bpsWindow[MAX_BPS_WINDOW];
 	int bpsWindowSteps;
@@ -354,6 +356,8 @@ extern cvar_t  *sv_zombietime;
 extern cvar_t  *sv_rconPassword;
 extern cvar_t  *sv_privatePassword;
 extern cvar_t  *sv_allowDownload;
+extern cvar_t  *sv_httpDownloads;
+extern cvar_t  *sv_httpServerPort;
 extern cvar_t  *sv_friendlyFire;        // NERVE - SMF
 extern cvar_t  *sv_maxlives;            // NERVE - SMF
 extern cvar_t  *sv_maxclients;
@@ -448,6 +452,7 @@ void SV_MasterGameCompleteStatus( void );     // NERVE - SMF
 //
 void SV_SetConfigstringNoUpdate( int index, const char *val );
 void SV_SetConfigstring( int index, const char *val );
+void SV_SetServerInfo( qboolean noUpdate );
 //void SV_UpdateConfigStrings( void );
 void SV_GetConfigstring( int index, char *buffer, int bufferSize );
 void SV_UpdateConfigstrings( client_t *client );
@@ -529,8 +534,6 @@ void        SV_RestartGameProgs( void );
 qboolean    SV_inPVS( const vec3_t p1, const vec3_t p2 );
 qboolean	SV_GetTag( int clientNum, int tagFileNumber, char *tagname, orientation_t * or );
 int			SV_LoadTag( const char* mod_name );
-qboolean    SV_GameIsSinglePlayer( void );
-qboolean    SV_GameIsCoop( void );
 void        SV_GameBinaryMessageReceived( int cno, const char *buf, int buflen, int commandTime );
 qboolean	SV_GameSnapshotCallback( int entityNum, int clientNum );
 

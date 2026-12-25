@@ -92,6 +92,7 @@ option(USE_SANITIZERS "Enable address, leak and undefined behavior sanitizers on
 option(USE_ASAN "Enable address sanitizer on supported compilers" OFF)
 option(USE_LSAN "Enable leak sanitizer on supported compilers" OFF)
 option(USE_UBSAN "Enable undefined behavior sanitizer on supported compilers" OFF)
+option(USE_MONGOOSE "Mongoose webserver on dedicated and client downloader on client" ON)
 option(BUILD_PARSER_TESTS "Build internal parser/lexer test harness" OFF)
 
 # Release build by default, set externally if you want something else

@@ -168,7 +168,7 @@ static void SV_Netchan_TransmitNextInQueue(client_t *client)
 	Com_DPrintf("#462 Netchan_TransmitNextFragment: popping a queued message for transmit\n");
 	netbuf = client->netchan_start_queue;
 
-	if( client->compat && !SV_GameIsSinglePlayer() )
+	if( client->compat && !Com_GameIsSinglePlayer() )
 		SV_Netchan_Encode(client, &netbuf->msg, netbuf->clientCommandString);
 
 	Netchan_Transmit(&client->netchan, netbuf->msg.cursize, netbuf->msg.data);
@@ -268,7 +268,7 @@ void SV_Netchan_Transmit( client_t *client, msg_t *msg)
 	}
 	else
 	{
-		if ( client->compat && !SV_GameIsSinglePlayer() )
+		if ( client->compat && !Com_GameIsSinglePlayer() )
 			SV_Netchan_Encode(client, msg, client->lastClientCommandString);
 		Netchan_Transmit( &client->netchan, msg->cursize, msg->data );
 	}
@@ -286,7 +286,7 @@ qboolean SV_Netchan_Process( client_t *client, msg_t *msg ) {
 	if ( !ret )
 		return qfalse;
 
-	if ( client->compat && !SV_GameIsSinglePlayer() )
+	if ( client->compat && !Com_GameIsSinglePlayer() )
 		SV_Netchan_Decode( client, msg );
 
 	return qtrue;
