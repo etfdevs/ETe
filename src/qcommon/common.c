@@ -3387,6 +3387,8 @@ Change to a new mod properly with cleaning up cvars before switching.
 */
 qboolean Com_GameRestart( int checksumFeed, qboolean clientRestart )
 {
+	int logMode;
+
 	// make sure no recursion can be triggered
 	if ( com_operation != COM_OPERATION_IDLE || !com_fullyInitialized ) {
 		Com_DPrintf( "Com_GameRestart: ignored (%s)\n", ( com_operation != COM_OPERATION_IDLE ) ? "already restarting" : "not fully initialized" );
@@ -3394,6 +3396,7 @@ qboolean Com_GameRestart( int checksumFeed, qboolean clientRestart )
 	}
 	{
 		com_operation = COM_OPERATION_GAME_RESTART;
+		logMode = com_logfile ? com_logfile->integer : 0;
 
 		// Persist any changed archive cvars/key bindings into the old mod/profile
 		// before teardown and Cvar_Restart discard them.
@@ -3427,6 +3430,12 @@ qboolean Com_GameRestart( int checksumFeed, qboolean clientRestart )
 		Com_CheckDefaultProfile();
 #endif
 
+		// Stop logging before FS shutdown so teardown messages cannot reopen
+		// the old mod's logfile. Remember the mode for the new game directory.
+		if ( com_logfile && com_logfile->integer ) {
+			Cvar_Set( "logfile", "0" );
+		}
+
 		if ( logfile != FS_INVALID_HANDLE ) {
 			FS_FCloseFile( logfile );
 			logfile = FS_INVALID_HANDLE;
@@ -3448,6 +3457,12 @@ qboolean Com_GameRestart( int checksumFeed, qboolean clientRestart )
 		// Clean out any user and VM created cvars
 		Cvar_Restart( qtrue );
 
+		// Keep logging disabled while the new filesystem starts; Cvar_Restart
+		// may have restored a startup-time logfile value.
+		if ( com_logfile ) {
+			Cvar_Set( "logfile", "0" );
+		}
+
 #ifndef DEDICATED
 		// Reparse pure paks and update cvars before FS startup
 		if ( CL_GameSwitch() )
@@ -3455,6 +3470,12 @@ qboolean Com_GameRestart( int checksumFeed, qboolean clientRestart )
 #endif
 
 		FS_Restart( checksumFeed );
+
+		// Restore console logging and journaling in the new game directory.
+		if ( logMode > 0 ) {
+			Cvar_Set( "logfile", va( "%i", logMode ) );
+		}
+		Com_InitJournaling();
 
 		Com_GetGameInfo();
 		// Load new configuration
