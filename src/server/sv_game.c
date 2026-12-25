@@ -789,6 +789,7 @@ void SV_ShutdownGameProgs( void ) {
 	}
 	if ( !gvm ) {
 		VM_ClearSlot( VM_GAME );
+		FS_VM_CloseFiles( H_QAGAME );
 		return;
 	}
 

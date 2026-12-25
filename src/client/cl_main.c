@@ -290,7 +290,7 @@ void CL_ResetLifecycleAfterError( void ) {
 	cl_lifecycle.suppressRestore = qfalse;
 	cl_lifecycle.restoreAttempted = qfalse;
 	cl_lifecycle.teardownDepth = 0;
-	CL_ClearStagedGameSwitch();
+	CL_ResetOldGame();
 }
 
 /*
@@ -1991,6 +1991,10 @@ static void CL_Connect_f( void ) {
 	cl_lifecycle.suppressRestore = qtrue;
 	CL_Disconnect( qtrue );
 	Con_Close();
+
+	// The new connection starts a fresh mod-switch transaction; do not keep
+	// an old-game target from a previous connection or failed restore.
+	CL_ResetOldGame();
 
 	Q_strncpyz( cls.servername, server, sizeof( cls.servername ) );
 

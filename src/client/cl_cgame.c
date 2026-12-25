@@ -583,6 +583,7 @@ void CL_ShutdownCGame( void ) {
 	Cmd_UnregisterArray( cl_cmds );
 	if ( !cgvm ) {
 		VM_ClearSlot( VM_CGAME );
+		FS_VM_CloseFiles( H_CGAME );
 		return;
 	}
 

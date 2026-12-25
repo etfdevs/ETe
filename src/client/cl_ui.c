@@ -1393,6 +1393,7 @@ void CL_ShutdownUI( void ) {
 	cls.uiStarted = qfalse;
 	if ( !uivm ) {
 		VM_ClearSlot( VM_UI );
+		FS_VM_CloseFiles( H_Q3UI );
 		return;
 	}
 	VM_Call( uivm, UI_SHUTDOWN );
