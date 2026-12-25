@@ -227,8 +227,8 @@ static void ARB_Lighting( const shaderStage_t* pStage, int bundle )
 	if ( !numIndexes )
 		return;
 
-	if ( tess.dlightWorldBlend ) {
-		// r_dlightMode 0 world surfaces: scale the already-lit framebuffer
+	if ( tess.light->flags & REF_DIRECTED_DLIGHT ) {
+		// BSP directed lights: scale the already-lit framebuffer
 		GL_State( GLS_SRCBLEND_DST_COLOR | GLS_DSTBLEND_ONE | GLS_DEPTHFUNC_EQUAL );
 	} else if ( tess.shader->sort < SS_OPAQUE ) {
 		GL_State( GLS_SRCBLEND_DST_COLOR | GLS_DSTBLEND_ONE | GLS_DEPTHFUNC_EQUAL );
@@ -251,8 +251,8 @@ static void ARB_Lighting_Fast( const shaderStage_t* pStage, int bundle )
 	if ( !tess.numIndexes )
 		return;
 
-	if ( tess.dlightWorldBlend ) {
-		// r_dlightMode 0 world surfaces: scale the already-lit framebuffer
+	if ( tess.light->flags & REF_DIRECTED_DLIGHT ) {
+		// BSP directed lights: scale the already-lit framebuffer
 		GL_State( GLS_SRCBLEND_DST_COLOR | GLS_DSTBLEND_ONE | GLS_DEPTHFUNC_EQUAL );
 	} else if ( tess.shader->sort < SS_OPAQUE ) {
 		GL_State( GLS_SRCBLEND_DST_COLOR | GLS_DSTBLEND_ONE | GLS_DEPTHFUNC_EQUAL );
@@ -306,11 +306,7 @@ void ARB_SetupLightParams( void )
 	if ( dl->linear ) {
 		fragmentProgram = (tess.shader->cullType == CT_TWO_SIDED) ? DLIGHT_LINEAR_ABS_FRAGMENT : DLIGHT_LINEAR_FRAGMENT;
 	} else if ( dl->flags & REF_DIRECTED_DLIGHT ) {
-		if ( tess.dlightWorldBlend ) {
-			fragmentProgram = (tess.shader->cullType == CT_TWO_SIDED) ? DLIGHT_DIRECTIONAL_WORLD_ABS_FRAGMENT : DLIGHT_DIRECTIONAL_WORLD_FRAGMENT;
-		} else {
-			fragmentProgram = (tess.shader->cullType == CT_TWO_SIDED) ? DLIGHT_DIRECTIONAL_ENTITY_ABS_FRAGMENT : DLIGHT_DIRECTIONAL_ENTITY_FRAGMENT;
-		}
+		fragmentProgram = (tess.shader->cullType == CT_TWO_SIDED) ? DLIGHT_DIRECTIONAL_BSP_ABS_FRAGMENT : DLIGHT_DIRECTIONAL_BSP_FRAGMENT;
 	} else {
 		fragmentProgram = (tess.shader->cullType == CT_TWO_SIDED) ? DLIGHT_ABS_FRAGMENT : DLIGHT_FRAGMENT;
 	}
@@ -519,7 +515,6 @@ static const char *ARB_BuildDlightFP( char *program, int programIndex )
 	qboolean fog = qfalse;
 	qboolean linear = qfalse;
 	qboolean directional = qfalse;
-	qboolean worldDirectional = qfalse;
 	qboolean abslight = qfalse;
 
 	program[0] = '\0';
@@ -529,10 +524,8 @@ static const char *ARB_BuildDlightFP( char *program, int programIndex )
 		case DLIGHT_ABS_FRAGMENT_FOG:
 		case DLIGHT_LINEAR_FRAGMENT_FOG:
 		case DLIGHT_LINEAR_ABS_FRAGMENT_FOG:
-		case DLIGHT_DIRECTIONAL_ENTITY_FRAGMENT_FOG:
-		case DLIGHT_DIRECTIONAL_ENTITY_ABS_FRAGMENT_FOG:
-		case DLIGHT_DIRECTIONAL_WORLD_FRAGMENT_FOG:
-		case DLIGHT_DIRECTIONAL_WORLD_ABS_FRAGMENT_FOG:
+		case DLIGHT_DIRECTIONAL_BSP_FRAGMENT_FOG:
+		case DLIGHT_DIRECTIONAL_BSP_ABS_FRAGMENT_FOG:
 			fog = qtrue;
 			break;
 	}
@@ -547,24 +540,11 @@ static const char *ARB_BuildDlightFP( char *program, int programIndex )
 	}
 
 	switch ( programIndex ) {
-		case DLIGHT_DIRECTIONAL_ENTITY_FRAGMENT:
-		case DLIGHT_DIRECTIONAL_ENTITY_FRAGMENT_FOG:
-		case DLIGHT_DIRECTIONAL_ENTITY_ABS_FRAGMENT:
-		case DLIGHT_DIRECTIONAL_ENTITY_ABS_FRAGMENT_FOG:
-		case DLIGHT_DIRECTIONAL_WORLD_FRAGMENT:
-		case DLIGHT_DIRECTIONAL_WORLD_FRAGMENT_FOG:
-		case DLIGHT_DIRECTIONAL_WORLD_ABS_FRAGMENT:
-		case DLIGHT_DIRECTIONAL_WORLD_ABS_FRAGMENT_FOG:
+		case DLIGHT_DIRECTIONAL_BSP_FRAGMENT:
+		case DLIGHT_DIRECTIONAL_BSP_FRAGMENT_FOG:
+		case DLIGHT_DIRECTIONAL_BSP_ABS_FRAGMENT:
+		case DLIGHT_DIRECTIONAL_BSP_ABS_FRAGMENT_FOG:
 			directional = qtrue;
-			break;
-	}
-
-	switch ( programIndex ) {
-		case DLIGHT_DIRECTIONAL_WORLD_FRAGMENT:
-		case DLIGHT_DIRECTIONAL_WORLD_FRAGMENT_FOG:
-		case DLIGHT_DIRECTIONAL_WORLD_ABS_FRAGMENT:
-		case DLIGHT_DIRECTIONAL_WORLD_ABS_FRAGMENT_FOG:
-			worldDirectional = qtrue;
 			break;
 	}
 
@@ -573,10 +553,8 @@ static const char *ARB_BuildDlightFP( char *program, int programIndex )
 		case DLIGHT_ABS_FRAGMENT_FOG:
 		case DLIGHT_LINEAR_ABS_FRAGMENT:
 		case DLIGHT_LINEAR_ABS_FRAGMENT_FOG:
-		case DLIGHT_DIRECTIONAL_ENTITY_ABS_FRAGMENT:
-		case DLIGHT_DIRECTIONAL_ENTITY_ABS_FRAGMENT_FOG:
-		case DLIGHT_DIRECTIONAL_WORLD_ABS_FRAGMENT:
-		case DLIGHT_DIRECTIONAL_WORLD_ABS_FRAGMENT_FOG:
+		case DLIGHT_DIRECTIONAL_BSP_ABS_FRAGMENT:
+		case DLIGHT_DIRECTIONAL_BSP_ABS_FRAGMENT_FOG:
 			abslight = qtrue;
 			break;
 	}
@@ -734,12 +712,12 @@ static const char *ARB_BuildDlightFP( char *program, int programIndex )
 		}
 	}
 
-	if ( worldDirectional ) {
-		// r_dlightMode 0 world-directed surfaces scale the already-lit
+	if ( directional ) {
+		// BSP directed lights (world + bmodels): scale the already-lit
 		// framebuffer instead of adding the diffuse texture again; the blend
 		// state uses DST_COLOR for this path so the result is
-		// dst * (1 + light * modulate). Model/bmodel directed lights stay on
-		// the additive pmlight path below.
+		// dst * (1 + light * modulate). Directed lights on non-BSP models use
+		// entity lighting instead of this shader.
 		if ( fog ) {
 			strcat( program,
 			"TEMP fog; \n"
@@ -1233,7 +1211,7 @@ qboolean ARB_UpdatePrograms( void )
 	if ( !ARB_CompileProgram( Vertex, va( dlightVP, fogLevelVPCode ), programs[ DLIGHT_VERTEX_FOG_LEVEL ] ) )
 		return qfalse;
 
-	for ( i = DLIGHT_FRAGMENT; i <= DLIGHT_DIRECTIONAL_WORLD_ABS_FRAGMENT_FOG; i++ ) {
+	for ( i = DLIGHT_FRAGMENT; i <= DLIGHT_DIRECTIONAL_BSP_ABS_FRAGMENT_FOG; i++ ) {
 		program = ARB_BuildDlightFP( buf, i );
 		if ( !ARB_CompileProgram( Fragment, program, programs[ i ] ) ) {
 			return qfalse;

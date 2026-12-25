@@ -1854,7 +1854,6 @@ typedef struct shaderCommands_s
 	const dlight_t* light;
 	qboolean	dlightPass;
 	qboolean	dlightUpdateParams;
-	qboolean	dlightWorldBlend;	// directed light uses the world BSP blend
 	cullType_t	cullType;
 #endif
 
@@ -2509,19 +2508,14 @@ typedef enum {
 	DLIGHT_LINEAR_ABS_FRAGMENT,
 	DLIGHT_LINEAR_ABS_FRAGMENT_FOG,
 
-	DLIGHT_DIRECTIONAL_ENTITY_FRAGMENT,
-	DLIGHT_DIRECTIONAL_ENTITY_FRAGMENT_FOG,
+	// BSP directed variant (world and brush models): uses the same result as
+	// the r_dlightMode 0 pass (DST_COLOR). Directed lights on non-BSP models
+	// stay on entity lighting.
+	DLIGHT_DIRECTIONAL_BSP_FRAGMENT,
+	DLIGHT_DIRECTIONAL_BSP_FRAGMENT_FOG,
 
-	DLIGHT_DIRECTIONAL_ENTITY_ABS_FRAGMENT,
-	DLIGHT_DIRECTIONAL_ENTITY_ABS_FRAGMENT_FOG,
-
-	// world BSP directed variant: uses the same result as the r_dlightMode 0
-	// world pass (DST_COLOR), while entity/model directed lights stay additive
-	DLIGHT_DIRECTIONAL_WORLD_FRAGMENT,
-	DLIGHT_DIRECTIONAL_WORLD_FRAGMENT_FOG,
-
-	DLIGHT_DIRECTIONAL_WORLD_ABS_FRAGMENT,
-	DLIGHT_DIRECTIONAL_WORLD_ABS_FRAGMENT_FOG,
+	DLIGHT_DIRECTIONAL_BSP_ABS_FRAGMENT,
+	DLIGHT_DIRECTIONAL_BSP_ABS_FRAGMENT_FOG,
 #endif
 	SPRITE_FRAGMENT,
 #ifdef USE_FBO

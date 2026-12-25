@@ -2738,25 +2738,25 @@ first drawable stage for model shaders that never got a lighting stage because
 they have no lightmap stage.
 ====================
 */
-int R_GetDlightStage( const shader_t *shader, int *bundle )
+int R_GetDlightStage( const shader_t *dl_shader, int *bundle )
 {
 	int i;
 
-	if ( shader->lightingStage >= 0 ) {
-		*bundle = shader->lightingBundle;
-		return shader->lightingStage;
+	if ( dl_shader->lightingStage >= 0 ) {
+		*bundle = dl_shader->lightingBundle;
+		return dl_shader->lightingStage;
 	}
 
-	if ( shader->isSky || ( shader->surfaceFlags & ( SURF_NODLIGHT | SURF_SKY ) ) ) {
+	if ( dl_shader->isSky || ( dl_shader->surfaceFlags & ( SURF_NODLIGHT | SURF_SKY ) ) ) {
 		return -1;
 	}
 
-	if ( shader->sort == SS_ENVIRONMENT || shader->sort >= SS_FOG ) {
+	if ( dl_shader->sort == SS_ENVIRONMENT || dl_shader->sort >= SS_FOG ) {
 		return -1;
 	}
 
-	for ( i = 0; i < shader->numUnfoggedPasses; i++ ) {
-		const shaderStage_t *st = shader->stages[i];
+	for ( i = 0; i < dl_shader->numUnfoggedPasses; i++ ) {
+		const shaderStage_t *st = dl_shader->stages[i];
 		if ( st && st->active && !st->bundle[0].isLightmap && st->bundle[0].image[0] ) {
 			*bundle = 0;
 			return i;
@@ -2767,11 +2767,11 @@ int R_GetDlightStage( const shader_t *shader, int *bundle )
 }
 
 
-qboolean R_ShaderCanDlight( const shader_t *shader )
+qboolean R_ShaderCanDlight( const shader_t *dl_shader )
 {
 	int bundle;
 
-	return R_GetDlightStage( shader, &bundle ) >= 0 ? qtrue : qfalse;
+	return R_GetDlightStage( dl_shader, &bundle ) >= 0 ? qtrue : qfalse;
 }
 #endif // USE_PMLIGHT
 

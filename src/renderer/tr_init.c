@@ -1868,7 +1868,11 @@ static void R_Register( void )
 	r_dlightMode = ri.Cvar_Get( "r_dlightMode", "1", CVAR_ARCHIVE );
 #endif
 	ri.Cvar_CheckRange( r_dlightMode, "0", "2", CV_INTEGER );
-	ri.Cvar_SetDescription( r_dlightMode, "Dynamic light mode:\n 0: VET 'fake' dynamic lights\n 1: High-quality per-pixel dynamic lights, slightly faster than VET's on modern hardware\n 2: Same as 1 but applies to all MD3/MDC/MDM/IQM models too" );
+	ri.Cvar_SetDescription( r_dlightMode, "Dynamic light mode:\n"
+		" 0: vanilla ET dynamic lights\n"
+		" 1: per-pixel pmlight ball/linear lights on world and brush models; models use entity lighting\n"
+		" 2: same as 1, plus per-pixel pmlight ball/linear lights on MD3/MDC/MDM/MDS/IQM/CMesh models\n"
+		"\nDirected lights keep vanilla-style lighting in all modes: BSP geometry uses the directed ARB path, non-BSP models use entity lighting." );
 	r_dlightScale = ri.Cvar_Get( "r_dlightScale", "0.5", CVAR_ARCHIVE_ND );
 	ri.Cvar_CheckRange( r_dlightScale, "0.1", "1", CV_FLOAT );
 	ri.Cvar_SetDescription( r_dlightScale, "Scales dynamic light radius" );
