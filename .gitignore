@@ -203,3 +203,17 @@ src/curl-7.58.0/tests/libtest/.deps
 src/curl-7.58.0/tests/server/.deps
 *.la
 *.lo
+
+
+#############
+## Local
+#############
+/session-*.md
+src/renderer2/
+.claude/
+.codegraph/
+.mcp.json
+opencode.jsonc
+/log.txt
+*.log
+*.7z

@@ -4,6 +4,8 @@
 # Windows CMD does not like LF in batch files
 *.bat text eol=crlf
 
+*.sh text eol=lf
+
 # Custom for Visual Studio
 *.cs     diff=csharp
 *.sln    merge=union
