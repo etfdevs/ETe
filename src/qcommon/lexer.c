@@ -164,7 +164,7 @@ void PS_CreatePunctuationTable( script_t *script, const punctuation_t *punctuati
 		newp = &punctuations[i];
 		lastp = -1;
 		//sort the punctuations in this table entry on length (longer punctuations first)
-		for ( n = script->punctuationtable[(unsigned int) newp->p[0]]; n >= 0; n = script->nextpunctuation[n] )
+		for ( n = script->punctuationtable[(unsigned char) newp->p[0]]; n >= 0; n = script->nextpunctuation[n] )
 		{
 			p = &punctuations[n];
 			if ( strlen( p->p ) < strlen( newp->p ) ) {
@@ -173,7 +173,7 @@ void PS_CreatePunctuationTable( script_t *script, const punctuation_t *punctuati
 					script->nextpunctuation[lastp] = i;
 				}
 				else {
-					script->punctuationtable[(unsigned int) newp->p[0]] = i;
+					script->punctuationtable[(unsigned char) newp->p[0]] = i;
 				}
 				break;
 			}
@@ -185,7 +185,7 @@ void PS_CreatePunctuationTable( script_t *script, const punctuation_t *punctuati
 				script->nextpunctuation[lastp] = i;
 			}
 			else {
-				script->punctuationtable[(unsigned int) newp->p[0]] = i;
+				script->punctuationtable[(unsigned char) newp->p[0]] = i;
 			}
 		}
 	}
@@ -235,6 +235,7 @@ void Q_PRINTF_FUNC(2, 3) QDECL ScriptError(script_t *script, const char *fmt, ..
 	char text[MAXPRINTMSG];
 	va_list ap;
 
+	script->error = qtrue;
 	if ( script->flags & SCFL_NOERRORS ) {
 		return;
 	}
@@ -298,7 +299,7 @@ static int PS_ReadWhiteSpace( script_t *script ) {
 	while ( 1 )
 	{
 		//skip white space
-		while ( *script->script_p <= ' ' )
+		while ( (unsigned char)*script->script_p <= ' ' )
 		{
 			if ( !*script->script_p ) {
 				return 0;
@@ -335,6 +336,7 @@ static int PS_ReadWhiteSpace( script_t *script ) {
 				{
 					script->script_p++;
 					if ( !*script->script_p ) {
+						ScriptError( script, "unterminated comment" );
 						return 0;
 					}
 					if ( *script->script_p == '\n' ) {
@@ -366,7 +368,7 @@ static int PS_ReadWhiteSpace( script_t *script ) {
 // Changes Globals:		-
 //============================================================================
 static int PS_ReadEscapeCharacter( script_t *script, char *ch ) {
-	int c, val;
+	int c, val, digits;
 
 	//step over the leading '\\'
 	script->script_p++;
@@ -387,18 +389,22 @@ static int PS_ReadEscapeCharacter( script_t *script, char *ch ) {
 	case 'x':
 	{
 		script->script_p++;
-		for (val = 0; ;script->script_p++)
+		for ( val = 0, digits = 0; ;script->script_p++, digits++ )
 		{
 			c = *script->script_p;
 			if ( c >= '0' && c <= '9' )
 				c = c - '0';
-			else if ( c >= 'A' && c <= 'Z' )
+			else if ( c >= 'A' && c <= 'F' )
 				c = c - 'A' + 10;
-			else if ( c >= 'a' && c <= 'z' )
+			else if ( c >= 'a' && c <= 'f' )
 				c = c - 'a' + 10;
 			else
 				break;
 			val = ( val << 4 ) + c;
+		}
+		if ( digits == 0 ) {
+			ScriptError( script, "missing digits in hex escape" );
+			return 0;
 		}
 		script->script_p--;
 		if ( val > 0xFF ) {
@@ -412,6 +418,7 @@ static int PS_ReadEscapeCharacter( script_t *script, char *ch ) {
 	{
 		if ( *script->script_p < '0' || *script->script_p > '9' ) {
 			ScriptError( script, "unknown escape char" );
+			return 0;
 		}
 		for ( val = 0; ;script->script_p++ )
 		{
@@ -571,10 +578,11 @@ static void NumberValue( char *string, int subtype, unsigned int *intvalue,
 		{
 			if ( *string == '.' ) {
 				if ( dotfound ) {
-					return;
+					break;
 				}
 				dotfound = 10;
 				string++;
+				continue;
 			} //end if
 			if ( dotfound ) {
 				*floatvalue = *floatvalue + ( float )( *string - '0' ) /
@@ -621,6 +629,19 @@ static void NumberValue( char *string, int subtype, unsigned int *intvalue,
 		*floatvalue = (float)*intvalue;
 	} //end else if
 } //end of the function NumberValue
+/*static ID_INLINE int internal__CheckString( script_t *script, const char* str )
+{
+	int i;
+
+	for( i = 0; str[i] != '\0'; i++ )
+	{
+		if( script->script_p[i] != str[i] )
+		{
+			return 0;
+		}
+	}
+	return 1;
+}*/
 //============================================================================
 //
 // Parameter:				-
@@ -634,6 +655,7 @@ static int PS_ReadNumber( script_t *script, token_t *token ) {
 
 	token->type = TT_NUMBER;
 	//check for a hexadecimal number
+	//(a bare 0x is accepted as zero, matching the original parser behavior)
 	if ( *script->script_p == '0' &&
 		 ( *( script->script_p + 1 ) == 'x' ||
 		   *( script->script_p + 1 ) == 'X' ) ) {
@@ -654,15 +676,15 @@ static int PS_ReadNumber( script_t *script, token_t *token ) {
 		} //end while
 		token->subtype |= TT_HEX;
 	} //end if
-#ifdef BINARYNUMBERS
 	//check for a binary number
+	//(a bare 0b is accepted as zero, matching the 0x behavior above)
 	else if ( *script->script_p == '0' &&
 			  ( *( script->script_p + 1 ) == 'b' ||
 				*( script->script_p + 1 ) == 'B' ) ) {
 		token->string[len++] = *script->script_p++;
 		token->string[len++] = *script->script_p++;
 		c = *script->script_p;
-		//hexadecimal
+		//binary
 		while ( c == '0' || c == '1' )
 		{
 			token->string[len++] = *script->script_p++;
@@ -674,7 +696,6 @@ static int PS_ReadNumber( script_t *script, token_t *token ) {
 		} //end while
 		token->subtype |= TT_BINARY;
 	} //end if
-#endif //BINARYNUMBERS
 	else //decimal or octal integer or floating point number
 	{
 		octal = qfalse;
@@ -686,6 +707,9 @@ static int PS_ReadNumber( script_t *script, token_t *token ) {
 		{
 			c = *script->script_p;
 			if ( c == '.' ) {
+				if ( dot ) {
+					break;
+				}
 				dot = qtrue;
 			} else if ( c == '8' || c == '9' ) {
 				octal = qfalse;
@@ -787,7 +811,7 @@ int PS_ReadPunctuation( script_t *script, token_t *token ) {
 	const punctuation_t *punc;
 
 #ifdef PUNCTABLE
-	for ( n = script->punctuationtable[(unsigned int)*script->script_p]; n >= 0; n = script->nextpunctuation[n] )
+	for ( n = script->punctuationtable[(unsigned char)*script->script_p]; n >= 0; n = script->nextpunctuation[n] )
 	{
 		punc = &script->punctuations[n];
 #else
@@ -845,6 +869,9 @@ int PS_ReadPunctuation( script_t *script, token_t *token ) {
 // Changes Globals:		-
 //============================================================================
 int PS_ReadToken( script_t *script, token_t *token ) {
+	if ( script->error ) {
+		return 0;
+	}
 	//if there is a token available (from UnreadToken)
 	if ( script->tokenavailable ) {
 		script->tokenavailable = 0;
@@ -1310,6 +1337,7 @@ script_t *LoadScriptFile( const char *filename ) {
 	script->end_p = &script->buffer[length];
 	//set if there's a token available in script->token
 	script->tokenavailable = 0;
+	script->error = 0;
 	//
 	script->line = 1;
 	script->lastline = 1;
@@ -1348,6 +1376,7 @@ script_t *LoadScriptMemory(const char *ptr, int length, const char *name)
 	script->end_p = &script->buffer[length];
 	//set if there's a token available in script->token
 	script->tokenavailable = 0;
+	script->error = 0;
 	//
 	script->line = 1;
 	script->lastline = 1;

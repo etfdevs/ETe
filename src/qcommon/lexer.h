@@ -160,6 +160,7 @@ typedef struct token_s
 	const char *endwhitespace_p;          //start of white space before token
 	int line;                       //line the token was on
 	int linescrossed;               //lines crossed in white space
+	int expansionDepth;             //macro expansion depth for recursion protection
 	struct token_s *next;           //next token in chain
 } token_t;
 
@@ -178,6 +179,7 @@ typedef struct script_s
 	int lastline;                         //line before reading token
 	int tokenavailable;                   //set by UnreadLastToken
 	int flags;                            //several script flags
+	int error;                            //set when a lexer error occurs
 	const punctuation_t *punctuations;    //the punctuations used in the script
 	int *punctuationtable;                //ASCII table with punctuations
 	int *nextpunctuation;                 //next punctuation in chain

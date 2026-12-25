@@ -74,6 +74,7 @@ typedef struct indent_s
 {
 	int type;                               //indent type
 	int skip;                               //true if skipping current indent
+	int skipElse;							//true if any following else sections should be skipped
 	script_t *script;                       //script the indent was in
 	struct indent_s *next;                  //next indent on the indent stack
 } indent_t;
@@ -112,7 +113,7 @@ int PC_CheckTokenString( source_t *source, const char *string );
 //unread the given token
 void PC_UnreadToken( source_t *source, token_t *token );
 //read a token only if on the same line, lines are concatenated with a slash
-int PC_ReadLine( source_t *source, token_t *token );
+int PC_ReadLine( source_t *source, token_t *token, int multiline );
 //returns true if there was a white space in front of the token
 int PC_WhiteSpaceBeforeToken( token_t *token );
 //add a define to the source

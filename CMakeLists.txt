@@ -92,6 +92,7 @@ option(USE_SANITIZERS "Enable address, leak and undefined behavior sanitizers on
 option(USE_ASAN "Enable address sanitizer on supported compilers" OFF)
 option(USE_LSAN "Enable leak sanitizer on supported compilers" OFF)
 option(USE_UBSAN "Enable undefined behavior sanitizer on supported compilers" OFF)
+option(BUILD_PARSER_TESTS "Build internal parser/lexer test harness" OFF)
 
 # Release build by default, set externally if you want something else
 if(NOT CMAKE_CONFIGURATION_TYPES AND NOT CMAKE_BUILD_TYPE)
@@ -116,6 +117,29 @@ include(server)
 include(renderer_opengl)
 include(renderer_vulkan)
 include(client)
+
+if (BUILD_PARSER_TESTS)
+	enable_testing()
+	add_executable(parser_tests
+		"${CMAKE_CURRENT_SOURCE_DIR}/tests/parser_tests.c"
+		"${SOURCE_DIR}/qcommon/parser.c"
+		"${SOURCE_DIR}/qcommon/parser.h"
+		"${SOURCE_DIR}/qcommon/lexer.c"
+		"${SOURCE_DIR}/qcommon/lexer.h"
+	)
+	target_include_directories(parser_tests PRIVATE
+		"${SOURCE_DIR}/qcommon"
+		"${SOURCE_DIR}/renderercommon"
+	)
+	target_link_libraries(parser_tests PRIVATE c_compiler_opts)
+	set_target_properties(parser_tests PROPERTIES
+		FOLDER Tests
+		RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tests"
+		RUNTIME_OUTPUT_DIRECTORY_DEBUG "${CMAKE_BINARY_DIR}/tests"
+		RUNTIME_OUTPUT_DIRECTORY_RELEASE "${CMAKE_BINARY_DIR}/tests"
+	)
+	add_test(NAME parser_tests COMMAND parser_tests)
+endif()
 
 if (USE_SANITIZERS)
 	set(USE_ASAN ON CACHE BOOL "Enable address sanitizer" FORCE)
