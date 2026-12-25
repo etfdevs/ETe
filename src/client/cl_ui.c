@@ -1392,6 +1392,7 @@ void CL_ShutdownUI( void ) {
 	Key_SetCatcher( Key_GetCatcher() & ~KEYCATCH_UI );
 	cls.uiStarted = qfalse;
 	if ( !uivm ) {
+		VM_ClearSlot( VM_UI );
 		return;
 	}
 	VM_Call( uivm, UI_SHUTDOWN );
@@ -1411,10 +1412,9 @@ CL_InitUI
 void CL_InitUI( void ) {
 	int v;
 
-
 	uivm = VM_Create( VM_UI, CL_UISystemCalls, UI_DllSyscall, VMI_NATIVE );
 	if ( !uivm ) {
-		if ( cl_connectedToPureServer && CL_GameSwitch() ) {
+		/*if ( cl_connectedToPureServer && CL_GameSwitch() ) {
 			// server-side modification may require and reference only single custom ui.qvm
 			// so allow referencing everything until we download all files
 			// new gamestate will be requested after downloads complete
@@ -1424,11 +1424,11 @@ void CL_InitUI( void ) {
 			//FS_PureServerSetLoadedPaks( "", "" );
 			uivm = VM_Create( VM_UI, CL_UISystemCalls, UI_DllSyscall, VMI_NATIVE );
 			if ( !uivm ) {
-				Com_Error( ERR_DROP, "VM_Create on UI failed\n\nMake sure " S_COLOR_GREEN "%s" S_COLOR_NULL " exists in the mod folder (%s)\nIf it does not, the mod may be incompatible with your system or a file extraction error has occured!", SYS_DLLNAME_UI, FS_GetCurrentGameDir() );
+				Com_Error( ERR_FATAL, "VM_Create on UI failed\n\nMake sure " S_COLOR_GREEN "%s" S_COLOR_NULL " exists in the mod folder (%s)\nIf it does not, the mod may be incompatible with your system or a file extraction error has occured!", SYS_DLLNAME_UI, FS_GetCurrentGameDir() );
 			}
-		} else {
-			Com_Error( ERR_DROP, "VM_Create on UI failed\n\nMake sure " S_COLOR_GREEN "%s" S_COLOR_NULL " exists in the mod folder (%s)\nIf it does not, the mod may be incompatible with your system or a file extraction error has occured!", SYS_DLLNAME_UI, FS_GetCurrentGameDir() );
-		}
+		} else {*/
+			Com_Error( ERR_FATAL, "VM_Create on UI failed\n\nMake sure " S_COLOR_GREEN "%s" S_COLOR_NULL " exists in the mod folder (%s)\nIf it does not, the mod may be incompatible with your system or a file extraction error has occured!", SYS_DLLNAME_UI, FS_GetCurrentGameDir() );
+		//}
 	}
 
 	// sanity check
@@ -1438,7 +1438,7 @@ void CL_InitUI( void ) {
 		VM_Free( uivm );
 		uivm = NULL;
 
-		Com_Error( ERR_DROP, "User Interface is version %d, expected %d", v, UI_API_VERSION );
+		Com_Error( ERR_FATAL, "User Interface is version %d, expected %d", v, UI_API_VERSION );
 		cls.uiStarted = qfalse;
 	}
 	else {

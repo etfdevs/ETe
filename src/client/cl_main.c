@@ -74,7 +74,6 @@ cvar_t	*cl_serverStatusResendTime;
 
 // NERVE - SMF - localization
 cvar_t	*cl_language;
-cvar_t	*cl_debugTranslation;
 // -NERVE - SMF
 
 cvar_t  *cl_profile;
@@ -83,6 +82,7 @@ cvar_t  *cl_defaultProfile;
 static cvar_t	*cl_demorecording; // fretn
 static cvar_t	*cl_demofilename; // bani
 static cvar_t	*cl_demooffset; // bani
+static cvar_t	*cl_wavefilerecord;
 static cvar_t	*cl_silentRecord;
 
 cvar_t  *cl_waverecording; //bani
@@ -147,8 +147,158 @@ netadr_t			rcon_address;
 
 char				cl_oldGame[ MAX_QPATH ];
 qboolean			cl_oldGameSet;
-static	qboolean	noGameRestart = qfalse;
-static	qboolean	cl_shutdownQuit = qfalse;
+clLifecycle_t		cl_lifecycle;
+
+static void CL_BeginTeardown( void ) {
+	cl_lifecycle.teardownDepth++;
+}
+
+static void CL_EndTeardown( void ) {
+	if ( cl_lifecycle.teardownDepth > 0 ) {
+		cl_lifecycle.teardownDepth--;
+	}
+}
+
+static void CL_ClearStagedGameSwitch( void ) {
+	cl_lifecycle.stagedGameSwitch = qfalse;
+	cl_lifecycle.stagedGame[0] = '\0';
+	cl_lifecycle.stagedReconnectArgs[0] = '\0';
+}
+
+/*
+====================
+CL_StageGameSwitch
+
+Keep a server-requested fs_game change pending until its required paks are
+present, so downloads happen while the currently active mod stays intact.
+====================
+*/
+void CL_StageGameSwitch( const char *game ) {
+	Q_strncpyz( cl_lifecycle.stagedGame, game ? game : "", sizeof( cl_lifecycle.stagedGame ) );
+	Cvar_VariableStringBuffer( "cl_reconnectArgs", cl_lifecycle.stagedReconnectArgs, sizeof( cl_lifecycle.stagedReconnectArgs ) );
+	cl_lifecycle.stagedGameSwitch = qtrue;
+	cl_lifecycle.restoreAttempted = qfalse;
+	Com_DPrintf( "CL_StageGameSwitch: staged fs_game '%s' (active '%s')\n",
+		cl_lifecycle.stagedGame, Cvar_VariableString( "fs_game" ) );
+}
+
+/*
+====================
+CL_CommitStagedGameSwitch
+
+Apply the pending fs_game change and restart the filesystem/client modules.
+Returns false only if the restart was rejected before changing the filesystem.
+====================
+*/
+static qboolean CL_CommitStagedGameSwitch( void ) {
+	char	previousGame[MAX_CVAR_VALUE_STRING];
+	char	targetGame[MAX_CVAR_VALUE_STRING];
+	char	reconnectArgs[MAX_CVAR_VALUE_STRING];
+	qboolean result;
+
+	if ( !cl_lifecycle.stagedGameSwitch ) {
+		return qtrue;
+	}
+
+	Q_strncpyz( previousGame, Cvar_VariableString( "fs_game" ), sizeof( previousGame ) );
+	Q_strncpyz( targetGame, cl_lifecycle.stagedGame, sizeof( targetGame ) );
+	Q_strncpyz( reconnectArgs, cl_lifecycle.stagedReconnectArgs, sizeof( reconnectArgs ) );
+	CL_ClearStagedGameSwitch();
+
+	Com_DPrintf( "CL_CommitStagedGameSwitch: switching fs_game '%s' -> '%s'\n", previousGame, targetGame );
+
+	Cvar_Set( "fs_game", targetGame );
+	Cvar_SetModified( "fs_game", qtrue );
+
+	CL_SetGameSwitch( qtrue );
+	result = FS_ConditionalRestart( clc.checksumFeed, qtrue );
+	CL_SetGameSwitch( qfalse );
+
+	Cvar_Set( "cl_reconnectArgs", reconnectArgs );
+
+	if ( !result ) {
+		Com_Printf( S_COLOR_YELLOW "CL_CommitStagedGameSwitch: failed to switch to '%s'\n",
+			targetGame[0] ? targetGame : "(basegame)" );
+		Cvar_Set( "fs_game", previousGame );
+		Cvar_SetModified( "fs_game", qfalse );
+		return qfalse;
+	}
+
+	return qtrue;
+}
+
+/*
+====================
+CL_SetGameSwitch
+
+Explicit mod-switch state replacing the old cls.gameSwitch flag.
+====================
+*/
+void CL_SetGameSwitch( qboolean active ) {
+	if ( active ) {
+		if ( cl_lifecycle.phase == CL_LIFECYCLE_SHUTTING_DOWN ) {
+			Com_DPrintf( "CL_SetGameSwitch: ignored while shutting down\n" );
+			return;
+		}
+		cl_lifecycle.phase = CL_LIFECYCLE_GAME_SWITCH;
+		cl_lifecycle.restoreAttempted = qfalse;
+	} else if ( cl_lifecycle.phase == CL_LIFECYCLE_GAME_SWITCH ) {
+		cl_lifecycle.phase = CL_LIFECYCLE_IDLE;
+	}
+}
+
+/*
+====================
+CL_IsShuttingDown
+
+True while explicit shutdown or client VM/renderer/file teardown is active.
+Com_Error uses this to escalate recoverable errors to a clean fatal exit.
+====================
+*/
+/*
+====================
+CL_CancelGameRestore
+
+Prevent a disconnect triggered by an ongoing quit/dedicated-mode switch from
+restoring the previous mod and restarting client subsystems.
+====================
+*/
+void CL_CancelGameRestore( void ) {
+	cl_lifecycle.suppressRestore = qtrue;
+}
+
+qboolean CL_IsShuttingDown( void ) {
+	return ( cl_lifecycle.phase == CL_LIFECYCLE_SHUTTING_DOWN || cl_lifecycle.teardownDepth > 0 ) ? qtrue : qfalse;
+}
+
+/*
+====================
+CL_ResetLifecycleAfterError
+
+Called by Com_Error on recoverable aborts after cleanup has completed and
+before longjmp returns to the main loop.
+====================
+*/
+void CL_ResetLifecycleAfterError( void ) {
+	cl_lifecycle.phase = CL_LIFECYCLE_IDLE;
+	cl_lifecycle.disconnectActive = qfalse;
+	cl_lifecycle.suppressRestore = qfalse;
+	cl_lifecycle.restoreAttempted = qfalse;
+	cl_lifecycle.teardownDepth = 0;
+	CL_ClearStagedGameSwitch();
+}
+
+/*
+====================
+CL_CanStartIntroCinematics
+
+Do not schedule intro cinematics while a connection/load is in progress;
+they would be rejected by CL_PlayCinematic_f and leave stale state.
+====================
+*/
+qboolean CL_CanStartIntroCinematics( void ) {
+	return ( cls.state == CA_DISCONNECTED || cls.state == CA_CINEMATIC ) ? qtrue : qfalse;
+}
 
 #ifdef USE_CURL
 download_t			download;
@@ -191,7 +341,7 @@ static void CL_InitRef( void );
 static void CL_ShutdownRef( refShutdownCode_t code );
 static void CL_InitGLimp_Cvars( void );
 
-static void CL_NextDemo( void );
+static void CL_NextDemo( const char *command );
 
 /*
 ===============
@@ -204,10 +354,6 @@ void CL_CDDialog( void ) {
 	cls.cddialog = qtrue;	// start it next frame
 }
 
-
-// fretn
-//void CL_WriteWaveClose( void );
-//void CL_WavStopRecord_f( void );
 
 /*
 =======================================================================
@@ -731,6 +877,14 @@ CL_DemoCompleted
 =================
 */
 static void CL_DemoCompleted( void ) {
+	char	nextDemo[MAX_CVAR_VALUE_STRING];
+	char	previousGame[MAX_CVAR_VALUE_STRING];
+	char	activeGame[MAX_CVAR_VALUE_STRING];
+
+	Cvar_VariableStringBuffer( "nextdemo", nextDemo, sizeof( nextDemo ) );
+	Cvar_VariableStringBuffer( "fs_game", previousGame, sizeof( previousGame ) );
+	Cvar_Set( "nextdemo", "" );
+
 	if ( com_timedemo->integer ) {
 		int	time;
 
@@ -741,14 +895,27 @@ static void CL_DemoCompleted( void ) {
 		}
 	}
 
-	// fretn
-	//if ( clc.waverecording ) {
-	//	CL_WriteWaveClose();
-	//	clc.waverecording = qfalse;
-	//}
+	if ( CL_WaveRecording() ) {
+		CL_WavStopRecord_f();
+	}
 
-	CL_Disconnect( qtrue );
-	CL_NextDemo();
+	SCR_StopCinematic();
+	Cvar_Set( "com_errorMessage", "" );
+	if ( !CL_Disconnect( qfalse ) ) { // restart client if not done already
+		CL_FlushMemory();
+	}
+	if ( uivm ) {
+		VM_Call( uivm, UI_SET_ACTIVE_MENU, UIMENU_MAIN );
+	}
+
+	// A restore to a different game dir must not run a queued command from the
+	// previous mod context (e.g. a mod-specific demo/command).
+	Cvar_VariableStringBuffer( "fs_game", activeGame, sizeof( activeGame ) );
+	if ( Q_stricmp( previousGame, activeGame ) != 0 ) {
+		nextDemo[0] = '\0';
+	}
+
+	CL_NextDemo( nextDemo );
 }
 
 
@@ -988,6 +1155,11 @@ static void CL_PlayDemo_f( void ) {
 
 	cls.state = CA_CONNECTED;
 	clc.demoplaying = qtrue;
+
+	if ( cl_wavefilerecord && cl_wavefilerecord->integer ) {
+		CL_WavRecord_f();
+	}
+
 	Q_strncpyz( cls.servername, shortname, sizeof( cls.servername ) );
 
 	if ( protocol <= OLD_PROTOCOL_VERSION )
@@ -1018,19 +1190,17 @@ Called when a demo or cinematic finishes
 If the "nextdemo" cvar is set, that command will be issued
 ==================
 */
-static void CL_NextDemo( void ) {
-	const char *s;
-
-	s = Cvar_VariableString( "nextdemo" );
-	Com_DPrintf( "CL_NextDemo: %s\n", s );
-	if ( !s[0] ) {
+static void CL_NextDemo( const char *command ) {
+	if ( !command || !*command ) {
 		return;
 	}
 
-	Cvar_Set( "nextdemo", "" );
-	Cbuf_AddText( s );
+	Com_DPrintf( "CL_NextDemo: %s\n", command );
+	Cbuf_AddText( command );
 	Cbuf_AddText( "\n" );
-	Cbuf_Execute();
+	// Do not execute synchronously here. Demo completion can be reached from
+	// inside CL_PlayDemo_f/Cbuf_Execute; schedule the command for the normal
+	// command-buffer pump to avoid recursive playback/cleanup.
 }
 
 
@@ -1047,6 +1217,8 @@ right before CL_ShutdownRef() so it is safe to clean hunk
 */
 static void CL_ShutdownVMs( void )
 {
+	CL_BeginTeardown();
+
 	// clear and mute all sounds until next registration
 	S_DisableSounds();
 
@@ -1063,6 +1235,8 @@ static void CL_ShutdownVMs( void )
 
 	// clear all the client data on the hunk
 	Hunk_Clear( h_low );
+
+	CL_EndTeardown();
 }
 
 
@@ -1074,12 +1248,13 @@ CL_ShutdownAll
 =====================
 */
 void CL_ShutdownAll( void ) {
-	aviRecordingState_t cl_recordState = CL_VideoRecording();
-	// stop recording video on map change
-	/*if ( cl_recordState == AVIDEMO_VIDEO )
+	CL_BeginTeardown();
+	CL_ClearNextCinematic();
+
+	// Finalize any open AVI stream before client resources are torn down.
+	if ( CL_IsAVIRecording() ) {
 		CL_CloseAVI( qfalse );
-	else //if ( cl_recordState == AVIDEMO_CVAR )
-		Cvar_ForceReset( "cl_avidemo" );*/
+	}
 
 #ifdef USE_CURL
 	// download subsystem
@@ -1102,6 +1277,8 @@ void CL_ShutdownAll( void ) {
 	cls.soundRegistered = qfalse;
 
 	SCR_Done();
+
+	CL_EndTeardown();
 }
 
 
@@ -1155,8 +1332,9 @@ qboolean CL_MapLoading( void ) {
 		cls.framecount++;
 		SCR_UpdateScreen();
 	} else {
-		// clear nextmap so the cinematic shutdown doesn't execute it
-		Cvar_Set( "nextmap", "" );
+		// cancel any queued cinematic command before tearing down the client state
+		CL_ClearNextCinematic();
+		Cvar_Set( "nextdemo", "" );
 		CL_Disconnect( qtrue );
 		Q_strncpyz( cls.servername, "localhost", sizeof(cls.servername) );
 		cls.state = CA_CHALLENGING;		// so the connect screen is drawn
@@ -1300,6 +1478,8 @@ void CL_ResetOldGame( void )
 {
 	cl_oldGameSet = qfalse;
 	cl_oldGame[0] = '\0';
+	cl_lifecycle.restoreAttempted = qfalse;
+	CL_ClearStagedGameSwitch();
 }
 
 
@@ -1312,14 +1492,42 @@ change back to previous fs_game
 */
 static qboolean CL_RestoreOldGame( void )
 {
-	if ( cl_oldGameSet )
-	{
-		cl_oldGameSet = qfalse;
-		Cvar_Set( "fs_game", cl_oldGame );
-		FS_ConditionalRestart( clc.checksumFeed, qtrue );
-		return qtrue;
+	char	currentGame[MAX_CVAR_VALUE_STRING];
+	qboolean needsSwitch;
+
+	if ( !cl_oldGameSet ) {
+		return qfalse;
 	}
-	return qfalse;
+
+	// One bounded restore attempt per connect/switch transaction.
+	if ( cl_lifecycle.restoreAttempted ) {
+		Com_DPrintf( "CL_RestoreOldGame: already attempted, ignoring\n" );
+		return qfalse;
+	}
+	if ( Com_GameRestartInProgress() ) {
+		Com_DPrintf( "CL_RestoreOldGame: skipped during active game restart\n" );
+		return qfalse;
+	}
+
+	Q_strncpyz( currentGame, Cvar_VariableString( "fs_game" ), sizeof( currentGame ) );
+	needsSwitch = ( Q_stricmp( currentGame, cl_oldGame ) != 0 ) ? qtrue : qfalse;
+
+	cl_lifecycle.restoreAttempted = qtrue;
+	Cvar_Set( "fs_game", cl_oldGame );
+
+	if ( needsSwitch ) {
+		if ( !FS_ConditionalRestart( clc.checksumFeed, qtrue ) ) {
+			Com_Printf( S_COLOR_YELLOW "CL_RestoreOldGame: failed to restart to '%s'\n", cl_oldGame );
+			// Keep the cvar consistent with the still-active filesystem.
+			Cvar_Set( "fs_game", currentGame );
+			Cvar_SetModified( "fs_game", qfalse );
+			return qfalse;
+		}
+	}
+
+	cl_oldGameSet = qfalse;
+	cl_lifecycle.restoreAttempted = qfalse;
+	return qtrue;
 }
 
 
@@ -1334,20 +1542,24 @@ This is also called on Com_Error and Com_Quit, so it shouldn't cause any errors
 =====================
 */
 qboolean CL_Disconnect( qboolean showMainMenu ) {
-	static qboolean cl_disconnecting = qfalse;
 	qboolean cl_restarted = qfalse;
-	qboolean cl_wasconnected = qfalse;
-	aviRecordingState_t cl_recordState = AVIDEMO_NONE;
 
 	if ( !com_cl_running || !com_cl_running->integer ) {
 		return cl_restarted;
 	}
 
-	if ( cl_disconnecting ) {
+	// Cancel any pending demo chain when tearing down an active connection/demo.
+	if ( cls.state != CA_DISCONNECTED || clc.demoplaying ) {
+		Cvar_Set( "nextdemo", "" );
+	}
+
+	if ( cl_lifecycle.disconnectActive ) {
+		Com_DPrintf( "CL_Disconnect: ignored (disconnect already in progress)\n" );
 		return cl_restarted;
 	}
 
-	cl_disconnecting = qtrue;
+	cl_lifecycle.disconnectActive = qtrue;
+	CL_BeginTeardown();
 
 	// Stop demo playback
 	if ( clc.demofile != FS_INVALID_HANDLE ) {
@@ -1364,20 +1576,15 @@ qboolean CL_Disconnect( qboolean showMainMenu ) {
 		*cls.downloadTempName = *cls.downloadName = '\0';
 		Cvar_Set( "cl_downloadName", "" );
 	}
+	CL_ClearNextCinematic();
 
-	cl_recordState = CL_VideoRecording();
-	// Stop recording any video
-	if ( cl_recordState != AVIDEMO_NONE ) {
+	// Finish any active AVI video
+	if ( CL_IsAVIRecording() ) {
 		// Finish rendering current frame
 		cls.framecount++;
 		SCR_UpdateScreen();
-		if ( cl_recordState == AVIDEMO_VIDEO )
-			CL_CloseAVI( qfalse );
-		else if ( cl_recordState == AVIDEMO_CVAR )
-			Cvar_ForceReset( "cl_avidemo" );
+		CL_CloseAVI( qfalse );
 	}
-	else
-		Cvar_ForceReset( "cl_avidemo" );
 
 	if ( cgvm ) {
 		// do that right after we rendered last video frame
@@ -1405,10 +1612,14 @@ qboolean CL_Disconnect( qboolean showMainMenu ) {
 	FS_ClearPakReferences( FS_ALL_REF );
 
 	if ( CL_GameSwitch() ) {
+		Com_DPrintf( "CL_Disconnect: keeping connection during game switch\n" );
 		// keep current gamestate and connection
-		cl_disconnecting = qfalse;
+		CL_EndTeardown();
+		cl_lifecycle.disconnectActive = qfalse;
 		return qfalse;
 	}
+
+	CL_ClearStagedGameSwitch();
 
 	// ETJump
 	Cvar_ForceReset( "shared" );
@@ -1429,7 +1640,6 @@ qboolean CL_Disconnect( qboolean showMainMenu ) {
 	if ( !cls.bWWWDlDisconnected ) {
 		CL_ClearStaticDownload();
 	}
-	cl_wasconnected = (cls.state > CA_DISCONNECTED) ? qtrue : qfalse;
 	cls.state = CA_DISCONNECTED;
 
 	// allow cheats locally
@@ -1442,20 +1652,14 @@ qboolean CL_Disconnect( qboolean showMainMenu ) {
 
 	CL_UpdateGUID();
 
-	if ( noGameRestart )
-		noGameRestart = qfalse;
-	else
+	if ( cl_lifecycle.suppressRestore ) {
+		cl_lifecycle.suppressRestore = qfalse;
+	} else {
 		cl_restarted = CL_RestoreOldGame();
-
-	// don't try a restart if uivm is NULL, as we might be in the middle of a restart already
-	// don't try a restart if shutting down, as we are in process of shutting it all down already
-	if ( !cl_shutdownQuit && uivm && cl_wasconnected && !cl_restarted ) {
-		CL_ShutdownUI();
-		cls.uiStarted = qtrue;
-		CL_InitUI();
 	}
 
-	cl_disconnecting = qfalse;
+	CL_EndTeardown();
+	cl_lifecycle.disconnectActive = qfalse;
 
 	return cl_restarted;
 }
@@ -1561,6 +1765,7 @@ CL_Disconnect_f
 ==================
 */
 void CL_Disconnect_f( void ) {
+	Cvar_Set( "nextdemo", "" );
 	SCR_StopCinematic();
 	if ( cls.state != CA_DISCONNECTED && cls.state != CA_CINEMATIC ) {
 		if ( (uivm && uivm->callLevel) || (cgvm && cgvm->callLevel) ) {
@@ -1652,9 +1857,12 @@ static void CL_Connect_f( void ) {
 
 	server = buffer;
 
-	// skip leading "et:/" in connection string
+	// skip leading "et:/" or "etf:/" in connection string
 	if ( !Q_stricmpn( server, "et:/", 4 ) ) {
 		server += 5;
+	}
+	else if ( !Q_stricmpn( server, "etf:/", 5 ) ) {
+		server += 6;
 	}
 
 	// skip all slash prefixes
@@ -1677,6 +1885,9 @@ static void CL_Connect_f( void ) {
 	// save arguments for reconnect
 	Q_strncpyz( args, Cmd_ArgsFrom( 1 ), sizeof( args ) );
 
+	// A new connection cancels any pending demo chain from the previous context.
+	Cvar_Set( "nextdemo", "" );
+
 	S_StopAllSounds();      // NERVE - SMF
 
 	Cvar_Set( "ui_connecting", "1" );
@@ -1687,6 +1898,11 @@ static void CL_Connect_f( void ) {
 	// clear any previous "server full" type messages
 	clc.serverMessage[0] = '\0';
 
+	// A new connection replaces the current one; do not restore the old mod
+	// while tearing down the old connection/local server.
+	cl_lifecycle.suppressRestore = qtrue;
+	cl_lifecycle.restoreAttempted = qfalse;
+
 	// if running a local server, kill it
 	if ( com_sv_running->integer && !strcmp( server, "localhost" ) ) {
 		SV_Shutdown( "Server quit" );
@@ -1696,7 +1912,9 @@ static void CL_Connect_f( void ) {
 	Cvar_Set( "sv_killserver", "1" );
 	SV_Frame( 0 );
 
-	noGameRestart = qtrue;
+	// SV_Frame/SV_Shutdown may already have called CL_Disconnect and consumed
+	// the first suppression; keep the restore suppressed for this disconnect too.
+	cl_lifecycle.suppressRestore = qtrue;
 	CL_Disconnect( qtrue );
 	Con_Close();
 
@@ -1726,7 +1944,8 @@ static void CL_Connect_f( void ) {
 		Com_RandomBytes( (byte*)&clc.challenge, sizeof( clc.challenge ) );
 	}
 
-	//Cvar_Set( "cl_avidemo", "0" );
+	// Starting a new connection cancels any cl_avidemo screenshot capture
+	Cvar_Set( "cl_avidemo", "0" );
 
 	// show_bug.cgi?id=507
 	// prepare to catch a connection process that would turn bad
@@ -1860,16 +2079,19 @@ we also have to reload the UI and CGame because the renderer
 doesn't know what graphics to reload
 =================
 */
+
 static void CL_Vid_Restart( refShutdownCode_t shutdownCode ) {
-	aviRecordingState_t cl_recordState = CL_VideoRecording();
 	// RF, don't show percent bar, since the memory usage will just sit at the same level anyway
 	com_expectedhunkusage = -1;
 
-	// Settings may have changed so stop recording now
-	if ( cl_recordState == AVIDEMO_VIDEO )
+	// Settings may have changed so stop recording video now
+	if ( CL_IsAVIRecording() ) {
 		CL_CloseAVI( qfalse );
-	else //if ( cl_recordState == AVIDEMO_CVAR )
-		Cvar_ForceReset( "cl_avidemo" );
+	}
+
+	if ( CL_WaveRecording() ) {
+		CL_WavStopRecord_f();
+	}
 
 	// shutdown VMs
 	CL_ShutdownVMs();
@@ -1934,7 +2156,9 @@ Restart the ui subsystem
 */
 static void CL_UI_Restart_f( void ) {          // NERVE - SMF
 	// shutdown the UI
+	CL_BeginTeardown();
 	CL_ShutdownUI();
+	CL_EndTeardown();
 	cls.uiStarted = qtrue;
 	// init the UI
 	CL_InitUI();
@@ -1963,6 +2187,10 @@ handles will be invalid
 */
 static void CL_Snd_Restart_f( void )
 {
+	if ( CL_WaveRecording() ) {
+		CL_WavStopRecord_f();
+	}
+
 	S_Shutdown();
 
 	// sound will be reinitialized by vid_restart
@@ -2100,7 +2328,16 @@ static void CL_DownloadsComplete( void ) {
 	if ( clc.downloadRestart ) {
 		clc.downloadRestart = qfalse;
 
-		FS_Restart(clc.checksumFeed); // We possibly downloaded a pak, restart the file system to load it
+		if ( cl_lifecycle.stagedGameSwitch ) {
+			// Downloads were collected for a staged mod switch; now activate
+			// the target game directory and its filesystem.
+			if ( !CL_CommitStagedGameSwitch() ) {
+				Com_Error( ERR_DROP, "Failed to switch game directory after download" );
+				return;
+			}
+		} else {
+			FS_Restart( clc.checksumFeed ); // We possibly downloaded a pak, restart the file system to load it
+		}
 
 		if ( !cls.bWWWDlDisconnected ) {
 			// inform the server so we get new gamestate info
@@ -2256,6 +2493,8 @@ and determine if we need to download them
 void CL_InitDownloads( void ) {
 
 	char missingfiles[ MAXPRINTMSG ];
+	qboolean staged = cl_lifecycle.stagedGameSwitch;
+	qboolean needDownload = qfalse;
 
 	// TTimo
 	// init some of the www dl data
@@ -2265,22 +2504,41 @@ void CL_InitDownloads( void ) {
 	CL_ClearStaticDownload();
 
 	// whatever autodownlad configuration, store missing files in a cvar, use later in the ui maybe
-	if ( FS_ComparePaks( missingfiles, sizeof( missingfiles ), qfalse ) ) {
-		Cvar_Set( "com_missingFiles", missingfiles );
+	if ( staged ) {
+		if ( FS_ComparePaksForGame( cl_lifecycle.stagedGame, missingfiles, sizeof( missingfiles ), qfalse ) ) {
+			Cvar_Set( "com_missingFiles", missingfiles );
+		} else {
+			Cvar_Set( "com_missingFiles", "" );
+		}
 	} else {
-		Cvar_Set( "com_missingFiles", "" );
+		if ( FS_ComparePaks( missingfiles, sizeof( missingfiles ), qfalse ) ) {
+			Cvar_Set( "com_missingFiles", missingfiles );
+		} else {
+			Cvar_Set( "com_missingFiles", "" );
+		}
 	}
 
 	// reset the redirect checksum tracking
 	clc.redirectedList[0] = '\0';
 
-	if ( cl_allowDownload->integer && FS_ComparePaks( clc.downloadList, sizeof( clc.downloadList ), qtrue ) ) {
+	if ( cl_allowDownload->integer ) {
+		if ( staged ) {
+			needDownload = FS_ComparePaksForGame( cl_lifecycle.stagedGame, clc.downloadList, sizeof( clc.downloadList ), qtrue );
+		} else {
+			needDownload = FS_ComparePaks( clc.downloadList, sizeof( clc.downloadList ), qtrue );
+		}
+	}
+
+	if ( needDownload ) {
 		// this gets printed to UI, i18n
-		Com_Printf( CL_TranslateStringBuf( "Need paks: %s\n" ), clc.downloadList );
+		Com_Printf( "Need paks: %s\n", clc.downloadList );
 
 		if ( *clc.downloadList ) {
 			// if autodownloading is not enabled on the server
 			cls.state = CA_CONNECTED;
+			if ( staged ) {
+				Com_DPrintf( "CL_InitDownloads: downloading paks for staged fs_game '%s'\n", cl_lifecycle.stagedGame );
+			}
 
 			//*cls.downloadTempName = *cls.downloadName = '\0';
 			//Cvar_Set( "cl_downloadName", "" );
@@ -2288,7 +2546,13 @@ void CL_InitDownloads( void ) {
 			CL_NextDownload();
 			return;
 		}
+	}
 
+	if ( staged ) {
+		if ( !CL_CommitStagedGameSwitch() ) {
+			Com_Error( ERR_DROP, "Failed to switch game directory" );
+			return;
+		}
 	}
 
 #ifdef USE_CURL
@@ -2513,11 +2777,11 @@ static qboolean CL_PrintPacket( const netadr_t *from, msg_t *msg ) {
 		Com_Error( ERR_DROP, "%s", clc.serverMessage );
 	} else if ( !Q_stricmpn( s, "[err_prot]", 10 ) )       {
 		Q_strncpyz( clc.serverMessage, s + 10, sizeof( clc.serverMessage ) );
-		// Cvar_Set("com_errorMessage", CL_TranslateStringBuf( PROTOCOL_MISMATCH_ERROR_LONG ) );
-		Com_Error( ERR_DROP, "%s", CL_TranslateStringBuf( PROTOCOL_MISMATCH_ERROR_LONG ) );
+		// Cvar_Set("com_errorMessage", PROTOCOL_MISMATCH_ERROR_LONG );
+		Com_Error( ERR_DROP, "%s", PROTOCOL_MISMATCH_ERROR_LONG );
 	} else if ( !Q_stricmpn( s, "[err_update]", 12 ) )       {
 		Q_strncpyz( clc.serverMessage, s + 12, sizeof( clc.serverMessage ) );
-		Com_Error( ERR_DROP, "%s", CL_TranslateStringBuf( PROTOCOL_MISMATCH_ERROR_LONG ) );
+		Com_Error( ERR_DROP, "%s", PROTOCOL_MISMATCH_ERROR_LONG );
 		//Com_Error( ERR_AUTOUPDATE, "%s", clc.serverMessage );
 	} else if ( fromserver && !Q_stricmpn( s, "ET://", 5 ) )       { // fretn
 		Q_strncpyz( clc.serverMessage, s, sizeof( clc.serverMessage ) );
@@ -3099,6 +3363,32 @@ qboolean CL_CheckPaused( void )
 
 /*
 ==================
+CL_VideoRecording
+
+Returns the active video capture mode. An open AVI stream takes precedence
+over the cl_avidemo screenshot stream; cl_avidemo only captures during active
+gameplay unless cl_forceavidemo is set.
+==================
+*/
+aviRecordingState_t CL_VideoRecording( void ) {
+	if ( cls.state != CA_ACTIVE && !( cl_forceavidemo && cl_forceavidemo->integer ) ) {
+		return AVIDEMO_NONE;
+	}
+
+	if ( CL_IsAVIRecording() ) {
+		return AVIDEMO_AVI;
+	}
+
+	if ( cl_avidemo && cl_avidemo->integer > 0 ) {
+		return AVIDEMO_SCREENSHOTS;
+	}
+
+	return AVIDEMO_NONE;
+}
+
+
+/*
+==================
 CL_NoDelay
 ==================
 */
@@ -3297,28 +3587,24 @@ void CL_Frame( int msec, int realMsec ) {
 	}
 
 	aviRecord = CL_VideoRecording();
-	// if recording an avi, lock to a fixed fps
+	// if recording video, lock to a fixed fps
 	if ( aviRecord != AVIDEMO_NONE && msec ) {
-		// save the current screen
-		if ( cls.state == CA_ACTIVE || cl_forceavidemo->integer ) {
+		if ( com_timescale->value > 0.0001f )
+			fps = MIN( ( aviRecord == AVIDEMO_SCREENSHOTS ? cl_avidemo->value : cl_aviFrameRate->value ) / com_timescale->value, 1000.0f );
+		else
+			fps = 1000.0f;
 
-			if ( com_timescale->value > 0.0001f )
-				fps = MIN( (aviRecord == AVIDEMO_CVAR ? cl_avidemo->value : cl_aviFrameRate->value) / com_timescale->value, 1000.0f );
-			else
-				fps = 1000.0f;
+		frameDuration = MAX( 1000.0f / fps, 1.0f ) + clc.aviVideoFrameRemainder;
 
-			frameDuration = MAX( 1000.0f / fps, 1.0f ) + clc.aviVideoFrameRemainder;
+		if ( aviRecord == AVIDEMO_SCREENSHOTS )
+			Cbuf_ExecuteText( EXEC_NOW, "screenshot silent\n" );
+		else
+			CL_TakeVideoFrame();
 
-			if ( aviRecord == AVIDEMO_CVAR )
-				Cbuf_ExecuteText( EXEC_NOW, "screenshot silent\n" );
-			else
-				CL_TakeVideoFrame();
+		msec = (int)frameDuration;
+		clc.aviVideoFrameRemainder = frameDuration - msec;
 
-			msec = (int)frameDuration;
-			clc.aviVideoFrameRemainder = frameDuration - msec;
-
-			realMsec = msec; // sync sound duration
-		}
+		realMsec = msec; // sync sound duration
 	}
 
 	if ( cl_autoRecordDemo->integer && !clc.demoplaying ) {
@@ -3458,6 +3744,8 @@ CL_ShutdownRef
 */
 static void CL_ShutdownRef( refShutdownCode_t code ) {
 
+	CL_BeginTeardown();
+
 #ifdef USE_RENDERER_DLOPEN
 	if ( cl_renderer->modified ) {
 		code = REF_UNLOAD_DLL;
@@ -3489,6 +3777,8 @@ static void CL_ShutdownRef( refShutdownCode_t code ) {
 	Com_Memset( &re, 0, sizeof( re ) );
 
 	cls.rendererStarted = qfalse;
+
+	CL_EndTeardown();
 }
 
 
@@ -3551,6 +3841,8 @@ void CL_StartHunkUsers( void ) {
 	if ( !com_cl_running || !com_cl_running->integer ) {
 		return;
 	}
+
+	FS_ProcessDeferredRestart();
 
 	if ( cls.state >= CA_LOADING ) {
 		// try to apply map-depending configuration from cvar cl_mapConfig_<mapname> cvars
@@ -3701,6 +3993,7 @@ static void CL_InitRef( void ) {
 	rendererLib = FS_LoadLibrary( dllName );
 	if ( !rendererLib )
 	{
+		Com_Printf( "Failed to load specified renderer %s... falling back to %s\n", cl_renderer->string, cl_renderer->resetString );
 		Cvar_ForceReset( "cl_renderer" );
 		Com_sprintf( dllName, sizeof( dllName ), RENDERER_PREFIX "_%s_" REND_ARCH_STRING REN_DLL_EXT, cl_renderer->string );
 		rendererLib = FS_LoadLibrary( dllName );
@@ -3826,30 +4119,6 @@ static void CL_InitRef( void ) {
 	Cvar_Set( "cl_paused", "0" );
 }
 
-#if !defined(__APPLE__) && !defined(__APPLE_CC__)
-static void CL_SaveTranslations_f( void ) {
-	CL_SaveTransTable( "scripts/translation.cfg", qfalse );
-}
-
-static void CL_SaveNewTranslations_f( void ) {
-	char fileName[MAX_QPATH];
-
-	if ( Cmd_Argc() != 2 ) {
-		Com_Printf( "usage: SaveNewTranslations <filename>\n" );
-		return;
-	}
-
-	Com_sprintf( fileName, sizeof(fileName), "translations/%s.cfg", Cmd_Argv( 1 ) );
-
-	CL_SaveTransTable( fileName, qtrue );
-}
-
-static void CL_LoadTranslations_f( void ) {
-	CL_ReloadTranslation();
-}
-// -NERVE - SMF
-#endif
-
 //===========================================================================================
 
 
@@ -3876,6 +4145,11 @@ static void CL_Video_f( void )
 
 	if ( cl_avidemo->integer > 0 ) {
 		Com_Printf( "The %s command cannot be used when cl_avidemo is non-zero\n", Cmd_Argv( 0 ) );
+		return;
+	}
+
+	if ( CL_IsAVIRecording() ) {
+		Com_Printf( "The %s command cannot be used while already recording video\n", Cmd_Argv( 0 ) );
 		return;
 	}
 
@@ -3960,13 +4234,15 @@ static void CL_Video_f( void )
 		Com_sprintf( filename, sizeof( filename ), "videos/video%04d", i );
 	}
 
+	if ( !CL_OpenAVIForWriting( va( "%s.%s", filename, ext ), pipe ? pipeFormat : NULL, qfalse ) ) {
+		Com_Printf( S_COLOR_ERROR "Failed to start recording %s\n", filename );
+		return;
+	}
+
 	clc.aviSoundFrameRemainder = 0.0f;
 	clc.aviVideoFrameRemainder = 0.0f;
-
 	Q_strncpyz( clc.videoName, filename, sizeof( clc.videoName ) );
 	clc.videoIndex = 0;
-
-	CL_OpenAVIForWriting( va( "%s.%s", clc.videoName, ext ), pipe ? pipeFormat : NULL, qfalse );
 }
 
 
@@ -4262,19 +4538,12 @@ static const cmdListItem_t cl_cmds[] = {
 	{ "fs_referencedList", CL_ReferencedPK3List_f, NULL },
 	{ "globalservers", CL_GlobalServers_f, NULL },
 	{ "listFavorites", CL_ListFavorites_f, NULL },
-#if !defined(__APPLE__) && !defined(__APPLE_CC__)
-	{ "LoadTranslations", CL_LoadTranslations_f, NULL },
-#endif
 	{ "localservers", CL_LocalServers_f, NULL },
 	{ "modelist", CL_ModeList_f, NULL },
 	{ "ping", CL_Ping_f, NULL },
 	{ "rcon", CL_Rcon_f, CL_CompleteRcon },
 	{ "reconnect", CL_Reconnect_f, NULL },
 	{ "record", CL_Record_f, CL_CompleteRecordName },
-#if !defined(__APPLE__) && !defined(__APPLE_CC__)
-	{ "SaveNewTranslations", CL_SaveNewTranslations_f, NULL },
-	{ "SaveTranslations", CL_SaveTranslations_f, NULL },
-#endif
 	{ "serverinfo", CL_Serverinfo_f, NULL },
 	{ "serverstatus", CL_ServerStatus_f, NULL },
 	{ "setRecommended", CL_SetRecommended_f, NULL },
@@ -4291,8 +4560,8 @@ static const cmdListItem_t cl_cmds[] = {
 	{ "vid_restart", CL_Vid_Restart_f, NULL },
 	{ "video-pipe", CL_Video_f, CL_CompleteVideoName },
 	{ "video", CL_Video_f, CL_CompleteVideoName },
-//	{ "wav_record", CL_WavRecord_f NULL },
-//	{ "wav_stoprecord", CL_WavStopRecord_f NULL },
+	{ "wav_record", CL_WavRecord_f, CL_CompleteWavName },
+	{ "wav_stoprecord", CL_WavStopRecord_f, NULL },
 	{ "wolfinfo", CL_Wolfinfo_f, NULL },
 };
 
@@ -4306,6 +4575,8 @@ void CL_Init( void ) {
 	cvar_t *cv;
 
 	Com_Printf( "----- Client Initialization -----\n" );
+
+	Com_Memset( &cl_lifecycle, 0, sizeof( cl_lifecycle ) );
 
 	Con_Init();
 
@@ -4349,12 +4620,13 @@ void CL_Init( void ) {
 	Cvar_SetDescription( rcon_client_password, "Sets a remote console password so clients may change server settings without direct access to the server console" );
 	cl_activeAction = Cvar_Get( "activeAction", "", CVAR_TEMP | CVAR_PROTECTED );
 	Cvar_SetDescription( cl_activeAction, "Contents of this variable will be executed upon first frame of play.\nNote: It is cleared every time it is executed" );
+	Cvar_Get( "nextdemo", "", CVAR_TEMP );
 
 	cl_autoRecordDemo = Cvar_Get ("cl_autoRecordDemo", "0", CVAR_ARCHIVE);
 	Cvar_SetDescription( cl_autoRecordDemo, "Auto-record demos when starting or joining a game" );
 	cl_avidemo = Cvar_Get( "cl_avidemo", "0", CVAR_TEMP ); // 0
-	Cvar_CheckRange( cl_avidemo, "0", "0", CV_INTEGER );
-	//Cvar_CheckRange( cl_avidemo, "0", "1000", CV_INTEGER );
+	Cvar_CheckRange( cl_avidemo, "0", "1000", CV_INTEGER );
+	Cvar_SetDescription( cl_avidemo, "Record demo playback as a sequence of TGA screenshots at this frame rate (0 = disabled)" );
 
 	cl_aviFrameRate = Cvar_Get ("cl_aviFrameRate", "25", CVAR_ARCHIVE);
 	Cvar_CheckRange( cl_aviFrameRate, "1", "1000", CV_INTEGER );
@@ -4363,7 +4635,7 @@ void CL_Init( void ) {
 	Cvar_SetDescription( cl_aviMotionJpeg, "Enable/disable the MJPEG codec for avi output" );
 	Cvar_CheckRange( cl_aviMotionJpeg, "0", "1", CV_INTEGER );
 	cl_forceavidemo = Cvar_Get ("cl_forceavidemo", "0", 0);
-	Cvar_SetDescription( cl_forceavidemo, "Forces all demo recording into a sequence of screenshots in TGA format" );
+	Cvar_SetDescription( cl_forceavidemo, "Capture cl_avidemo screenshots even when not in active gameplay" );
 	Cvar_CheckRange( cl_forceavidemo, "0", "1", CV_INTEGER );
 
 	cl_aviPipeFormat = Cvar_Get( "cl_aviPipeFormat",
@@ -4429,6 +4701,8 @@ void CL_Init( void ) {
 	cl_waverecording = Cvar_Get( "cl_waverecording", "0", CVAR_ROM );
 	cl_wavefilename = Cvar_Get( "cl_wavefilename", "", CVAR_ROM );
 	cl_waveoffset = Cvar_Get( "cl_waveoffset", "0", CVAR_ROM );
+	cl_wavefilerecord = Cvar_Get( "cl_wavefilerecord", "0", CVAR_TEMP );
+	Cvar_SetDescription( cl_wavefilerecord, "Automatically record WAV audio when starting demo playback" );
 	cl_silentRecord = Cvar_Get( "cl_silentRecord", "0", CVAR_ARCHIVE_ND );
 	Cvar_SetDescription( cl_silentRecord, "Whether to print recording messages to console on begin/stop recording" );
 
@@ -4501,7 +4775,6 @@ void CL_Init( void ) {
 
 	// NERVE - SMF - localization
 	cl_language = Cvar_Get( "cl_language", "0", CVAR_ARCHIVE_ND );
-	cl_debugTranslation = Cvar_Get( "cl_debugTranslation", "0", 0 );
 	// -NERVE - SMF
 
 #if !defined(USE_SDL2)
@@ -4528,10 +4801,6 @@ void CL_Init( void ) {
 	Cvar_Get( "cl_guid", "", CVAR_USERINFO | CVAR_ROM | CVAR_PROTECTED );
 	CL_UpdateGUID();
 
-#if !defined(__APPLE__) && !defined(__APPLE_CC__)  //DAJ USA
-	CL_InitTranslation();       // NERVE - SMF - localization
-#endif
-
 #ifdef USE_DISCORD
 	if (cl_discordRichPresence->integer) {
 		CL_DiscordInitialize();
@@ -4557,26 +4826,26 @@ Called on fatal error, quit and dedicated mode switch
 ===============
 */
 void CL_Shutdown( const char *finalmsg, qboolean quit ) {
-	static qboolean recursive = qfalse;
-
 	// check whether the client is running at all.
 	if ( !( com_cl_running && com_cl_running->integer ) )
 		return;
 
 	Com_Printf( "----- Client Shutdown (%s) -----\n", finalmsg );
 
-	if ( recursive ) {
+	if ( cl_lifecycle.phase == CL_LIFECYCLE_SHUTTING_DOWN ) {
 		Com_Printf( "WARNING: Recursive CL_Shutdown()\n" );
 		return;
 	}
-	recursive = qtrue;
+	cl_lifecycle.phase = CL_LIFECYCLE_SHUTTING_DOWN;
 
-	//if ( clc.waverecording ) { // fretn - write wav header when we quit
-	//	CL_WavStopRecord_f();
-	//}
+	// Never restore a previous mod during shutdown/quit; we are tearing the
+	// client down, not switching back to the menu mod.
+	cl_lifecycle.suppressRestore = qtrue;
 
-	noGameRestart = quit;
-	cl_shutdownQuit = quit;
+	if ( CL_WaveRecording() ) { // write wav header when we quit
+		CL_WavStopRecord_f();
+	}
+
 	CL_Disconnect( qfalse );
 
 	CL_ShutdownVMs();
@@ -4599,7 +4868,12 @@ void CL_Shutdown( const char *finalmsg, qboolean quit ) {
 	Con_Shutdown();
 	Cvar_Set( "cl_running", "0" );
 
-	recursive = qfalse;
+	cl_lifecycle.phase = CL_LIFECYCLE_IDLE;
+	cl_lifecycle.disconnectActive = qfalse;
+	cl_lifecycle.suppressRestore = qfalse;
+	cl_lifecycle.restoreAttempted = qfalse;
+	cl_lifecycle.teardownDepth = 0;
+	CL_ClearStagedGameSwitch();
 
 	Com_Memset( &cls, 0, sizeof( cls ) );
 	Key_SetCatcher( 0 );
@@ -5508,609 +5782,20 @@ static void CL_ShowIP_f( void ) {
 }
 
 
-// NERVE - SMF - Localization code
-#define FILE_HASH_SIZE      1024
-#define MAX_VA_STRING       32000
-#define MAX_TRANS_STRING    4096
-
-#if !defined(__APPLE__) && !defined(__APPLE_CC__)   //DAJ USA
-typedef struct trans_s {
-	char original[MAX_TRANS_STRING];
-	char translated[MAX_LANGUAGES][MAX_TRANS_STRING];
-	struct  trans_s *next;
-	float x_offset;
-	float y_offset;
-	qboolean fromFile;
-} trans_t;
-
-static trans_t* transTable[FILE_HASH_SIZE];
-
-/*
-=======================
-AllocTrans
-=======================
-*/
-static trans_t* AllocTrans( const char *original, char *translated[MAX_LANGUAGES] ) {
-	trans_t *t;
-	int i;
-
-	t = malloc( sizeof( trans_t ) );
-	if ( !t )
-		return NULL;
-
-	memset( t, 0, sizeof( trans_t ) );
-
-	if ( original ) {
-		Q_strncpyz( t->original, original, sizeof(t->original) );
-	}
-
-	if ( translated ) {
-		for ( i = 0; i < MAX_LANGUAGES; i++ )
-			Q_strncpyz( t->translated[i], translated[i], sizeof(t->translated[0]) );
-	}
-
-	return t;
-}
-
-
-#define generateHashValue Com_GenerateHashValue
-
-/*
-=======================
-LookupTrans
-=======================
-*/
-static trans_t* LookupTrans( const char *original, char *translated[MAX_LANGUAGES], qboolean isLoading ) {
-	trans_t *t, *newt, *prev = NULL;
-	int hash;
-
-	hash = generateHashValue( original, FILE_HASH_SIZE );
-
-	for ( t = transTable[hash]; t; prev = t, t = t->next ) {
-		if ( !Q_stricmp( original, t->original ) ) {
-			if ( isLoading ) {
-				Com_DPrintf( S_COLOR_YELLOW "WARNING: Duplicate string found: \"%s\"\n", original );
-			}
-			return t;
-		}
-	}
-
-	newt = AllocTrans( original, translated );
-
-	if ( prev ) {
-		prev->next = newt;
-	} else {
-		transTable[hash] = newt;
-	}
-
-	if ( cl_debugTranslation->integer >= 1 && !isLoading ) {
-		Com_Printf( "Missing translation: \'%s\'\n", original );
-	}
-
-	// see if we want to save out the translation table everytime a string is added
-	//if ( cl_debugTranslation->integer == 2 && !isLoading ) {
-	//	CL_SaveTransTable();
-	//}
-
-	return newt;
-}
-
-/*
-=======================
-CL_SaveTransTable
-=======================
-*/
-void CL_SaveTransTable( const char *fileName, qboolean newOnly ) {
-	int bucketlen, bucketnum, maxbucketlen, avebucketlen;
-	int untransnum, transnum;
-	const char *buf;
-	fileHandle_t f;
-	trans_t *t;
-	int i, j, len;
-
-	if ( cl.corruptedTranslationFile ) {
-		Com_Printf( S_COLOR_YELLOW "WARNING: Cannot save corrupted translation file. Please reload first." );
-		return;
-	}
-
-	FS_FOpenFileByMode( fileName, &f, FS_WRITE );
-
-	bucketnum = 0;
-	maxbucketlen = 0;
-	avebucketlen = 0;
-	transnum = 0;
-	untransnum = 0;
-
-	// write out version, if one
-	if ( strlen( cl.translationVersion ) ) {
-		buf = va( "#version\t\t\"%s\"\n", cl.translationVersion );
-	} else {
-		buf = va( "#version\t\t\"1.0 01/01/01\"\n" );
-	}
-
-	len = strlen( buf );
-	FS_Write( buf, len, f );
-
-	// write out translated strings
-	for ( j = 0; j < 2; j++ ) {
-
-		for ( i = 0; i < FILE_HASH_SIZE; i++ ) {
-			t = transTable[i];
-
-			if ( !t || ( newOnly && t->fromFile ) ) {
-				continue;
-			}
-
-			bucketlen = 0;
-
-			for ( ; t; t = t->next ) {
-				bucketlen++;
-
-				if ( strlen( t->translated[0] ) ) {
-					if ( j ) {
-						continue;
-					}
-					transnum++;
-				} else {
-					if ( !j ) {
-						continue;
-					}
-					untransnum++;
-				}
-
-				buf = va( "{\n\tenglish\t\t\"%s\"\n", t->original );
-				len = strlen( buf );
-				FS_Write( buf, len, f );
-
-				buf = va( "\tfrench\t\t\"%s\"\n", t->translated[LANGUAGE_FRENCH] );
-				len = strlen( buf );
-				FS_Write( buf, len, f );
-
-				buf = va( "\tgerman\t\t\"%s\"\n", t->translated[LANGUAGE_GERMAN] );
-				len = strlen( buf );
-				FS_Write( buf, len, f );
-
-				buf = va( "\titalian\t\t\"%s\"\n", t->translated[LANGUAGE_ITALIAN] );
-				len = strlen( buf );
-				FS_Write( buf, len, f );
-
-				buf = va( "\tspanish\t\t\"%s\"\n", t->translated[LANGUAGE_SPANISH] );
-				len = strlen( buf );
-				FS_Write( buf, len, f );
-
-				buf = "}\n";
-				len = strlen( buf );
-				FS_Write( buf, len, f );
-			}
-
-			if ( bucketlen > maxbucketlen ) {
-				maxbucketlen = bucketlen;
-			}
-
-			if ( bucketlen ) {
-				bucketnum++;
-				avebucketlen += bucketlen;
-			}
-		}
-	}
-
-	Com_Printf( "Saved translation table.\nTotal = %i, Translated = %i, Untranslated = %i, aveblen = %2.2f, maxblen = %i\n",
-				transnum + untransnum, transnum, untransnum, (float)avebucketlen / bucketnum, maxbucketlen );
-
-	FS_FCloseFile( f );
-}
-
-/*
-=======================
-CL_CheckTranslationString
-
-NERVE - SMF - compare formatting characters
-=======================
-*/
-static qboolean CL_CheckTranslationString( const char *original, const char *translated ) {
-	char format_org[128], format_trans[128];
-	int len, i;
-
-	memset( format_org, 0, sizeof(format_org) );
-	memset( format_trans, 0, sizeof(format_trans) );
-
-	// generate formatting string for original
-	len = strlen( original );
-
-	for ( i = 0; i < len; i++ ) {
-		if ( original[i] != '%' ) {
-			continue;
-		}
-
-		strcat( format_org, va( "%c%c ", '%', original[i + 1] ) );
-	}
-
-	// generate formatting string for translated
-	len = strlen( translated );
-	if ( !len ) {
-		return qtrue;
-	}
-
-	for ( i = 0; i < len; i++ ) {
-		if ( translated[i] != '%' ) {
-			continue;
-		}
-
-		strcat( format_trans, va( "%c%c ", '%', translated[i + 1] ) );
-	}
-
-	// compare
-	len = strlen( format_org );
-
-	if ( len != (int)strlen( format_trans ) ) {
-		return qfalse;
-	}
-
-	for ( i = 0; i < len; i++ ) {
-		if ( format_org[i] != format_trans[i] ) {
-			return qfalse;
-		}
-	}
-
-	return qtrue;
-}
-
-/*
-=======================
-CL_LoadTransTable
-=======================
-*/
-void CL_LoadTransTable( const char *fileName ) {
-	char translated[MAX_LANGUAGES][MAX_VA_STRING];
-	char original[MAX_VA_STRING];
-	qboolean aborted;
-	char *text;
-	fileHandle_t f;
-	const char *text_p;
-	const char *token;
-	int len, i;
-	trans_t *t;
-	int count;
-
-	count = 0;
-	aborted = qfalse;
-	cl.corruptedTranslationFile = qfalse;
-
-	len = FS_FOpenFileByMode( fileName, &f, FS_READ );
-	if ( len <= 0 ) {
-		return;
-	}
-
-	// Gordon: shouldn't this be a z_malloc or something?
-	text = malloc( len + 1 );
-	if ( !text ) {
-		return;
-	}
-
-	FS_Read( text, len, f );
-	text[len] = '\0';
-	FS_FCloseFile( f );
-
-	// parse the text
-	text_p = text;
-
-	do {
-		token = COM_Parse( &text_p );
-		if ( Q_stricmp( "{", token ) ) {
-			// parse version number
-			if ( !Q_stricmp( "#version", token ) ) {
-				token = COM_Parse( &text_p );
-				strcpy( cl.translationVersion, token );
-				continue;
-			}
-
-			break;
-		}
-
-		// english
-		token = COM_Parse( &text_p );
-		if ( Q_stricmp( "english", token ) ) {
-			aborted = qtrue;
-			break;
-		}
-
-		token = COM_Parse( &text_p );
-		strcpy( original, token );
-
-		if ( cl_debugTranslation->integer == 3 ) {
-			Com_Printf( "%i Loading: \"%s\"\n", count, original );
-		}
-
-		// french
-		token = COM_Parse( &text_p );
-		if ( Q_stricmp( "french", token ) ) {
-			aborted = qtrue;
-			break;
-		}
-
-		token = COM_Parse( &text_p );
-		strcpy( translated[LANGUAGE_FRENCH], token );
-		if ( !CL_CheckTranslationString( original, translated[LANGUAGE_FRENCH] ) ) {
-			Com_Printf( S_COLOR_YELLOW "WARNING: Translation formatting doesn't match up with English version!\n" );
-			aborted = qtrue;
-			break;
-		}
-
-		// german
-		token = COM_Parse( &text_p );
-		if ( Q_stricmp( "german", token ) ) {
-			aborted = qtrue;
-			break;
-		}
-
-		token = COM_Parse( &text_p );
-		strcpy( translated[LANGUAGE_GERMAN], token );
-		if ( !CL_CheckTranslationString( original, translated[LANGUAGE_GERMAN] ) ) {
-			Com_Printf( S_COLOR_YELLOW "WARNING: Translation formatting doesn't match up with English version!\n" );
-			aborted = qtrue;
-			break;
-		}
-
-		// italian
-		token = COM_Parse( &text_p );
-		if ( Q_stricmp( "italian", token ) ) {
-			aborted = qtrue;
-			break;
-		}
-
-		token = COM_Parse( &text_p );
-		strcpy( translated[LANGUAGE_ITALIAN], token );
-		if ( !CL_CheckTranslationString( original, translated[LANGUAGE_ITALIAN] ) ) {
-			Com_Printf( S_COLOR_YELLOW "WARNING: Translation formatting doesn't match up with English version!\n" );
-			aborted = qtrue;
-			break;
-		}
-
-		// spanish
-		token = COM_Parse( &text_p );
-		if ( Q_stricmp( "spanish", token ) ) {
-			aborted = qtrue;
-			break;
-		}
-
-		token = COM_Parse( &text_p );
-		strcpy( translated[LANGUAGE_SPANISH], token );
-		if ( !CL_CheckTranslationString( original, translated[LANGUAGE_SPANISH] ) ) {
-			Com_Printf( S_COLOR_YELLOW "WARNING: Translation formatting doesn't match up with English version!\n" );
-			aborted = qtrue;
-			break;
-		}
-
-		// do lookup
-		t = LookupTrans( original, NULL, qtrue );
-
-		if ( t ) {
-			t->fromFile = qtrue;
-
-			for ( i = 0; i < MAX_LANGUAGES; i++ )
-				Q_strncpyz( t->translated[i], translated[i], MAX_TRANS_STRING );
-		}
-
-		token = COM_Parse( &text_p );
-
-		// set offset if we have one
-		if ( !Q_stricmp( "offset", token ) ) {
-			token = COM_Parse( &text_p );
-			t->x_offset = Q_atof( token );
-
-			token = COM_Parse( &text_p );
-			t->y_offset = Q_atof( token );
-
-			token = COM_Parse( &text_p );
-		}
-
-		if ( Q_stricmp( "}", token ) ) {
-			aborted = qtrue;
-			break;
-		}
-
-		count++;
-	} while ( token );
-
-	if ( aborted ) {
-		int line = 1;
-
-		for ( i = 0; i < len; i++ ) {
-			if ( text[i] == '\n' ) {
-				line++;
-			}
-		}
-
-		Com_Printf( S_COLOR_YELLOW "WARNING: Problem loading %s on line %i\n", fileName, line );
-		cl.corruptedTranslationFile = qtrue;
-	} else {
-		Com_Printf( "Loaded %i translation strings from %s\n", count, fileName );
-	}
-
-	// cleanup
-	free( text );
-}
-
-/*
-=======================
-CL_ReloadTranslation
-=======================
-*/
-void CL_ReloadTranslation(void) {
-	char    **fileList;
-	int numFiles, i;
-
-	for ( i = 0; i < FILE_HASH_SIZE; i++ ) {
-		if ( transTable[i] ) {
-			free( transTable[i] );
-		}
-	}
-
-	memset( transTable, 0, sizeof( trans_t* ) * FILE_HASH_SIZE );
-	CL_LoadTransTable( "scripts/translation.cfg" );
-
-	fileList = FS_ListFiles( "translations", "cfg", &numFiles );
-
-	for ( i = 0; i < numFiles; i++ ) {
-		CL_LoadTransTable( va( "translations/%s", fileList[i] ) );
-	}
-}
-
-/*
-=======================
-CL_InitTranslation
-=======================
-*/
-void CL_InitTranslation(void) {
-	char    **fileList;
-	int numFiles, i;
-
-	memset( transTable, 0, sizeof( trans_t* ) * FILE_HASH_SIZE );
-	CL_LoadTransTable( "scripts/translation.cfg" );
-
-	fileList = FS_ListFiles( "translations", ".cfg", &numFiles );
-
-	for ( i = 0; i < numFiles; i++ ) {
-		CL_LoadTransTable( va( "translations/%s", fileList[i] ) );
-	}
-}
-
-#else
-typedef struct trans_s {
-	char original[MAX_TRANS_STRING];
-	struct  trans_s *next;
-	float x_offset;
-	float y_offset;
-} trans_t;
-
-#endif  //DAJ USA
-
 /*
 =======================
 CL_TranslateString
+
+Translation is no longer supported: the input text is copied as-is.
 =======================
 */
 void CL_TranslateString( const char *string, char *dest_buffer ) {
-#if !defined(__APPLE__) && !defined(__APPLE_CC__)
-	int i, count;
-	trans_t *t;
-	qboolean newline = qfalse;
-#endif
-	int currentLanguage;
-	char *buf;
-
-	buf = dest_buffer;
-	currentLanguage = cl_language->integer - 1;
-
-	// early bail if we only want english or bad language type
 	if ( !string ) {
-		strcpy( buf, "(null)" );
-		return;
-	} else if ( currentLanguage < 0 || currentLanguage >= MAX_LANGUAGES || !strlen( string ) )   {
-		strcpy( buf, string );
+		strcpy( dest_buffer, "(null)" );
 		return;
 	}
-#if !defined(__APPLE__) && !defined(__APPLE_CC__)
-	// ignore newlines
-	if ( string[strlen( string ) - 1] == '\n' ) {
-		newline = qtrue;
-	}
 
-	for ( i = 0, count = 0; string[i] != '\0'; i++ ) {
-		if ( string[i] != '\n' ) {
-			buf[count++] = string[i];
-		}
-	}
-	buf[count] = '\0';
-
-	t = LookupTrans( buf, NULL, qfalse );
-
-	if ( t && strlen( t->translated[currentLanguage] ) ) {
-		int offset = 0;
-
-		if ( cl_debugTranslation->integer >= 1 ) {
-			buf[0] = '^';
-			buf[1] = '1';
-			buf[2] = '[';
-			offset = 3;
-		}
-
-		strcpy( buf + offset, t->translated[currentLanguage] );
-
-		if ( cl_debugTranslation->integer >= 1 ) {
-			int len2 = strlen( buf );
-
-			buf[len2] = ']';
-			buf[len2 + 1] = '^';
-			buf[len2 + 2] = '7';
-			buf[len2 + 3] = '\0';
-		}
-
-		if ( newline ) {
-			int len2 = strlen( buf );
-
-			buf[len2] = '\n';
-			buf[len2 + 1] = '\0';
-		}
-	} else {
-		int offset = 0;
-
-		if ( cl_debugTranslation->integer >= 1 ) {
-			buf[0] = '^';
-			buf[1] = '1';
-			buf[2] = '[';
-			offset = 3;
-		}
-
-		strcpy( buf + offset, string );
-
-		if ( cl_debugTranslation->integer >= 1 ) {
-			int len2 = strlen( buf );
-			qboolean addnewline = qfalse;
-
-			if ( buf[len2 - 1] == '\n' ) {
-				len2--;
-				addnewline = qtrue;
-			}
-
-			buf[len2] = ']';
-			buf[len2 + 1] = '^';
-			buf[len2 + 2] = '7';
-			buf[len2 + 3] = '\0';
-
-			if ( addnewline ) {
-				buf[len2 + 3] = '\n';
-				buf[len2 + 4] = '\0';
-			}
-		}
-	}
-#endif //DAJ USA
-}
-
-/*
-=======================
-CL_TranslateStringBuf
-TTimo - handy, stores in a static buf, converts \n to chr(13)
-=======================
-*/
-const char* CL_TranslateStringBuf( const char *string ) {
-	char *p;
-	int i,l;
-	static char buf[MAX_VA_STRING];
-	CL_TranslateString( string, buf );
-	while ( ( p = strstr( buf, "\\n" ) ) != NULL )
-	{
-		*p = '\n';
-		p++;
-		// Com_Memcpy(p, p+1, strlen(p) ); b0rks on win32
-		l = strlen( p );
-		for ( i = 0; i < l; i++ )
-		{
-			*p = *( p + 1 );
-			p++;
-		}
-	}
-	return buf;
+	strcpy( dest_buffer, string );
 }
 
 
@@ -6135,7 +5820,7 @@ CL_OpenURLForCvar
 */
 void CL_OpenURL( const char *url ) {
 	if ( !url || !strlen( url ) ) {
-		Com_Printf( "%s", CL_TranslateStringBuf( "invalid/empty URL\n" ) );
+		Com_Printf( "invalid/empty URL\n" );
 		return;
 	}
 	Sys_OpenURL( url, qfalse );

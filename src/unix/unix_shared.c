@@ -568,9 +568,13 @@ void *Sys_LoadLibrary( const char *name )
 	const char *ext;
 	void *handle;
 
-	if ( FS_AllowedExtension( name, qfalse, &ext ) )
+	if ( !name || !*name )
+		return NULL;
+
+	if ( !FS_AllowedLibraryName( name, &ext ) )
 	{
 		Com_Error( ERR_FATAL, "Sys_LoadLibrary: Unable to load library with '%s' extension", ext );
+		return NULL;
 	}
 
 	handle = dlopen( name, RTLD_NOW );

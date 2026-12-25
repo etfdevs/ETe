@@ -916,17 +916,12 @@ qboolean CL_CloseAVI( qboolean reopen )
 
 /*
 ===============
-CL_VideoRecording
+CL_IsAVIRecording
+
+Returns qtrue while an AVI/pipe output file is open.
 ===============
 */
-aviRecordingState_t CL_VideoRecording( void )
+qboolean CL_IsAVIRecording( void )
 {
-  if ( afd.fileOpen == qtrue ) {
-    return AVIDEMO_VIDEO;
-  }
-  else if ( cl_avidemo && cl_avidemo->integer ) {
-    if ( cls.state == CA_ACTIVE || (cl_forceavidemo && cl_forceavidemo->integer) )
-      return AVIDEMO_CVAR;
-  }
-  return AVIDEMO_NONE;
+  return afd.fileOpen;
 }

@@ -276,6 +276,9 @@ void		SND_shutdown( void );
 
 void S_PaintChannels(int endtime);
 
+// cl_wav.c
+void CL_WriteWaveSamples( const portable_samplepair_t *samples, int startSample, int count );
+
 // spatializes a channel
 void S_Spatialize(channel_t *ch);
 

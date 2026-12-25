@@ -208,7 +208,7 @@ static const int s_scantokey[ 128 ] =
 	K_UPARROW,K_PGUP,K_KP_MINUS,K_LEFTARROW,K_KP_5,K_RIGHTARROW,K_KP_PLUS,K_END, //4 
 	K_DOWNARROW,K_PGDN,K_INS,K_DEL, 0,      0,      0,    K_F11, 
 	K_F12,  0  ,    0  ,    0  ,    0  ,  K_MENU,   0  ,    0,     // 5
-	0  ,    0  ,    0  ,    0  ,    0  ,    0  ,    0  ,    0, 
+	0  ,    0  ,    0  ,    0  ,    0  ,  K_F13,  K_F14,   K_F15, 
 	0  ,    0  ,    0  ,    0  ,    0  ,    0  ,    0  ,    0,     // 6 
 	0  ,    0  ,    0  ,    0  ,    0  ,    0  ,    0  ,    0, 
 	0  ,    0  ,    0  ,    0  ,    0  ,    0  ,    0  ,    0      // 7 
@@ -230,7 +230,7 @@ static const int s_scantokey_german[128] =
 	K_UPARROW,K_PGUP,K_KP_MINUS,K_LEFTARROW,K_KP_5,K_RIGHTARROW, K_KP_PLUS,K_END, //4
 	K_DOWNARROW,K_PGDN,K_INS,K_DEL,0,0,             '<',              K_F11,
 	K_F12,  0  ,    0  ,    0  ,    0  ,  K_MENU,   0  ,    0,     // 5
-	0  ,    0  ,    0  ,    0  ,    0  ,    0  ,    0  ,    0,
+	0  ,    0  ,    0  ,    0  ,    0  ,  K_F13,  K_F14,   K_F15, 
 	0  ,    0  ,    0  ,    0  ,    0  ,    0  ,    0  ,    0,     // 6 
 	0  ,    0  ,    0  ,    0  ,    0  ,    0  ,    0  ,    0,
 	0  ,    0  ,    0  ,    0  ,    0  ,    0  ,    0  ,    0      // 7 
@@ -252,7 +252,7 @@ static const int s_scantokey_french[128] =
 	K_UPARROW,K_PGUP,K_KP_MINUS,K_LEFTARROW,K_KP_5,K_RIGHTARROW, K_KP_PLUS,K_END, //4
 	K_DOWNARROW,K_PGDN,K_INS,K_DEL,0,0,             '<',              K_F11,
 	K_F12,  0  ,    0  ,    0  ,    0  ,  K_MENU,   0  ,    0,     // 5
-	0  ,    0  ,    0  ,    0  ,    0  ,    0  ,    0  ,    0,
+	0  ,    0  ,    0  ,    0  ,    0  ,  K_F13,  K_F14,   K_F15, 
 	0  ,    0  ,    0  ,    0  ,    0  ,    0  ,    0  ,    0,     // 6 
 	0  ,    0  ,    0  ,    0  ,    0  ,    0  ,    0  ,    0,
 	0  ,    0  ,    0  ,    0  ,    0  ,    0  ,    0  ,    0      // 7 
@@ -274,7 +274,7 @@ static const int s_scantokey_spanish[128] =
 	K_UPARROW,K_PGUP,K_KP_MINUS,K_LEFTARROW,K_KP_5,K_RIGHTARROW, K_KP_PLUS,K_END, //4
 	K_DOWNARROW,K_PGDN,K_INS,K_DEL,0,0,             '<',              K_F11,
 	K_F12,  0  ,    0  ,    0  ,    0  ,  K_MENU,   0  ,    0,     // 5
-	0  ,    0  ,    0  ,    0  ,    0  ,    0  ,    0  ,    0,
+	0  ,    0  ,    0  ,    0  ,    0  ,  K_F13,  K_F14,   K_F15, 
 	0  ,    0  ,    0  ,    0  ,    0  ,    0  ,    0  ,    0,     // 6 
 	0  ,    0  ,    0  ,    0  ,    0  ,    0  ,    0  ,    0,
 	0  ,    0  ,    0  ,    0  ,    0  ,    0  ,    0  ,    0      // 7 
@@ -296,7 +296,7 @@ static const int s_scantokey_italian[128] =
 	K_UPARROW,K_PGUP,K_KP_MINUS,K_LEFTARROW,K_KP_5,K_RIGHTARROW, K_KP_PLUS,K_END, //4
 	K_DOWNARROW,K_PGDN,K_INS,K_DEL,0,0,             '<',              K_F11,
 	K_F12,  0  ,    0  ,    0  ,    0  ,  K_MENU,   0  ,    0,     // 5
-	0  ,    0  ,    0  ,    0  ,    0  ,    0  ,    0  ,    0, 
+	0  ,    0  ,    0  ,    0  ,    0  ,  K_F13,  K_F14,   K_F15, 
 	0  ,    0  ,    0  ,    0  ,    0  ,    0  ,    0  ,    0,     // 6
 	0  ,    0  ,    0  ,    0  ,    0  ,    0  ,    0  ,    0, 
 	0  ,    0  ,    0  ,    0  ,    0  ,    0  ,    0  ,    0      // 7

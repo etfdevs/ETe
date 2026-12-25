@@ -50,5 +50,6 @@ void QVK_Shutdown( qboolean unloadDLL );
 
 // signals.c
 void InitSig(void);
+int Sys_CheckPendingSignal(void);
 
 #endif // __LINUX_LOCAL_H__

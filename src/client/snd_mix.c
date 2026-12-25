@@ -395,7 +395,7 @@ static void S_TransferPaintBuffer( int endtime, byte *buffer )
 		}
 	}
 
-	if ( CL_VideoRecording() == AVIDEMO_VIDEO ) {
+	if ( CL_VideoRecording() == AVIDEMO_AVI ) {
 		//count = (endtime - s_paintedtime) * dma.channels;
 		count = (clc.aviFrameEndTime - s_paintedtime) * dma.channels;
 		out_idx = ( s_paintedtime * dma.channels ) % dma.samples;
@@ -407,6 +407,10 @@ static void S_TransferPaintBuffer( int endtime, byte *buffer )
 			out_idx = (out_idx + n) % dma.samples;
 			count -= n;
 		}
+	}
+
+	if ( CL_WaveRecording() ) {
+		CL_WriteWaveSamples( paintbuffer, s_paintedtime, endtime - s_paintedtime );
 	}
 }
 

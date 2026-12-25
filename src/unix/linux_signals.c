@@ -26,67 +26,103 @@ If you have questions concerning this license or the applicable additional terms
 ===========================================================================
 */
 #include <signal.h>
+#include <unistd.h>
 
 #ifdef _DEBUG
 #include <execinfo.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <unistd.h>
 #endif
 
 #include "../qcommon/q_shared.h"
 #include "../qcommon/qcommon.h"
-//#ifndef DEDICATED
-//#include "../renderer/tr_local.h"
-//#endif
+#include "linux_local.h"
 
-static qboolean signalcaught = qfalse;
+// Termination signals are handled by the main loop so engine shutdown never
+// runs from signal context. Fatal signals exit immediately below.
+static volatile sig_atomic_t pendingSignal = 0;
 
-extern void Q_NO_RETURN Sys_Exit( int code );
+static size_t Sig_StrLen( const char *s )
+{
+	const char *end = s;
+
+	while ( *end ) {
+		end++;
+	}
+	return (size_t)( end - s );
+}
+
+static void Sig_Write( const char *s )
+{
+	(void)!write( STDERR_FILENO, s, Sig_StrLen( s ) );
+}
+
+static void Sig_WriteInt( int value )
+{
+	char buf[16];
+	unsigned int v;
+	int negative = ( value < 0 ) ? 1 : 0;
+	int i = (int)sizeof( buf );
+
+	v = negative ? (unsigned int)( -value ) : (unsigned int)value;
+	do {
+		buf[--i] = (char)( '0' + ( v % 10 ) );
+		v /= 10;
+	} while ( v && i > 0 );
+
+	if ( negative && i > 0 ) {
+		buf[--i] = '-';
+	}
+
+	(void)!write( STDERR_FILENO, buf + i, sizeof( buf ) - (size_t)i );
+}
 
 static void signal_handler( int sig )
 {
-	char msg[32];
-
-	if ( signalcaught == qtrue )
-	{
-		printf( "DOUBLE SIGNAL FAULT: Received signal %d, exiting...\n", sig );
-		Sys_Exit( 1 ); // abstraction
+	if ( sig == SIGHUP || sig == SIGINT || sig == SIGQUIT || sig == SIGTERM ) {
+		pendingSignal = sig;
+		return;
 	}
 
-	printf( "Received signal %d, exiting...\n", sig );
-
 #ifdef _DEBUG
-	if ( sig == SIGSEGV || sig == SIGILL || sig == SIGBUS )
-	{
+	if ( sig == SIGSEGV || sig == SIGILL || sig == SIGBUS ) {
 		void *syms[32];
 		const size_t size = backtrace( syms, ARRAY_LEN( syms ) );
 		backtrace_symbols_fd( syms, size, STDERR_FILENO );
 	}
 #endif
 
-	signalcaught = qtrue;
-	sprintf( msg, "Signal caught (%d)", sig );
-	VM_Forced_Unload_Start();
-#ifndef DEDICATED
-	CL_Shutdown( msg, qtrue );
-#endif
-	SV_Shutdown( msg );
-	VM_Forced_Unload_Done();
-	Sys_Exit( 0 ); // send a 0 to avoid DOUBLE SIGNAL FAULT
+	Sig_Write( "Received fatal signal " );
+	Sig_WriteInt( sig );
+	Sig_Write( ", exiting...\n" );
+
+	_exit( 128 + sig );
 }
 
+int Sys_CheckPendingSignal( void )
+{
+	int sig = pendingSignal;
+
+	if ( sig ) {
+		pendingSignal = 0;
+	}
+	return sig;
+}
 
 void InitSig( void )
 {
-	signal( SIGINT, SIG_IGN );
-	signal( SIGHUP, signal_handler );
-	signal( SIGQUIT, signal_handler );
-	signal( SIGILL, signal_handler );
-	signal( SIGTRAP, signal_handler );
-	signal( SIGIOT, signal_handler );
-	signal( SIGBUS, signal_handler );
-	signal( SIGFPE, signal_handler );
-	signal( SIGSEGV, signal_handler );
-	signal( SIGTERM, signal_handler );
+	static const int fatalSignals[] = { SIGILL, SIGTRAP, SIGIOT, SIGBUS, SIGFPE, SIGSEGV };
+	static const int termSignals[] = { SIGHUP, SIGINT, SIGQUIT, SIGTERM };
+	struct sigaction sa;
+	int i;
+
+	Com_Memset( &sa, 0, sizeof( sa ) );
+	sa.sa_handler = signal_handler;
+	sigfillset( &sa.sa_mask );
+	sa.sa_flags = 0;
+
+	for ( i = 0; i < (int)ARRAY_LEN( fatalSignals ); i++ ) {
+		sigaction( fatalSignals[ i ], &sa, NULL );
+	}
+	for ( i = 0; i < (int)ARRAY_LEN( termSignals ); i++ ) {
+		sigaction( termSignals[ i ], &sa, NULL );
+	}
 }

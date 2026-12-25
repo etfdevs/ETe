@@ -43,6 +43,14 @@ If you have questions concerning this license or the applicable additional terms
 #if defined(USE_SDL3) && !defined(DEDICATED)
 #include <SDL3/SDL.h>
 #include <SDL3/SDL_main.h>
+#if SDL_VERSION_ATLEAST( 3, 2, 0 )
+#define ETE_SYS_HAS_SDL_OPENURL 1
+#endif
+#elif defined(USE_SDL2) && !defined(DEDICATED)
+#include <SDL.h>
+#if SDL_VERSION_ATLEAST( 2, 0, 14 )
+#define ETE_SYS_HAS_SDL_OPENURL 1
+#endif
 #endif
 
 #define MEM_THRESHOLD (96*1024*1024)
@@ -108,8 +116,6 @@ NERVE - SMF
 ==================
 */
 void Sys_OpenURL( const char *url, qboolean doexit ) {
-	HWND wnd;
-
 	static qboolean doexit_spamguard = qfalse;
 
 	if ( doexit_spamguard ) {
@@ -117,25 +123,67 @@ void Sys_OpenURL( const char *url, qboolean doexit ) {
 		return;
 	}
 
-	Com_Printf( "Open URL: %s\n", url );
-
-	if ( !ShellExecute( NULL, "open", url, NULL, NULL, SW_RESTORE ) ) {
-		// couldn't start it, popup error box
-		Com_Error( ERR_DROP, "Could not open url: '%s' ", url );
+	if ( !url || !*url ) {
+		Com_Printf( "Sys_OpenURL: invalid URL\n" );
 		return;
 	}
 
-	wnd = GetForegroundWindow();
+	Com_Printf( "Open URL: %s\n", url );
 
-	if ( wnd ) {
-		ShowWindow( wnd, SW_MAXIMIZE );
+#ifdef ETE_SYS_HAS_SDL_OPENURL
+#ifdef USE_SDL3
+	if ( !SDL_OpenURL( url ) ) {
+#else
+	if ( SDL_OpenURL( url ) != 0 ) {
+#endif
+		Com_Printf( S_COLOR_WARNING "SDL_OpenURL failed: %s\n", SDL_GetError() );
+		return;
 	}
+#else
+	{
+		HWND wnd;
+
+		if ( (INT_PTR)ShellExecute( NULL, "open", url, NULL, NULL, SW_RESTORE ) <= 32 ) {
+			// couldn't start it, popup error box
+			Com_Error( ERR_DROP, "Could not open url: '%s' ", url );
+			return;
+		}
+
+		wnd = GetForegroundWindow();
+
+		if ( wnd ) {
+			ShowWindow( wnd, SW_MAXIMIZE );
+		}
+	}
+#endif
 
 	if ( doexit ) {
 		// show_bug.cgi?id=612
 		doexit_spamguard = qtrue;
 		Cbuf_ExecuteText( EXEC_APPEND, "quit\n" );
 	}
+}
+
+
+/*
+=============
+Sys_ExitProcess
+
+Final platform cleanup shared by Sys_Error and Sys_Quit.
+=============
+*/
+static void Q_NO_RETURN Sys_ExitProcess( int code ) {
+	timeEndPeriod( 1 );
+
+#if defined(USE_SDL3) && !defined(DEDICATED)
+	SDL_Quit();
+#endif
+
+	SetUnhandledExceptionFilter( NULL );
+
+	Sys_DestroyConsole();
+
+	exit( code );
 }
 
 
@@ -155,10 +203,8 @@ void Q_NO_RETURN Q_PRINTF_FUNC(1, 2) QDECL Sys_Error( const char *error, ... ) {
 	Q_vsnprintf( text, sizeof( text ), error, argptr );
 	va_end( argptr );
 
-#ifndef DEDICATED
-	if ( !com_errorEntered && com_cl_running && com_cl_running->integer )
-		CL_Shutdown( text, qtrue );
-#endif
+	// Renderers and the client are torn down before fatal errors reach
+	// Sys_Error; do not re-enter engine shutdown from this terminal handler.
 
 	Conbuf_AppendText( text );
 	Conbuf_AppendText( "\n" );
@@ -166,27 +212,13 @@ void Q_NO_RETURN Q_PRINTF_FUNC(1, 2) QDECL Sys_Error( const char *error, ... ) {
 	Sys_SetErrorText( text );
 	Sys_ShowConsole( 1, qtrue );
 
-	timeEndPeriod( 1 );
-
-	// wait for the user to quit
-	while ( 1 ) {
-		if ( GetMessage( &msg, NULL, 0, 0 ) <= 0 ) {
-			Cmd_Clear();
-			Com_Quit_f();
-		}
+	// Wait for the user to close the error console.
+	while ( GetMessage( &msg, NULL, 0, 0 ) > 0 ) {
 		TranslateMessage( &msg );
 		DispatchMessage( &msg );
 	}
 
-#if defined(USE_SDL3) && !defined(DEDICATED)
-	SDL_Quit();
-#endif
-
-	SetUnhandledExceptionFilter( NULL );
-
-	Sys_DestroyConsole();
-
-	exit( 1 );
+	Sys_ExitProcess( 1 );
 }
 
 
@@ -196,18 +228,7 @@ Sys_Quit
 ==============
 */
 void Q_NO_RETURN Sys_Quit( void ) {
-
-	timeEndPeriod( 1 );
-
-#if defined(USE_SDL3) && !defined(DEDICATED)
-	SDL_Quit();
-#endif
-
-	SetUnhandledExceptionFilter( NULL );
-
-	Sys_DestroyConsole();
-
-	exit( 0 );
+	Sys_ExitProcess( 0 );
 }
 
 
@@ -630,6 +651,22 @@ LOAD/UNLOAD DLL
 
 static int dll_err_count = 0;
 
+static qboolean Sys_IsAbsolutePath( const char *path ) {
+	if ( !path || !*path )
+		return qfalse;
+
+	if ( ( ( path[0] >= 'A' && path[0] <= 'Z' ) || ( path[0] >= 'a' && path[0] <= 'z' ) ) &&
+		path[1] == ':' && ( path[2] == '\\' || path[2] == '/' ) ) {
+		return qtrue;
+	}
+
+	if ( ( path[0] == '\\' || path[0] == '/' ) && ( path[1] == '\\' || path[1] == '/' ) ) {
+		return qtrue; // UNC path
+	}
+
+	return qfalse;
+}
+
 /*
 =================
 Sys_LoadLibrary
@@ -642,10 +679,49 @@ void *Sys_LoadLibrary( const char *name )
 	if ( !name || !*name )
 		return NULL;
 
-	if ( FS_AllowedExtension( name, qfalse, &ext ) )
+	if ( !FS_AllowedLibraryName( name, &ext ) )
 	{
 		Com_Error( ERR_FATAL, "Sys_LoadLibrary: Unable to load library with '%s' extension", ext );
+		return NULL;
 	}
+
+	return (void *)LoadLibrary( AtoW( name ) );
+}
+
+
+/*
+=================
+Sys_LoadGameLibrary
+
+Load a native game module from its concrete path. Restrict dependency
+lookup to the module directory plus application/system directories so a
+mod cannot bind a same-named helper from PATH/cwd or another mod. Other
+runtime libraries keep using Sys_LoadLibrary's normal search behavior.
+=================
+*/
+static void *Sys_LoadGameLibrary( const char *name )
+{
+	const char *ext;
+
+	if ( !name || !*name )
+		return NULL;
+
+	if ( !FS_AllowedLibraryName( name, &ext ) )
+	{
+		Com_Error( ERR_FATAL, "Sys_LoadLibrary: Unable to load library with '%s' extension", ext );
+		return NULL;
+	}
+
+#if defined(LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR) && defined(LOAD_LIBRARY_SEARCH_DEFAULT_DIRS)
+	if ( Sys_IsAbsolutePath( name ) ) {
+		void *handle = (void *)LoadLibraryEx( AtoW( name ), NULL,
+			LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS );
+		if ( handle || GetLastError() != ERROR_INVALID_PARAMETER ) {
+			return handle;
+		}
+		// Search flags unavailable on this Windows; fall back to standard lookup.
+	}
+#endif
 
 	return (void *)LoadLibrary( AtoW( name ) );
 }
@@ -699,23 +775,6 @@ void Sys_UnloadLibrary( void *handle )
 }
 
 
-#ifndef DEDICATED
-static qboolean Sys_DLLNeedsUnpacking( const char* name ) {
-#if defined(DEDICATED)
-	return qfalse;
-#else
-	if ( !Q_stricmpn( name, "qagame", 6 ) )
-		return qfalse;
-#ifdef _DEBUG
-	return cl_connectedToPureServer != 0 ? qtrue : qfalse;
-#else
-	return qtrue;
-#endif
-#endif
-}
-#endif
-
-
 /*
 =================
 Sys_LoadDll
@@ -724,167 +783,80 @@ Used to load a development dll instead of a virtual machine
 =================
 */
 
-static const char *win_dlerror(void) {
-	TCHAR			temp[1024+1];
+static const char *win_dlerror( void ) {
+	TCHAR			temp[1024 + 1];
 	static char		ospath[2][sizeof(temp)];
 	static int		toggle;
+	int				len;
+	DWORD			error = GetLastError();
 
 	toggle ^= 1; // flip-flop to allow two returns without clash
 
-	FormatMessage( FORMAT_MESSAGE_FROM_SYSTEM, NULL, GetLastError(), MAKELANGID( LANG_NEUTRAL, SUBLANG_DEFAULT ), temp, sizeof(temp)/sizeof(temp[0]), NULL );
-	Q_strncpyz( ospath[toggle], WtoA(temp), sizeof(ospath[0]) );
-
-	return ospath[toggle];
-}
-
-static void *try_dlopen(const char *base, const char *gamedir, const char *fname)
-{
-	void *libHandle;
-	char *fn;
-
-	fn = FS_BuildOSPath(base, gamedir, fname);
-	Com_Printf("Sys_LoadGameDLL(%s)... \n", fn);
-
-	libHandle = Sys_LoadLibrary(fn);
-
-	if (!libHandle)
-	{
-		Com_Printf("Sys_LoadGameDLL(%s) failed:\n\"%s\"\n", fn, win_dlerror());
-		return NULL;
+	temp[0] = '\0';
+	if ( FormatMessage( FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, NULL, error,
+			MAKELANGID( LANG_NEUTRAL, SUBLANG_DEFAULT ), temp, sizeof(temp) / sizeof(temp[0]) - 1, NULL ) == 0 ) {
+		Com_sprintf( ospath[toggle], sizeof( ospath[0] ), "Windows error %lu", (unsigned long)error );
+	} else {
+		Q_strncpyz( ospath[toggle], WtoA( temp ), sizeof( ospath[0] ) );
+		len = (int)strlen( ospath[toggle] );
+		while ( len > 0 && ( ospath[toggle][len - 1] == '\r' || ospath[toggle][len - 1] == '\n' || ospath[toggle][len - 1] == ' ' ) ) {
+			ospath[toggle][--len] = '\0';
+		}
+		if ( !ospath[toggle][0] ) {
+			Com_sprintf( ospath[toggle], sizeof( ospath[0] ), "Windows error %lu", (unsigned long)error );
+		}
 	}
 
-	Com_Printf("Sys_LoadGameDLL(%s): succeeded ...\n", fn);
-
-	return libHandle;
+	return ospath[toggle];
 }
 
 const char* Sys_GetDLLName( const char *name ) {
 	return va( "%s_mp_" ARCH_STRING DLL_EXT, name );
 }
 
-void *QDECL Sys_LoadGameDll( const char *name, vmMain_t *entryPoint, dllSyscall_t systemcalls ) {
-	HINSTANCE libHandle;
+void *QDECL Sys_LoadGameDll( const char *name, vmMain_t *entryPoint, dllSyscall_t systemcalls )
+{
+	void		*libHandle;
 	dllEntry_t	dllEntry;
-	const char	*basepath;
-	const char	*homepath;
-	const char	*gamedir;
-	char		filename[ MAX_QPATH ];
-#if !defined( DEDICATED )
-	char		*fn;
-	qboolean	unpack = qfalse;
-#endif
-#ifdef _DEBUG
-	TCHAR currpath[ MAX_OSPATH ];
-#endif
-	const char *err = NULL;
+	const char	*err;
+	const char	*missing;
 
-	Q_strncpyz( filename, Sys_GetDLLName( name ), sizeof( filename ) );
-
-	basepath = Cvar_VariableString( "fs_basepath" );
-	homepath = Cvar_VariableString( "fs_homepath" );
-	gamedir = Cvar_VariableString( "fs_game" );
-	if ( !*gamedir ) {
-		gamedir = Cvar_VariableString( "fs_basegame" );
+	if ( entryPoint ) {
+		*entryPoint = NULL;
 	}
 
-#ifdef _DEBUG
-	if ( GetCurrentDirectory( ARRAY_LEN( currpath ), currpath ) < ARRAY_LEN( currpath ) )
-		libHandle = try_dlopen( WtoA( currpath ), gamedir, filename );
-	else
-#endif
-		libHandle = NULL;
-
-	// TTimo - this is only relevant for full client
-	// if a full client runs a dedicated server, it's not affected by this
-#if !defined( DEDICATED )
-	// try gamepath first
-	fn = FS_BuildOSPath( basepath, gamedir, filename );
-
-	unpack = Sys_DLLNeedsUnpacking( name );
-	// NERVE - SMF - extract dlls from pak file for security
-	// we have to handle the game dll a little differently
-	// TTimo - passing the exact path to check against
-	//   (compatibility with other OSes loading procedure)
-	if ( unpack ) {
-		if ( !FS_CL_ExtractFromPakFile( fn, gamedir, filename, NULL ) ) {
-			Com_Printf( "Sys_LoadGameDLL(%s/%s) failed to extract library\n", gamedir, name );
-		}
-		else {
-			Com_Printf( "Sys_LoadGameDLL(%s/%s) library extraction succeeded\n", gamedir, name );
-		}
+	if ( !name || !*name || !entryPoint ) {
+		Com_Printf( "Sys_LoadGameDll: invalid arguments\n" );
+		return NULL;
 	}
-#endif
+
+	Com_Printf( "Sys_LoadGameDLL(%s)...\n", name );
+
+	libHandle = Sys_LoadGameLibrary( name );
 	if ( !libHandle ) {
-		libHandle = try_dlopen(basepath, gamedir, filename);
-	}
-
-	if ( !libHandle && homepath && homepath[0] && Q_stricmp( basepath, homepath ) ) {
-		libHandle = try_dlopen(homepath, gamedir, filename);
-	}
-
-#ifndef DEDICATED
-	if ( Q_stricmpn( name, "qagame", 6) != 0 ) {
-		if ( !libHandle && !unpack ) {
-			fn = FS_BuildOSPath( basepath, gamedir, filename );
-			if (!FS_CL_ExtractFromPakFile(fn, gamedir, filename, NULL))
-			{
-				Com_Printf("Sys_LoadGameDLL(%s/%s) failed to extract library\n", gamedir, name);
-				return NULL;
-			}
-			Com_Printf("Sys_LoadGameDLL(%s/%s) library extraction succeeded\n", gamedir, name);
-			libHandle = try_dlopen(basepath, gamedir, filename);
-		}
-	}
-#endif
-
-	// Last resort for missing DLLs or media mods
-	// If mod requires a different cgame/ui this could cause problems
-	if ( !libHandle && !strcmp( name, "ui" ) && strcmp( gamedir, BASEGAME ) != 0 ) {
-		const char *temp = va( "%s%c%s", gamedir, PATH_SEP, filename );
-		FS_SetFilterFlag( FS_EXCLUDE_OTHERGAMES );
-		if ( !FS_SV_FileExists( temp ) && !FS_FileIsInPAK( filename, NULL, NULL ) ) {
-			Com_Printf( "Sys_LoadDLL(%s/%s) trying %s override\n", gamedir, name, BASEGAME );
-			libHandle = try_dlopen(basepath, BASEGAME, filename);
-		}
-		FS_SetFilterFlag( 0 );
-	}
-
-	if ( !libHandle ) {
-#ifdef _DEBUG // in debug abort on failure
-		Com_Error(ERR_FATAL, "Sys_LoadGameDLL(%s/%s) failed LoadLibrary() completely!", gamedir, name);
-#else
-		Com_Printf( "Sys_LoadGameDLL(%s/%s) failed LoadLibrary() completely!\n", gamedir, name );
-#endif
+		err = win_dlerror();
+		Com_Printf( "Sys_LoadGameDLL(%s) failed: %s\n", name, ( err && *err ) ? err : "unknown error" );
 		return NULL;
 	}
 
 	Sys_LoadFunctionErrors(); // reset counter
 
-	dllEntry = ( dllEntry_t ) Sys_LoadFunction( libHandle, "dllEntry" ); 
-	*entryPoint = ( vmMain_t ) Sys_LoadFunction( libHandle, "vmMain" );
-	if ( !*entryPoint || !dllEntry ) {
-		err = win_dlerror();
-#ifdef _DEBUG
-		Com_Error(ERR_FATAL, "Sys_LoadGameDLL(%s/%s) failed GetProcAddress(vmMain):\n\"%s\" !", gamedir, name, err);
-#else
-		Com_Printf("Sys_LoadGameDLL(%s/%s) failed GetProcAddress(vmMain):\n\"%s\"\n", gamedir, name, err);
-#endif
+	dllEntry = (dllEntry_t)Sys_LoadFunction( libHandle, "dllEntry" );
+	*entryPoint = (vmMain_t)Sys_LoadFunction( libHandle, "vmMain" );
+
+	if ( !dllEntry || !*entryPoint ) {
+		missing = ( !dllEntry && !*entryPoint ) ? "dllEntry and vmMain" : ( !dllEntry ? "dllEntry" : "vmMain" );
+		Com_Printf( "Sys_LoadGameDLL(%s) failed: missing %s export\n", name, missing );
+		*entryPoint = NULL;
 		Sys_UnloadLibrary( libHandle );
-		err = win_dlerror();
-		if (err != NULL)
-		{
-			Com_Printf("Sys_LoadGameDLL(%s/%s) failed FreeLibrary:\n\"%s\"\n", gamedir, name, err);
-		}
 		return NULL;
 	}
 
-	Com_Printf( "Sys_LoadGameDLL(%s/%s) found **vmMain** at %p\n", gamedir, name, *entryPoint );
+	Com_Printf( "Sys_LoadGameDLL(%s) found **vmMain** at %p\n", name, *entryPoint );
 	dllEntry( systemcalls );
-	Com_Printf( "Sys_LoadGameDLL(%s/%s) succeeded!\n", gamedir, name );
 
 	return libHandle;
 }
-
 
 /*
 =================

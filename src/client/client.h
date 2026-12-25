@@ -185,10 +185,6 @@ typedef struct {
 
 	entityState_t parseEntities[MAX_PARSE_ENTITIES];
 
-	qboolean corruptedTranslationFile;
-	char translationVersion[256];
-	// -NERVE - SMF
-
 	qboolean cameraMode;
 
 	byte			baselineUsed[MAX_GENTITIES];
@@ -287,10 +283,6 @@ typedef struct {
 	fileHandle_t	demofile;
 	fileHandle_t	recordfile;
 
-	qboolean waverecording;
-	fileHandle_t wavefile;
-	int wavetime;
-
 	int timeDemoFrames;             // counter of rendered frames
 	int timeDemoStart;              // cls.realtime before first frame
 	int timeDemoBaseTime;           // each frame will be at this time + frameNum * 50
@@ -357,13 +349,30 @@ typedef struct {
 	char gameName[MAX_NAME_LENGTH];         // Arnout
 } serverInfo_t;
 
+typedef enum {
+	CL_LIFECYCLE_IDLE = 0,
+	CL_LIFECYCLE_GAME_SWITCH,
+	CL_LIFECYCLE_SHUTTING_DOWN
+} clLifecyclePhase_t;
+
+typedef struct {
+	clLifecyclePhase_t phase;
+	qboolean	disconnectActive;
+	qboolean	suppressRestore;
+	qboolean	restoreAttempted;
+	int			teardownDepth;
+	qboolean	stagedGameSwitch;
+	char		stagedGame[MAX_CVAR_VALUE_STRING];
+	char		stagedReconnectArgs[MAX_CVAR_VALUE_STRING];
+} clLifecycle_t;
+
 typedef struct {
 	connstate_t	state;				// connection status
-	qboolean	gameSwitch;
 
 	qboolean cddialog;              // bring up the cd needed dialog next frame
 
 	char		servername[MAX_OSPATH];		// name of server from original connect (used by reconnect)
+	char		proxyname[MAX_OSPATH];
 
 	// when the server clears the hunk, all of these must be restarted
 	qboolean	rendererStarted;
@@ -443,6 +452,10 @@ extern	clientStatic_t		cls;
 
 extern	char		cl_oldGame[MAX_QPATH];
 extern	qboolean	cl_oldGameSet;
+extern	clLifecycle_t	cl_lifecycle;
+
+void CL_SetGameSwitch( qboolean active );
+void CL_StageGameSwitch( const char *game );
 
 #ifdef USE_CURL
 
@@ -582,11 +595,7 @@ void CL_ClearState( void );
 int CL_ServerStatus( const char *serverAddress, char *serverStatusString, int maxLen );
 
 // NERVE - SMF - localization
-void CL_InitTranslation(void);
-void CL_SaveTransTable( const char *fileName, qboolean newOnly );
-void CL_ReloadTranslation(void);
 void CL_TranslateString( const char *string, char *dest_buffer );
-const char* CL_TranslateStringBuf( const char *string ); // TTimo
 // -NERVE - SMF
 
 void CL_TrackCvarChanges( qboolean force );
@@ -809,8 +818,8 @@ qboolean CL_Netchan_Process( netchan_t *chan, msg_t *msg );
 
 typedef enum aviRecordingState_e {
 	AVIDEMO_NONE = 0,
-	AVIDEMO_VIDEO,
-	AVIDEMO_CVAR,
+	AVIDEMO_SCREENSHOTS,    // cl_avidemo TGA screenshot sequence
+	AVIDEMO_AVI,            // \video / \video-pipe AVI stream
 	AVIDEMO_MAX
 } aviRecordingState_t;
 
@@ -820,6 +829,7 @@ void CL_TakeVideoFrame( void );
 void CL_WriteAVIVideoFrame( const byte *imageBuffer, int size );
 void CL_WriteAVIAudioFrame( const byte *pcmBuffer, int size );
 qboolean CL_CloseAVI( qboolean reopen );
+qboolean CL_IsAVIRecording( void );
 aviRecordingState_t CL_VideoRecording( void );
 
 //
@@ -837,12 +847,11 @@ void	CL_LoadJPG( const char *filename, byte **pic, int *width, int *height );
 
 //
 // cl_wav.c
-#ifdef USE_WAV
-//qboolean CL_OpenWAVForWriting( const char *filename, qboolean pipe, qboolean reopen );
-//void CL_WriteWAVAudioFrame( const byte *pcmBuffer, int size );
-//qboolean CL_CloseWAV( void );
-//qboolean CL_WAVRecording( void );
-#endif
+//
+qboolean CL_WaveRecording( void );
+void CL_WavRecord_f( void );
+void CL_WavStopRecord_f( void );
+void CL_CompleteWavName( const char *args, int argNum );
 
 #ifdef USE_DISCORD
 void CL_DiscordInitialize(void);

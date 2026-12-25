@@ -61,7 +61,16 @@ If you have questions concerning this license or the applicable additional terms
 
 
 #if defined(USE_SDL3) && !defined(DEDICATED)
+#include <SDL3/SDL.h>
 #include <SDL3/SDL_main.h>
+#if SDL_VERSION_ATLEAST( 3, 2, 0 )
+#define ETE_SYS_HAS_SDL_OPENURL 1
+#endif
+#elif defined(USE_SDL2) && !defined(DEDICATED)
+#include <SDL.h>
+#if SDL_VERSION_ATLEAST( 2, 0, 14 )
+#define ETE_SYS_HAS_SDL_OPENURL 1
+#endif
 #endif
 
 unsigned sys_frame_time;
@@ -293,13 +302,9 @@ void Q_NO_RETURN Sys_Exit(int code)
 	}
 
 #ifdef NDEBUG // regular behavior
-	// We can't do this
-	//  as long as GL DLL's keep installing with atexit...
-	//exit(ex);
+	// We can't use exit() while GL libraries may install atexit handlers.
 	_exit(code);
 #else
-	// Give me a backtrace on error exits.
-	assert(code == 0);
 	exit(code);
 #endif
 }
@@ -320,37 +325,22 @@ void Q_NO_RETURN Q_PRINTF_FUNC(1, 2) Sys_Error(const char *format, ...)
 	va_list argptr;
 	char text[1024];
 
-	// change stdin to non blocking
-	// NOTE TTimo not sure how well that goes with tty console mode
-	if (stdin_active)
-	{
-		//		fcntl( STDIN_FILENO, F_SETFL, fcntl( STDIN_FILENO, F_GETFL, 0) & ~FNDELAY );
-		fcntl(STDIN_FILENO, F_SETFL, stdin_flags);
-	}
-
-	// don't bother do a show on this one heh
+	// Restore any tty console state before printing the fatal error.
 	if (ttycon_on)
 	{
 		tty_Hide();
 	}
+	Sys_ConsoleInputShutdown();
 
 	va_start(argptr, format);
 	Q_vsnprintf(text, sizeof(text), format, argptr);
 	va_end(argptr);
 
-#ifndef DEDICATED
-	if ( !com_errorEntered && com_cl_running && com_cl_running->integer )
-		CL_Shutdown(text, qtrue);
-#endif
-
+	// Com_Error has already performed shutdown before reaching Sys_Error.
 	fprintf(stderr, "Sys_Error: %s\n", text);
+	fflush(stderr);
 
 	Sys_Exit(1); // bk010104 - use single exit point.
-}
-
-void floating_point_exception_handler(int whatever)
-{
-	signal(SIGFPE, floating_point_exception_handler);
 }
 
 // initialize the console input (tty mode if wanted and possible)
@@ -668,68 +658,6 @@ void Sys_Sleep(int msec)
 #endif
 }
 
-#ifndef DEDICATED
-static qboolean Sys_DLLNeedsUnpacking(const char *name)
-{
-#if defined(DEDICATED)
-	return qfalse;
-#else
-	if (!Q_stricmpn(name, "qagame", 6))
-		return qfalse;
-#ifdef _DEBUG
-	return cl_connectedToPureServer != 0 ? qtrue : qfalse;
-#else
-	return qtrue;
-#endif
-#endif
-}
-#endif
-
-/*
-=================
-Sys_LoadDll
-
-Used to load a development dll instead of a virtual machine
-
-NOTE: DLL checksuming / DLL pk3 and search paths
-
-if we are connecting to an sv_pure server, the .so will be extracted
-from a pk3 and placed in the homepath (i.e. the write area)
-
-since DLLs are looked for in several places, it is important that
-we are sure we are going to load the DLL that was just extracted
-
-for convenience, debug builds are searching in current directory
-prior to scanning homepath and basepath. this allows tu run stuff
-'out of the box' with a +set fs_basepath after compile.
-
-in release we start searching directly in fs_homepath then fs_basepath
-(that makes sure we are going to load the DLL we extracted from pk3)
-this should not be a problem for mod makers, since they always copy their
-DLL to the main installation prior to run (sv_pure 1 would have a tendency
-to kill their compiled DLL with extracted ones though :-( )
-=================
-*/
-static void *try_dlopen(const char *base, const char *gamedir, const char *fname)
-{
-	void *libHandle;
-	char *fn;
-
-	fn = FS_BuildOSPath(base, gamedir, fname);
-	Com_Printf("Sys_LoadGameDLL(%s)... \n", fn);
-
-	libHandle = Sys_LoadLibrary(fn);
-
-	if (!libHandle)
-	{
-		Com_Printf("Sys_LoadGameDLL(%s) failed:\n\"%s\"\n", fn, dlerror());
-		return NULL;
-	}
-
-	Com_Printf("Sys_LoadGameDLL(%s): succeeded ...\n", fn);
-
-	return libHandle;
-}
 
 
 // TTimo - Wolf MP specific, adding .mp. to shared objects
@@ -749,113 +677,31 @@ const char *Sys_GetDLLName(const char *name)
 }
 #endif
 
-void *Sys_LoadGameDll(const char *name, vmMain_t *entryPoint, dllSyscall_t systemcalls)
+void *QDECL Sys_LoadGameDll(const char *name, vmMain_t *entryPoint, dllSyscall_t systemcalls)
 {
 	void *libHandle;
 	dllEntry_t dllEntry;
-	#ifdef _DEBUG
-		char		currpath[MAX_OSPATH];
-	#endif
-	char fname[MAX_OSPATH];
-	const char *basepath;
-	const char *homepath;
-	const char *gamedir;
-#if !defined(DEDICATED)
-	char *fn = NULL;
-	qboolean unpack = qfalse;
-#endif
-	const char *err = NULL;
+	const char *err;
+	const char *missing;
 
-	Q_strncpyz(fname, Sys_GetDLLName(name), sizeof(fname));
-
-	basepath = Cvar_VariableString("fs_basepath");
-	homepath = Cvar_VariableString("fs_homepath");
-	gamedir = FS_GetCurrentGameDir();
-
-	// Use Sys_Pwd() instead?
-#ifdef _DEBUG
-	if (getcwd(currpath, sizeof(currpath)))
-		libHandle = try_dlopen(currpath, gamedir, fname);
-	else
-#endif
-		libHandle = NULL;
-
-#ifdef _DEBUG
-#define SEARCHPATH1 basepath
-#define SEARCHPATH2 homepath
-#else
-#define SEARCHPATH1 homepath
-#define SEARCHPATH2 basepath
-#endif
-
-		// this is relevant to client only
-		// this code is in for full client hosting a game, but it's not affected by it
-#if !defined(DEDICATED)
-	fn = FS_BuildOSPath( homepath, gamedir, fname );
-	unpack = Sys_DLLNeedsUnpacking(name);
-
-	// NERVE - SMF - extract dlls from pak file for security
-	// we have to handle the game dll a little differently
-	// NOTE #2: we may have found a file in fs_basepath, and if the checksum is wrong, FS_Extract will write in fs_homepath
-	//   won't be a problem since we start a brand new scan next
-	if (unpack)
+	if (entryPoint)
 	{
-		if (!FS_CL_ExtractFromPakFile(fn, gamedir, fname, NULL))
-		{
-			Com_Printf("Sys_LoadGameDLL(%s/%s) failed to extract library\n", gamedir, name);
-		}
-		else
-		{
-			Com_Printf("Sys_LoadGameDLL(%s/%s) library extraction succeeded\n", gamedir, name);
-		}
+		*entryPoint = NULL;
 	}
-#endif
 
-	if (!libHandle && SEARCHPATH1 && SEARCHPATH1[0])
-		libHandle = try_dlopen(SEARCHPATH1, gamedir, fname);
-
-	if (!libHandle && SEARCHPATH2 && SEARCHPATH2[0])
-		libHandle = try_dlopen(SEARCHPATH2, gamedir, fname);
-
-#ifndef DEDICATED
-	if ( Q_stricmpn( name, "qagame", 6) != 0 ) {
-		if ( !libHandle && !unpack ) {
-			fn = FS_BuildOSPath( homepath, gamedir, fname );
-			if (!FS_CL_ExtractFromPakFile(fn, gamedir, fname, NULL))
-			{
-				Com_Printf("Sys_LoadGameDLL(%s/%s) failed to extract library\n", gamedir, name);
-				return NULL;
-			}
-			Com_Printf("Sys_LoadGameDLL(%s/%s) library extraction succeeded\n", gamedir, name);
-			libHandle = try_dlopen(homepath, gamedir, fname);
-		}
-	}
-#endif
-
-	// Last resort for missing DLLs or media mods
-	// If mod requires a different cgame/ui this could cause problems
-	if ( !libHandle && !strcmp( name, "ui" ) && strcmp( gamedir, BASEGAME ) != 0 )
+	if (!name || !*name || !entryPoint)
 	{
-		const char *temp = va( "%s%c%s", gamedir, PATH_SEP, fname );
-		FS_SetFilterFlag( FS_EXCLUDE_OTHERGAMES );
-		if ( !FS_SV_FileExists( temp ) && !FS_FileIsInPAK( fname, NULL, NULL ) ) {
-			Com_Printf( "Sys_LoadDLL(%s/%s) trying %s override\n", gamedir, name, BASEGAME );
-			if (!libHandle && SEARCHPATH1 && SEARCHPATH1[0])
-				libHandle = try_dlopen(SEARCHPATH1, BASEGAME, fname);
-
-			if (!libHandle && SEARCHPATH2 && SEARCHPATH2[0])
-				libHandle = try_dlopen(SEARCHPATH2, BASEGAME, fname);
-		}
-		FS_SetFilterFlag( 0 );
+		Com_Printf("Sys_LoadGameDll: invalid arguments\n");
+		return NULL;
 	}
 
+	Com_Printf("Sys_LoadGameDLL(%s)...\n", name);
+
+	libHandle = Sys_LoadLibrary(name);
 	if (!libHandle)
 	{
-#ifdef _DEBUG // in debug abort on failure
-		Com_Error(ERR_FATAL, "Sys_LoadGameDLL(%s/%s) failed dlopen() completely!", gamedir, name);
-#else
-		Com_Printf("Sys_LoadGameDLL(%s/%s) failed dlopen() completely!\n", gamedir, name);
-#endif
+		err = dlerror();
+		Com_Printf("Sys_LoadGameDLL(%s) failed: %s\n", name, (err && *err) ? err : "unknown error");
 		return NULL;
 	}
 
@@ -864,29 +710,21 @@ void *Sys_LoadGameDll(const char *name, vmMain_t *entryPoint, dllSyscall_t syste
 	dllEntry = (dllEntry_t)Sys_LoadFunction(libHandle, "dllEntry");
 	*entryPoint = (vmMain_t)Sys_LoadFunction(libHandle, "vmMain");
 
-	if (!*entryPoint || !dllEntry)
+	if (!dllEntry || !*entryPoint)
 	{
-		err = dlerror();
-#ifdef _DEBUG
-		Com_Error(ERR_FATAL, "Sys_LoadGameDLL(%s/%s) failed dlsym(vmMain):\n\"%s\" !", gamedir, name, err);
-#else
-		Com_Printf("Sys_LoadGameDLL(%s/%s) failed dlsym(vmMain):\n\"%s\"\n", gamedir, name, err);
-#endif
+		missing = (!dllEntry && !*entryPoint) ? "dllEntry and vmMain" : (!dllEntry ? "dllEntry" : "vmMain");
+		Com_Printf("Sys_LoadGameDLL(%s) failed: missing %s export\n", name, missing);
+		*entryPoint = NULL;
 		Sys_UnloadLibrary(libHandle);
-		err = dlerror();
-		if (err != NULL)
-		{
-			Com_Printf("Sys_LoadGameDLL(%s/%s) failed dlcose:\n\"%s\"\n", gamedir, name, err);
-		}
 		return NULL;
 	}
 
-	Com_Printf("Sys_LoadGameDLL(%s/%s) found **vmMain** at %p\n", gamedir, name, *entryPoint);
+	Com_Printf("Sys_LoadGameDLL(%s) found **vmMain** at %p\n", name, *entryPoint);
 	dllEntry(systemcalls);
-	Com_Printf("Sys_LoadGameDLL(%s/%s) succeeded!\n", gamedir, name);
 
 	return libHandle;
 }
+
 
 /*****************************************************************************/
 
@@ -1147,7 +985,7 @@ void Sys_DoStartProcess(const char *cmdline)
 		if (strchr(cmdline, ' '))
 		{
 			int res = system(cmdline);
-			if (!res)
+			if (res != 0)
 			{
 				printf("system call for %s failed with result: %d\n", cmdline, res);
 			}
@@ -1193,8 +1031,6 @@ Sys_OpenURL
 void Sys_OpenURL(const char *url, qboolean doexit)
 {
 #ifndef DEDICATED
-	char cmdline[MAX_CMD];
-
 	static qboolean doexit_spamguard = qfalse;
 
 	if (doexit_spamguard)
@@ -1203,22 +1039,49 @@ void Sys_OpenURL(const char *url, qboolean doexit)
 		return;
 	}
 
-	Com_Printf("Open URL: %s\n", url);
-	// opening an URL on *nix can mean a lot of things ..
-	// just spawn a script instead of deciding for the user :-)
+	if (!url || !*url)
+	{
+		Com_Printf("Sys_OpenURL: invalid URL\n");
+		return;
+	}
 
-#ifdef __APPLE__
-	Com_sprintf(cmdline, sizeof(cmdline), "open '%s' &", url);
+	Com_Printf("Open URL: %s\n", url);
+
+#ifdef ETE_SYS_HAS_SDL_OPENURL
+#ifdef USE_SDL3
+	if (!SDL_OpenURL(url))
 #else
-	Com_sprintf(cmdline, sizeof(cmdline), "xdg-open '%s' &", url);
+	if (SDL_OpenURL(url) != 0)
+#endif
+	{
+		Com_Printf(S_COLOR_WARNING "SDL_OpenURL failed: %s\n", SDL_GetError());
+		return;
+	}
+#else
+	{
+		char cmdline[MAX_CMD];
+
+		// opening an URL on *nix can mean a lot of things ..
+		// just spawn a script instead of deciding for the user :-)
+#ifdef __APPLE__
+		Com_sprintf(cmdline, sizeof(cmdline), "open '%s' &", url);
+#else
+		Com_sprintf(cmdline, sizeof(cmdline), "xdg-open '%s' &", url);
+#endif
+		if (doexit)
+		{
+			doexit_spamguard = qtrue;
+		}
+		Sys_StartProcess(cmdline, doexit);
+		return;
+	}
 #endif
 
 	if (doexit)
 	{
 		doexit_spamguard = qtrue;
+		Cbuf_ExecuteText(EXEC_APPEND, "quit\n");
 	}
-
-	Sys_StartProcess(cmdline, doexit);
 #endif
 }
 
@@ -1361,6 +1224,10 @@ int main(int argc, const char *argv[])
 #ifdef __linux__
 		Sys_ConfigureFPU();
 #endif
+
+		if (Sys_CheckPendingSignal()) {
+			Cbuf_ExecuteText(EXEC_APPEND, "quit\n");
+		}
 
 #ifdef DEDICATED
 		// run the game

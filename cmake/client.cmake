@@ -24,6 +24,7 @@ set(CLIENT_SOURCES
 	"${SOURCE_DIR}/client/cl_scrn.c"
 	"${SOURCE_DIR}/client/cl_tc_vis.c"
 	"${SOURCE_DIR}/client/cl_ui.c"
+	"${SOURCE_DIR}/client/cl_wav.c"
 	"${SOURCE_DIR}/client/client.h"
 	"${SOURCE_DIR}/client/keys.h"
 	"${SOURCE_DIR}/client/keycodes.h"

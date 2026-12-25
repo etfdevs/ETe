@@ -209,26 +209,26 @@ static LRESULT WINAPI ConWndProc( HWND hWnd, UINT uMsg, WPARAM wParam, LPARAM lP
 		break;
 
 	case WM_QUERYENDSESSION:
-		if ( com_dedicated && com_dedicated->integer && !com_errorEntered )
+		if ( s_wcd.quitOnClose || !com_dedicated || !com_dedicated->integer || com_errorEntered )
 		{
-			cmdString = CopyString( "quit" );
-			Sys_QueEvent( 0, SE_CONSOLE, 0, 0, strlen( cmdString ) + 1, cmdString );
+			PostQuitMessage( 0 );
 		}
 		else
 		{
-			PostQuitMessage( 0 );
+			cmdString = CopyString( "quit" );
+			Sys_QueEvent( 0, SE_CONSOLE, 0, 0, strlen( cmdString ) + 1, cmdString );
 		}
 		return TRUE;
 
 	case WM_CLOSE:
-		if ( com_dedicated && com_dedicated->integer && !com_errorEntered )
+		if ( s_wcd.quitOnClose )
+		{
+			PostQuitMessage( 0 );
+		}
+		else if ( com_dedicated && com_dedicated->integer && !com_errorEntered )
 		{
 			cmdString = CopyString( "quit" );
 			Sys_QueEvent( 0, SE_CONSOLE, 0, 0, strlen( cmdString ) + 1, cmdString );
-		}
-		else if ( s_wcd.quitOnClose )
-		{
-			PostQuitMessage( 0 );
 		}
 		else
 		{

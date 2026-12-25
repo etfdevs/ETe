@@ -1132,7 +1132,8 @@ void 		QDECL Com_Printf( const char *fmt, ... ) Q_PRINTF_FUNC(1, 2);
 void 		QDECL Com_DPrintf( const char *fmt, ... ) Q_PRINTF_FUNC(1, 2);
 void 		Q_NO_RETURN QDECL Com_Error( errorParm_t code, const char *fmt, ... ) Q_PRINTF_FUNC(2, 3);
 void 		Com_Quit_f( void );
-void		Com_GameRestart( int checksumFeed, qboolean clientRestart );
+qboolean	Com_GameRestart( int checksumFeed, qboolean clientRestart );
+qboolean	Com_GameRestartInProgress( void );
 
 int			Com_EventLoop( void );
 int			Com_Milliseconds( void );	// will be journaled properly
@@ -1350,6 +1351,9 @@ void CL_ClearStaticDownload( void );
 qboolean CL_Disconnect( qboolean showMainMenu );
 void CL_ResetOldGame( void );
 void CL_Shutdown( const char *finalmsg, qboolean quit );
+qboolean CL_IsShuttingDown( void );
+void CL_CancelGameRestore( void );
+void CL_ResetLifecycleAfterError( void );
 void CL_Frame( int msec, int realMsec );
 qboolean CL_GameCommand( void );
 qboolean CL_CgameRunning( void );
@@ -1388,6 +1392,10 @@ void CL_FlushMemory( void );
 
 void CL_StartHunkUsers( void );
 // start all the client stuff using the hunk
+
+qboolean CL_CanStartIntroCinematics( void );
+void CL_QueueNextCinematic( const char *command );
+void CL_ClearNextCinematic( void );
 
 //void CL_Snd_Restart(void);
 // Restart sound subsystem

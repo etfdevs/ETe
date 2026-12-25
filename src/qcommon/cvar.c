@@ -350,9 +350,6 @@ Cvar_Validate
 ============
 */
 #define FOREIGN_MSG "Foreign characters are not allowed in userinfo variables.\n"
-#ifndef DEDICATED
-const char* CL_TranslateStringBuf( const char *string );
-#endif
 static const char *Cvar_Validate( cvar_t *var, const char *value, qboolean warn )
 {
 	static char intbuf[ 32 ];
@@ -427,11 +424,7 @@ static const char *Cvar_Validate( cvar_t *var, const char *value, qboolean warn 
 	}
 	else if ( var->validator == CV_USERINFO ) {
 	/*	qboolean cleaned = qfalse;
-#ifdef DEDICATED
 		Com_Printf( "%s", FOREIGN_MSG );
-#else
-		Com_Printf( "%s", CL_TranslateStringBuf( FOREIGN_MSG ) );
-#endif
 		if ( warn ) {
 			Com_Printf( "WARNING: cvar '%s' contains invalid patterns", var->name );
 		}*/
@@ -822,11 +815,7 @@ cvar_t *Cvar_Set2( const char *var_name, const char *value, qboolean force ) {
 	if ( var->flags & CVAR_USERINFO ) {
 		char *cleaned = Cvar_ClearForeignCharacters( value );
 		if ( strcmp( value, cleaned ) ) {
-#ifdef DEDICATED
 			Com_Printf( FOREIGN_MSG );
-#else
-			Com_Printf( "%s", CL_TranslateStringBuf( FOREIGN_MSG ) );
-#endif
 			Com_Printf( "Using %s instead of %s\n", cleaned, value );
 			return Cvar_Set2( var_name, cleaned, force );
 		}

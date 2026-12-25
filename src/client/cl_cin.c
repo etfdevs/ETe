@@ -143,6 +143,47 @@ static cinematics_t cin;
 static cin_cache cinTable[MAX_VIDEO_HANDLES];
 static int currentHandle = -1;
 static int CL_handle = -1;
+static char cl_nextCinematic[MAX_CMD_LINE];
+
+/*
+====================
+CL_QueueNextCinematic
+====================
+*/
+void CL_QueueNextCinematic( const char *command ) {
+	if ( !command || !*command ) {
+		CL_ClearNextCinematic();
+		return;
+	}
+
+	Q_strncpyz( cl_nextCinematic, command, sizeof( cl_nextCinematic ) );
+}
+
+/*
+====================
+CL_ClearNextCinematic
+====================
+*/
+void CL_ClearNextCinematic( void ) {
+	cl_nextCinematic[0] = '\0';
+}
+
+/*
+====================
+CL_ExecuteNextCinematic
+====================
+*/
+static void CL_ExecuteNextCinematic( void ) {
+	char	command[MAX_CMD_LINE];
+
+	if ( !cl_nextCinematic[0] ) {
+		return;
+	}
+
+	Q_strncpyz( command, cl_nextCinematic, sizeof( command ) );
+	cl_nextCinematic[0] = '\0';
+	Cbuf_ExecuteText( EXEC_APPEND, va( "%s\n", command ) );
+}
 
 void CIN_CloseAllVideos( void ) {
 	int i;
@@ -1300,8 +1341,6 @@ static void RoQ_init( void ) {
 ******************************************************************************/
 
 static void RoQShutdown( void ) {
-	const char *s;
-
 	if ( !cinTable[currentHandle].buf ) {
 		return;
 	}
@@ -1319,15 +1358,7 @@ static void RoQShutdown( void ) {
 
 	if ( cinTable[currentHandle].alterGameState ) {
 		cls.state = CA_DISCONNECTED;
-		// we can't just do a vstr nextmap, because
-		// if we are aborting the intro cinematic with
-		// a devmap command, nextmap would be valid by
-		// the time it was referenced
-		s = Cvar_VariableString( "nextmap" );
-		if ( s[0] ) {
-			Cbuf_ExecuteText( EXEC_APPEND, va( "%s\n", s ) );
-			Cvar_Set( "nextmap", "" );
-		}
+		CL_ExecuteNextCinematic();
 		CL_handle = -1;
 	}
 	cinTable[currentHandle].fileName[0] = '\0';
@@ -1356,6 +1387,8 @@ e_status CIN_StopCinematic( int handle ) {
 		if ( cls.state != CA_CINEMATIC ) {
 			return cinTable[currentHandle].status;
 		}
+		// An explicit stop cancels any queued follow-up cinematic.
+		CL_ClearNextCinematic();
 	}
 	cinTable[currentHandle].status = FMV_EOF;
 	RoQShutdown();
@@ -1723,6 +1756,8 @@ void CL_PlayCinematic_f( void ) {
 		do {
 			SCR_RunCinematic();
 		} while ( cinTable[currentHandle].buf == NULL && cinTable[currentHandle].status == FMV_PLAY );        // wait for first frame (load codebook and sound)
+	} else {
+		CL_ClearNextCinematic();
 	}
 }
 

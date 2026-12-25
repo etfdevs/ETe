@@ -582,6 +582,7 @@ void CL_ShutdownCGame( void ) {
 	cls.cgameStarted = qfalse;
 	Cmd_UnregisterArray( cl_cmds );
 	if ( !cgvm ) {
+		VM_ClearSlot( VM_CGAME );
 		return;
 	}
 

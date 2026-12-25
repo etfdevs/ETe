@@ -145,11 +145,24 @@ int com_hunkusedvalue;
 qboolean	com_errorEntered = qfalse;
 qboolean	com_fullyInitialized = qfalse;
 
+typedef enum {
+	COM_OPERATION_IDLE = 0,
+	COM_OPERATION_GAME_RESTART
+} comOperation_t;
+
+static comOperation_t com_operation = COM_OPERATION_IDLE;
+
+qboolean Com_GameRestartInProgress( void ) {
+	return ( com_operation == COM_OPERATION_GAME_RESTART ) ? qtrue : qfalse;
+}
+
 // renderer window states
 qboolean	gw_minimized = qfalse; // this will be always true for dedicated servers
 #ifndef DEDICATED
 qboolean	gw_active = qtrue;
 #endif
+
+static netadr_t logAddress;
 
 int currentGameMod = GAMEMOD_UNKNOWN;
 
@@ -351,6 +364,14 @@ void Q_NO_RETURN Q_PRINTF_FUNC(2, 3) QDECL Com_Error( errorParm_t code, const ch
 
 	com_errorEntered = qtrue;
 
+	// An error raised while shutting down or tearing down client VMs/renderer
+	// must not longjmp back into the main loop with a half torn-down client.
+#ifndef DEDICATED
+	if ( CL_IsShuttingDown() ) {
+		code = ERR_FATAL;
+	}
+#endif
+
 	Cvar_SetIntegerValue( "com_errorCode", code );
 
 	// when we are running automated scripts, make sure we
@@ -389,11 +410,16 @@ void Q_NO_RETURN Q_PRINTF_FUNC(2, 3) QDECL Com_Error( errorParm_t code, const ch
 		VM_Forced_Unload_Start();
 		SV_Shutdown( "Server disconnected" );
 		Com_EndRedirect();
+		com_operation = COM_OPERATION_IDLE;
 #ifndef DEDICATED
 		CL_Disconnect( qfalse );
 		CL_FlushMemory();
 #endif
 		VM_Forced_Unload_Done();
+
+#ifndef DEDICATED
+		CL_ResetLifecycleAfterError();
+#endif
 
 		// make sure we can get at our local stuff
 		FS_PureServerSetLoadedPaks( "", "" );
@@ -406,11 +432,16 @@ void Q_NO_RETURN Q_PRINTF_FUNC(2, 3) QDECL Com_Error( errorParm_t code, const ch
 		VM_Forced_Unload_Start();
 		SV_Shutdown( va( "Server crashed: %s",  com_errorMessage ) );
 		Com_EndRedirect();
+		com_operation = COM_OPERATION_IDLE;
 #ifndef DEDICATED
 		CL_Disconnect( qfalse );
 		CL_FlushMemory();
 #endif
 		VM_Forced_Unload_Done();
+
+#ifndef DEDICATED
+		CL_ResetLifecycleAfterError();
+#endif
 
 		FS_PureServerSetLoadedPaks( "", "" );
 		com_errorEntered = qfalse;
@@ -419,6 +450,7 @@ void Q_NO_RETURN Q_PRINTF_FUNC(2, 3) QDECL Com_Error( errorParm_t code, const ch
 	} else if ( code == ERR_NEED_CD ) {
 		SV_Shutdown( "Server didn't have CD" );
 		Com_EndRedirect();
+		com_operation = COM_OPERATION_IDLE;
 #ifndef DEDICATED
 		if ( com_cl_running && com_cl_running->integer ) {
 			CL_Disconnect( qfalse );
@@ -429,6 +461,9 @@ void Q_NO_RETURN Q_PRINTF_FUNC(2, 3) QDECL Com_Error( errorParm_t code, const ch
 		} else {
 			Com_Printf( "Server didn't have CD\n" );
 		}
+#endif
+#ifndef DEDICATED
+		CL_ResetLifecycleAfterError();
 #endif
 		FS_PureServerSetLoadedPaks( "", "" );
 		com_errorEntered = qfalse;
@@ -468,6 +503,9 @@ void Com_Quit_f( void ) {
 		// Sys_Quit will kill this process anyways, so
 		// a corrupt call stack makes no difference
 		VM_Forced_Unload_Start();
+#ifndef DEDICATED
+		CL_CancelGameRestore();
+#endif
 		SV_Shutdown( p[0] ? p : "Server quit" );
 #ifndef DEDICATED
 		CL_Shutdown( p[0] ? p : "Client quit", qtrue );
@@ -3190,6 +3228,40 @@ static void Com_Crash_f( void ) {
 #endif
 
 
+extern char fs_gamedir[MAX_OSPATH];
+
+static char com_profilePidGamedir[MAX_OSPATH];
+static char com_profilePidPath[MAX_OSPATH];
+
+static qboolean Com_ValidProfileName( const char *profile ) {
+	if ( !profile || !profile[0] ) {
+		return qfalse;
+	}
+	if ( !Q_stricmp( profile, "." ) || !Q_stricmp( profile, ".." )
+		|| strchr( profile, '/' ) || strchr( profile, '\\' ) || strchr( profile, ':' ) ) {
+		return qfalse;
+	}
+	return qtrue;
+}
+
+static void Com_DeleteTrackedProfile( void ) {
+	if ( com_profilePidGamedir[0] && com_profilePidPath[0] ) {
+		if ( FS_DeleteHomeGameFile( com_profilePidGamedir, com_profilePidPath ) ) {
+			Com_DPrintf( "Com_TrackProfile: deleted old pid file [%s/%s]\n", com_profilePidGamedir, com_profilePidPath );
+		}
+	}
+	com_profilePidGamedir[0] = '\0';
+	com_profilePidPath[0] = '\0';
+}
+
+static void Com_DeleteCurrentProfilePid( const char *profile ) {
+	if ( !profile || !Com_ValidProfileName( profile ) ) {
+		return;
+	}
+	FS_DeleteHomeGameFile( fs_gamedir, va( "profiles/%s/profile.pid", profile ) );
+}
+
+
 /*
 ==================
 Com_ExecuteCfg
@@ -3210,6 +3282,12 @@ void Com_ExecuteCfg(qboolean safeMode)
 		const char *cl_profileStr = Cvar_VariableString( "cl_profile" );
 
 		if ( com_gameInfo.usesProfiles ) {
+			if ( cl_profileStr[0] && !Com_ValidProfileName( cl_profileStr ) ) {
+				Com_Printf( S_COLOR_YELLOW "WARNING: invalid profile name '%s', ignoring\n", cl_profileStr );
+				Cvar_Set( "cl_profile", "" );
+				cl_profileStr = Cvar_VariableString( "cl_profile" );
+			}
+
 			if ( !cl_profileStr[0] ) {
 				char *defaultProfile = NULL;
 
@@ -3221,14 +3299,16 @@ void Com_ExecuteCfg(qboolean safeMode)
 					const char *text_p = defaultProfile;
 					const char *token = COM_Parse( &text_p );
 
-					if ( token && *token ) {
+					if ( token && *token && Com_ValidProfileName( token ) ) {
 						Cvar_Set( "cl_defaultProfile", token );
 						Cvar_Set( "cl_profile", token );
+					} else if ( token && *token ) {
+						Com_Printf( S_COLOR_YELLOW "WARNING: invalid default profile name '%s', ignoring\n", token );
 					}
 
 					FS_FreeFile( defaultProfile );
 
-					cl_profileStr = Cvar_VariableString( "cl_defaultProfile" );
+					cl_profileStr = Cvar_VariableString( "cl_profile" );
 				}
 			}
 
@@ -3270,19 +3350,55 @@ void Com_ExecuteCfg(qboolean safeMode)
 
 /*
 ==================
+Com_ScheduleIntroCinematics
+
+Queue startup/mod-switch intro cinematics only when the client is actually in
+a state that can play them. Uses the client's own cinematic queue instead of
+overloading the server-facing "nextmap" cvar.
+==================
+*/
+#ifndef DEDICATED
+static void Com_ScheduleIntroCinematics( void ) {
+	if ( !CL_CanStartIntroCinematics() ) {
+		return;
+	}
+
+	if ( !com_skipIdLogo || !com_skipIdLogo->integer ) {
+		Cbuf_AddText( "cinematic etintro.roq\n" );
+		if ( !com_introPlayed->integer ) {
+			Cvar_Set( com_introPlayed->name, "1" );
+			CL_QueueNextCinematic( "cinematic intro.RoQ" );
+		}
+	} else if ( !com_introPlayed->integer ) {
+		// Skipping the logo means no cinematic is running to consume a chained
+		// command; mark the intro consumed without leaving stale state.
+		Cvar_Set( com_introPlayed->name, "1" );
+	}
+}
+#endif
+
+
+/*
+==================
 Com_GameRestart
 
 Change to a new mod properly with cleaning up cvars before switching.
 ==================
 */
-void Com_GameRestart( int checksumFeed, qboolean clientRestart )
+qboolean Com_GameRestart( int checksumFeed, qboolean clientRestart )
 {
-	static qboolean com_gameRestarting = qfalse;
-
 	// make sure no recursion can be triggered
-	if ( !com_gameRestarting && com_fullyInitialized )
+	if ( com_operation != COM_OPERATION_IDLE || !com_fullyInitialized ) {
+		Com_DPrintf( "Com_GameRestart: ignored (%s)\n", ( com_operation != COM_OPERATION_IDLE ) ? "already restarting" : "not fully initialized" );
+		return qfalse;
+	}
 	{
-		com_gameRestarting = qtrue;
+		com_operation = COM_OPERATION_GAME_RESTART;
+
+		// Persist any changed archive cvars/key bindings into the old mod/profile
+		// before teardown and Cvar_Restart discard them.
+		Com_WriteConfiguration();
+
 #ifndef DEDICATED
 		if ( clientRestart )
 		{
@@ -3301,12 +3417,11 @@ void Com_GameRestart( int checksumFeed, qboolean clientRestart )
 #ifndef DEDICATED
 		{
 			const char *cl_profileStr = Cvar_VariableString( "cl_profile" );
-			// delete pid file
-			if ( com_gameInfo.usesProfiles && cl_profileStr[0] ) {
-				if ( FS_FileExists( va( "profiles/%s/profile.pid", cl_profileStr ) ) ) {
-					FS_Delete( va( "profiles/%s/profile.pid", cl_profileStr ) );
-				}
+			// delete pid file for the active profile and any previously tracked one
+			if ( com_gameInfo.usesProfiles ) {
+				Com_DeleteCurrentProfilePid( cl_profileStr );
 			}
+			Com_DeleteTrackedProfile();
 		}
 
 		Com_CheckDefaultProfile();
@@ -3344,6 +3459,11 @@ void Com_GameRestart( int checksumFeed, qboolean clientRestart )
 		Com_GetGameInfo();
 		// Load new configuration
 		Com_ExecuteCfg(Com_SafeMode());
+#ifndef DEDICATED
+		// Ensure the new mod also has a persisted default profile now, not only
+		// after a clean shutdown later.
+		Com_CheckDefaultProfile();
+#endif
 
 		currentGameMod = FS_GetGameMod();
 		if ( currentGameMod == GAMEMOD_UNKNOWN ) {
@@ -3356,13 +3476,7 @@ void Com_GameRestart( int checksumFeed, qboolean clientRestart )
 
 		if ( clientRestart && !com_dedicated->integer ) {
 #ifndef DEDICATED
-			if ( !com_skipIdLogo || !com_skipIdLogo->integer )
-				Cbuf_AddText( "cinematic etintro.roq\n" );
-			//Cvar_Set( "nextmap", "cinematic avlogo.roq" );
-			if ( !com_introPlayed->integer ) {
-				Cvar_Set( com_introPlayed->name, "1" );
-				Cvar_Set( "nextmap", "cinematic intro.RoQ" );
-			}
+			Com_ScheduleIntroCinematics();
 #endif
 		}
 
@@ -3371,7 +3485,8 @@ void Com_GameRestart( int checksumFeed, qboolean clientRestart )
 			CL_StartHunkUsers();
 #endif
 
-		com_gameRestarting = qfalse;
+		com_operation = COM_OPERATION_IDLE;
+		return qtrue;
 	}
 }
 
@@ -3465,27 +3580,38 @@ void Com_SetRecommended( void ) {
 // return qtrue if it is
 // return qfalse if it isn't(!)
 qboolean Com_CheckProfile( const char *profile_path ) {
-	fileHandle_t f;
-	char f_data[32];
+	fileHandle_t f = FS_INVALID_HANDLE;
+	char f_data[32] = {0};
 	int f_pid;
+	int len;
 
 	//let user override this
 	if ( com_ignorecrash->integer ) {
 		return qtrue;
 	}
 
-	if ( FS_FOpenFileRead( profile_path, &f, qtrue ) < 0 ) {
+	len = FS_Home_FOpenFileRead( profile_path, &f );
+	if ( len < 0 ) {
 		//no profile found, we're ok
 		return qtrue;
 	}
 
-	if ( FS_Read( &f_data, sizeof( f_data ) - 1, f ) < 0 ) {
+	if ( len == 0 ) {
+		// empty pid file is corrupt
+		FS_FCloseFile( f );
+		FS_DeleteHomeGameFile( fs_gamedir, profile_path );
+		return qfalse;
+	}
+
+	len = FS_Read( f_data, sizeof( f_data ) - 1, f );
+	if ( len <= 0 ) {
 		//b0rk3d!
 		FS_FCloseFile( f );
 		//try to delete corrupted pid file
-		FS_Delete( profile_path );
+		FS_DeleteHomeGameFile( fs_gamedir, profile_path );
 		return qfalse;
 	}
+	f_data[len] = '\0';
 
 	f_pid = atoi( f_data );
 	if ( f_pid != com_pid->integer ) {
@@ -3499,35 +3625,18 @@ qboolean Com_CheckProfile( const char *profile_path ) {
 	return qtrue;
 }
 
-//bani - from files.c
-extern char fs_gamedir[MAX_OSPATH];
-char last_fs_gamedir[MAX_OSPATH];
-char last_profile_path[MAX_OSPATH];
-
-//bani - track profile changes, delete old profile.pid if we change fs_game(dir)
-//hackish, we fiddle with fs_gamedir to make FS_* calls work "right"
+//bani - track profile changes, delete old profile.pid if we change fs_game(dir) or profile
 void Com_TrackProfile( const char *profile_path ) {
-	char temp_fs_gamedir[MAX_OSPATH];
-
-//	Com_Printf( "Com_TrackProfile: Tracking profile [%s] [%s]\n", fs_gamedir, profile_path );
-	//have we changed fs_game(dir)?
-	if ( strcmp( last_fs_gamedir, fs_gamedir ) != 0 ) {
-		if ( strlen( last_fs_gamedir ) && strlen( last_profile_path ) ) {
-			//save current fs_gamedir
-			Q_strncpyz( temp_fs_gamedir, fs_gamedir, sizeof( temp_fs_gamedir ) );
-			//set fs_gamedir temporarily to make FS_* stuff work "right"
-			Q_strncpyz( fs_gamedir, last_fs_gamedir, sizeof( fs_gamedir ) );
-			if ( FS_FileExists( last_profile_path ) ) {
-				Com_Printf( "Com_TrackProfile: Deleting old pid file [%s] [%s]\n", fs_gamedir, last_profile_path );
-				FS_Delete( last_profile_path );
-			}
-			//restore current fs_gamedir
-			Q_strncpyz( fs_gamedir, temp_fs_gamedir, sizeof( fs_gamedir ) );
+	if ( com_profilePidPath[0] && com_profilePidGamedir[0]
+		&& ( strcmp( com_profilePidGamedir, fs_gamedir ) != 0
+			|| strcmp( com_profilePidPath, profile_path ) != 0 ) ) {
+		if ( FS_DeleteHomeGameFile( com_profilePidGamedir, com_profilePidPath ) ) {
+			Com_DPrintf( "Com_TrackProfile: deleted old pid file [%s/%s]\n", com_profilePidGamedir, com_profilePidPath );
 		}
-		//and save current vars for future reference
-		Q_strncpyz( last_fs_gamedir, fs_gamedir, sizeof( last_fs_gamedir ) );
-		Q_strncpyz( last_profile_path, profile_path, sizeof( last_profile_path ) );
 	}
+
+	Q_strncpyz( com_profilePidGamedir, fs_gamedir, sizeof( com_profilePidGamedir ) );
+	Q_strncpyz( com_profilePidPath, profile_path, sizeof( com_profilePidPath ) );
 }
 
 // bani - writes pid to profile
@@ -3569,14 +3678,18 @@ void Com_CheckDefaultProfile( void ) {
 	if ( defaultProfile[0] && !FS_FileExists( "profiles/defaultprofile.dat") ) {
 		fileHandle_t f;
 		char cleanProfile[MAX_CVAR_VALUE_STRING];
+		Q_strncpyz( cleanProfile, defaultProfile, sizeof(cleanProfile) );
+		Q_CleanStr( cleanProfile );
+		Q_CleanDirName( cleanProfile );
+		if ( !Com_ValidProfileName( cleanProfile ) ) {
+			Com_Printf( S_COLOR_YELLOW "Com_CheckDefaultProfile: invalid profile name '%s', ignoring.\n", defaultProfile );
+			return;
+		}
 		f = FS_FOpenFileWrite( "profiles/defaultprofile.dat" );
 		if ( f == FS_INVALID_HANDLE ) {
 			Com_Printf( "Com_CheckDefaultProfile: Can't write 'profiles/defaultprofile.dat'.\n" );
 			return;
 		}
-		Q_strncpyz( cleanProfile, defaultProfile, sizeof(cleanProfile) );
-		Q_CleanStr( cleanProfile );
-		Q_CleanDirName( cleanProfile );
 		FS_Printf( f, "\"%s\"", cleanProfile );
 		FS_FCloseFile( f );
 	}
@@ -4443,13 +4556,7 @@ void Com_Init( char *commandLine ) {
 		// if the user didn't give any commands, run default action
 		if ( !com_dedicated->integer ) {
 #ifndef DEDICATED
-			if ( !com_skipIdLogo || !com_skipIdLogo->integer )
-				Cbuf_AddText( "cinematic etintro.roq\n" );
-				//Cvar_Set( "nextmap", "cinematic avlogo.roq" );
-			if( !com_introPlayed->integer ) {
-				Cvar_Set( com_introPlayed->name, "1" );
-				Cvar_Set( "nextmap", "cinematic intro.RoQ" );
-			}
+			Com_ScheduleIntroCinematics();
 #endif
 		}
 	}
@@ -4534,7 +4641,7 @@ void Com_WriteConfiguration( void ) {
 	cvar_modifiedFlags &= ~CVAR_ARCHIVE;
 
 #ifndef DEDICATED
-	if ( com_gameInfo.usesProfiles && cl_profileStr[0] ) {
+	if ( com_gameInfo.usesProfiles && Com_ValidProfileName( cl_profileStr ) ) {
 		Com_WriteConfigToFile( va( "profiles/%s/%s", cl_profileStr, CONFIG_NAME ), qfalse, qfalse );
 	}
 	else
@@ -4959,10 +5066,11 @@ static void Com_Shutdown( qboolean badProfile ) {
 	const char *cl_profileStr = Cvar_VariableString( "cl_profile" );
 
 	// delete pid file
-	if ( com_gameInfo.usesProfiles && cl_profileStr[0] && !badProfile ) {
-		if ( FS_FileExists( va( "profiles/%s/profile.pid", cl_profileStr ) ) ) {
-			FS_Delete( va( "profiles/%s/profile.pid", cl_profileStr ) );
+	if ( !badProfile ) {
+		if ( com_gameInfo.usesProfiles ) {
+			Com_DeleteCurrentProfilePid( cl_profileStr );
 		}
+		Com_DeleteTrackedProfile();
 	}
 
 #ifndef DEDICATED

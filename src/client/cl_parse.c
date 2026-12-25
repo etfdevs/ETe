@@ -521,19 +521,13 @@ void CL_SystemInfoChanged( qboolean onlyGame ) {
 	}
 
 #ifdef USE_DISCORD
-	// Have to use FS_CurrentGameDir here, called before game restarting happens
+	// Have to use FS_CurrentGameDir here, called after any pending game switch is resolved
 	Q_strncpyz(cl.discord.gameDir, FS_GetCurrentGameDir(), sizeof(cl.discord.gameDir));
 	if (!Q_stricmp(cl.discord.gameDir, "etf"))
 		cl.discord.isETF = qtrue;
 	else
 		cl.discord.isETF = qfalse;
 #endif
-
-	if ( onlyGame && Cvar_Flags( "fs_game" ) & CVAR_MODIFIED ) {
-		// game directory change is needed
-		// return early to avoid systeminfo-cvar pollution in current fs_game
-		return;
-	}
 
 	if ( CL_GameSwitch() ) {
 		// we just restored fs_game from saved systeminfo
@@ -615,7 +609,23 @@ CL_GameSwitch
 */
 qboolean CL_GameSwitch( void )
 {
-	return (cls.gameSwitch && !com_errorEntered);
+	return ( cl_lifecycle.phase == CL_LIFECYCLE_GAME_SWITCH && !com_errorEntered ) ? qtrue : qfalse;
+}
+
+/*
+==================
+CL_ParseSystemInfoReferencedPaks
+
+Read referenced-pak lists for a staged mod switch before the target filesystem
+is active. The full systeminfo pass still runs when the switch commits.
+==================
+*/
+static void CL_ParseSystemInfoReferencedPaks( void ) {
+	const char *systemInfo = cl.gameState.stringData + cl.gameState.stringOffsets[ CS_SYSTEMINFO ];
+	const char *s = Info_ValueForKey( systemInfo, "sv_referencedPaks" );
+	const char *t = Info_ValueForKey( systemInfo, "sv_referencedPakNames" );
+
+	FS_PureServerSetReferencedPaks( s, t );
 }
 
 
@@ -742,7 +752,9 @@ static void CL_ParseGamestate( msg_t *msg ) {
 	const char		*s;
 	char			oldGame[ MAX_QPATH ];
 	char			reconnectArgs[ MAX_CVAR_VALUE_STRING ];
+	char			targetGame[ MAX_CVAR_VALUE_STRING ];
 	qboolean		gamedirModified;
+	qboolean		stagedGameSwitch;
 
 	Con_Close();
 
@@ -847,23 +859,39 @@ static void CL_ParseGamestate( msg_t *msg ) {
 	}
 
 	// try to keep gamestate and connection state during game switch
-	cls.gameSwitch = gamedirModified;
-
-	// preserve \cl_reconnectAgrs between online game directory changes
-	// so after mod switch \reconnect will not restore old value from config but use new one
-	if ( gamedirModified ) {
-		Cvar_VariableStringBuffer( "cl_reconnectArgs", reconnectArgs, sizeof( reconnectArgs ) );
+	stagedGameSwitch = qfalse;
+	if ( gamedirModified && !com_sv_running->integer ) {
+		// Stage the target mod without touching the active filesystem/UI.
+		// Missing target paks are downloaded while the old mod stays usable;
+		// the actual switch commits from CL_InitDownloads/CL_DownloadsComplete.
+		Q_strncpyz( targetGame, Cvar_VariableString( "fs_game" ), sizeof( targetGame ) );
+		Cvar_Set( "fs_game", oldGame );
+		Cvar_SetModified( "fs_game", qfalse );
+		CL_StageGameSwitch( targetGame );
+		CL_ParseSystemInfoReferencedPaks();
+		stagedGameSwitch = qtrue;
 	}
 
-	// reinitialize the filesystem if the game directory has changed
-	FS_ConditionalRestart( clc.checksumFeed, gamedirModified );
+	if ( !stagedGameSwitch ) {
+		// Keep gamestate and connection state while switching gamedirs.
+		CL_SetGameSwitch( gamedirModified );
 
-	// restore \cl_reconnectAgrs
-	if ( gamedirModified ) {
-		Cvar_Set( "cl_reconnectArgs", reconnectArgs );
+		// preserve \cl_reconnectAgrs between online game directory changes
+		// so after mod switch \reconnect will not restore old value from config but use new one
+		if ( gamedirModified ) {
+			Cvar_VariableStringBuffer( "cl_reconnectArgs", reconnectArgs, sizeof( reconnectArgs ) );
+		}
+
+		// reinitialize the filesystem when needed (gamedir, checksum feed or pure reorder)
+		FS_ConditionalRestart( clc.checksumFeed, gamedirModified );
+
+		// restore \cl_reconnectAgrs
+		if ( gamedirModified ) {
+			Cvar_Set( "cl_reconnectArgs", reconnectArgs );
+		}
+
+		CL_SetGameSwitch( qfalse );
 	}
-
-	cls.gameSwitch = qfalse;
 
 #ifdef USE_DISCORD
 	// Parse player info for discord

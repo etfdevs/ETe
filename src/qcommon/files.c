@@ -4510,9 +4510,6 @@ static char** FS_ConcatenateFileLists( char **list0, char **list1 )
 FS_GetModDescription
 ================
 */
-#ifndef DEDICATED
-const char *CL_TranslateStringBuf(const char *string);
-#endif
 static void FS_GetModDescription( const char *modDir, char *description, int descriptionLen ) {
 	fileHandle_t	descHandle;
 	char			descPath[MAX_QPATH];
@@ -4542,11 +4539,7 @@ static void FS_GetModDescription( const char *modDir, char *description, int des
 	} else {
 		if (!Q_stricmp(modDir, BASEGAME))
 		{
-#ifdef DEDICATED
 			Q_strncpyz( description, "Wolfenstein: Enemy Territory", descriptionLen );
-#else
-			Q_strncpyz( description, CL_TranslateStringBuf( "Wolfenstein: Enemy Territory" ), descriptionLen );
-#endif
 		}
 		else
 		{
@@ -6753,8 +6746,7 @@ qboolean FS_ConditionalRestart( int checksumFeed, qboolean clientRestart )
 {
 	if ( fs_gamedirvar->modified )
 	{
-		Com_GameRestart( checksumFeed, clientRestart );
-		return qtrue;
+		return Com_GameRestart( checksumFeed, clientRestart );
 	}
 	else if ( checksumFeed != fs_checksumFeed )
 	{
