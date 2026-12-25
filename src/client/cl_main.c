@@ -1265,6 +1265,11 @@ void CL_ShutdownAll( void ) {
 		CL_CloseAVI( qfalse );
 	}
 
+	// Finalize WAV recording before the filesystem is shut down or restarted.
+	if ( CL_WaveRecording() ) {
+		CL_WavStopRecord_f();
+	}
+
 #ifdef USE_CURL
 	// download subsystem
 	DL_Shutdown();
@@ -1652,6 +1657,11 @@ qboolean CL_Disconnect( qboolean showMainMenu ) {
 		cls.framecount++;
 		SCR_UpdateScreen();
 		CL_CloseAVI( qfalse );
+	}
+
+	// Finish any active WAV recording before the connection/sound state is torn down.
+	if ( CL_WaveRecording() ) {
+		CL_WavStopRecord_f();
 	}
 
 	if ( cgvm ) {
