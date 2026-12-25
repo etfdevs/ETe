@@ -381,6 +381,7 @@ static FILE*		missingFiles = NULL;
 #endif
 
 static qboolean FS_IsBaseGame( const char *game );
+static const char *FS_OwnerName( handleOwner_t owner );
 static int FS_GetModList( char *listbuf, int bufsize );
 //static void FS_CheckIdPaks( void );
 void FS_Reload( void );
@@ -938,8 +939,9 @@ FS_InitHandle
 ===========
 */
 static void FS_InitHandle( fileHandleData_t *fd ) {
-	fd->pak = NULL;
+	Com_Memset( fd, 0, sizeof( *fd ) );
 	fd->pakIndex = -1;
+	fd->owner = H_SYSTEM;
 	fs_lastPakIndex = -1;
 }
 
@@ -5448,20 +5450,27 @@ void FS_Shutdown( qboolean closemfp )
 	int i;
 
 	// close opened files: on final shutdown every handle; on FS restart keep
-	// regular engine handles (log/journal) but never leave handles pointing at
-	// pak data that is about to leave the search path/cache.
+	// regular system handles (log/journal/demo) but never leave handles pointing
+	// at pak data that is about to leave the search path/cache, and never keep
+	// handles owned by a VM subsystem across a restart.
 	for ( i = 1; i < MAX_FILE_HANDLES; i++ )
 	{
+		if ( !fsh[i].handleFiles.file.v )
+			continue;
+
 		if ( closemfp )
 		{
-			if ( !fsh[i].handleFiles.file.v )
-				continue;
-
 			FS_FCloseFile( i );
 		}
 		else if ( fsh[i].zipFile && fsh[i].pak )
 		{
 			Com_Printf( S_COLOR_YELLOW "FS_Shutdown: closing leaked pak file handle for '%s'\n", fsh[i].name );
+			FS_FCloseFile( i );
+		}
+		else if ( fsh[i].owner != H_SYSTEM )
+		{
+			Com_Printf( S_COLOR_YELLOW "FS_Shutdown: closing leaked %s file handle for '%s'\n",
+				FS_OwnerName( fsh[i].owner ), fsh[i].name );
 			FS_FCloseFile( i );
 		}
 	}
@@ -6647,6 +6656,27 @@ void FS_InitFilesystem( void ) {
 
 
 /*
+=================
+FS_IsGameDirChanging
+=================
+*/
+static qboolean FS_IsGameDirChanging( void ) {
+	const char *target;
+
+	if ( !fs_searchpaths || !fs_gamedirvar ) {
+		return qfalse;
+	}
+
+	target = fs_gamedirvar->string;
+	if ( !target[0] || FS_IsBaseGame( target ) ) {
+		target = basegame;
+	}
+
+	return ( Q_stricmp( fs_gamedir, target ) != 0 ) ? qtrue : qfalse;
+}
+
+
+/*
 ================
 FS_Restart
 ================
@@ -6660,10 +6690,19 @@ void FS_Restart( int checksumFeed ) {
 	static char lastValidGame[MAX_OSPATH];
 
 	static qboolean execConfig = qfalse;
+	qboolean loggingSuspended = qfalse;
 #ifndef DEDICATED
 	// Arnout: big hack to clear the image cache on a FS_Restart
 //	CL_PurgeCache();
 #endif
+
+	// Console logging and journal files live in the active game directory.
+	// Close them before teardown when the game directory is changing, or when
+	// an outer game restart already suspended them.
+	if ( Com_LoggingSuspendedForRestart() || FS_IsGameDirChanging() ) {
+		Com_SuspendLoggingForRestart();
+		loggingSuspended = qtrue;
+	}
 
 	// free anything we currently have loaded
 	FS_Shutdown( qfalse );
@@ -6673,6 +6712,10 @@ void FS_Restart( int checksumFeed ) {
 
 	// try to start up normally
 	FS_Startup();
+
+	if ( loggingSuspended ) {
+		Com_ResumeLoggingAfterRestart();
+	}
 
 	// if we can't find default.cfg, assume that the paths are
 	// busted and error out now, rather than getting an unreadable
@@ -6933,6 +6976,11 @@ void FS_VM_CloseFile( fileHandle_t f, handleOwner_t owner ) {
 void FS_VM_CloseFiles( handleOwner_t owner ) 
 {
 	int i;
+
+	if ( !fs_searchpaths ) {
+		return;
+	}
+
 	for ( i = 1; i < MAX_FILE_HANDLES; i++ ) 
 	{
 		if ( fsh[i].owner != owner )

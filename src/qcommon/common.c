@@ -2759,6 +2759,91 @@ static int com_pushedEventsTail = 0;
 static sysEvent_t com_pushedEvents[MAX_PUSHED_EVENTS];
 
 
+static int com_logRestartMode = -1;
+static void Com_InitJournaling( void );
+
+/*
+=================
+Com_CloseLoggingHandles
+
+Close console logging and journal handles before the filesystem is torn down.
+=================
+*/
+static void Com_CloseLoggingHandles( void ) {
+	if ( FS_Initialized() ) {
+		if ( logfile != FS_INVALID_HANDLE ) {
+			FS_FCloseFile( logfile );
+		}
+		if ( com_journalFile != FS_INVALID_HANDLE ) {
+			FS_FCloseFile( com_journalFile );
+		}
+		if ( com_journalDataFile != FS_INVALID_HANDLE ) {
+			FS_FCloseFile( com_journalDataFile );
+		}
+	}
+
+	logfile = FS_INVALID_HANDLE;
+	com_journalFile = FS_INVALID_HANDLE;
+	com_journalDataFile = FS_INVALID_HANDLE;
+}
+
+
+/*
+=================
+Com_SuspendLoggingForRestart
+
+Stop logging before a filesystem teardown so teardown messages cannot reopen
+the old game directory's logfile. Remember the original logfile mode across
+nested filesystem restarts.
+=================
+*/
+void Com_SuspendLoggingForRestart( void ) {
+	if ( com_logRestartMode < 0 ) {
+		com_logRestartMode = com_logfile ? com_logfile->integer : 0;
+	}
+
+	if ( com_logfile ) {
+		Cvar_Set( "logfile", "0" );
+	}
+
+	Com_CloseLoggingHandles();
+}
+
+
+/*
+=================
+Com_ResumeLoggingAfterRestart
+
+Restore console logging and journaling after the new filesystem has started.
+=================
+*/
+void Com_ResumeLoggingAfterRestart( void ) {
+	int mode = com_logRestartMode;
+
+	if ( mode < 0 ) {
+		return;
+	}
+
+	com_logRestartMode = -1;
+
+	if ( com_logfile ) {
+		Cvar_Set( "logfile", va( "%i", mode ) );
+	}
+
+	Com_InitJournaling();
+}
+
+
+/*
+=================
+Com_LoggingSuspendedForRestart
+=================
+*/
+qboolean Com_LoggingSuspendedForRestart( void ) {
+	return ( com_logRestartMode >= 0 ) ? qtrue : qfalse;
+}
+
+
 /*
 =================
 Com_InitJournaling
@@ -3387,8 +3472,6 @@ Change to a new mod properly with cleaning up cvars before switching.
 */
 qboolean Com_GameRestart( int checksumFeed, qboolean clientRestart )
 {
-	int logMode;
-
 	// make sure no recursion can be triggered
 	if ( com_operation != COM_OPERATION_IDLE || !com_fullyInitialized ) {
 		Com_DPrintf( "Com_GameRestart: ignored (%s)\n", ( com_operation != COM_OPERATION_IDLE ) ? "already restarting" : "not fully initialized" );
@@ -3396,7 +3479,6 @@ qboolean Com_GameRestart( int checksumFeed, qboolean clientRestart )
 	}
 	{
 		com_operation = COM_OPERATION_GAME_RESTART;
-		logMode = com_logfile ? com_logfile->integer : 0;
 
 		// Persist any changed archive cvars/key bindings into the old mod/profile
 		// before teardown and Cvar_Restart discard them.
@@ -3431,25 +3513,8 @@ qboolean Com_GameRestart( int checksumFeed, qboolean clientRestart )
 #endif
 
 		// Stop logging before FS shutdown so teardown messages cannot reopen
-		// the old mod's logfile. Remember the mode for the new game directory.
-		if ( com_logfile && com_logfile->integer ) {
-			Cvar_Set( "logfile", "0" );
-		}
-
-		if ( logfile != FS_INVALID_HANDLE ) {
-			FS_FCloseFile( logfile );
-			logfile = FS_INVALID_HANDLE;
-		}
-
-		if ( com_journalFile != FS_INVALID_HANDLE ) {
-			FS_FCloseFile( com_journalFile );
-			com_journalFile = FS_INVALID_HANDLE;
-		}
-
-		if ( com_journalDataFile != FS_INVALID_HANDLE ) {
-			FS_FCloseFile( com_journalDataFile );
-			com_journalDataFile = FS_INVALID_HANDLE;
-		}
+		// the old mod's logfile. The filesystem restart restores it afterward.
+		Com_SuspendLoggingForRestart();
 
 		// Shutdown FS early so Cvar_Restart will not reset old game cvars
 		FS_Shutdown( qtrue );
@@ -3470,12 +3535,6 @@ qboolean Com_GameRestart( int checksumFeed, qboolean clientRestart )
 #endif
 
 		FS_Restart( checksumFeed );
-
-		// Restore console logging and journaling in the new game directory.
-		if ( logMode > 0 ) {
-			Cvar_Set( "logfile", va( "%i", logMode ) );
-		}
-		Com_InitJournaling();
 
 		Com_GetGameInfo();
 		// Load new configuration

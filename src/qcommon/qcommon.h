@@ -1134,6 +1134,9 @@ void 		Q_NO_RETURN QDECL Com_Error( errorParm_t code, const char *fmt, ... ) Q_P
 void 		Com_Quit_f( void );
 qboolean	Com_GameRestart( int checksumFeed, qboolean clientRestart );
 qboolean	Com_GameRestartInProgress( void );
+void		Com_SuspendLoggingForRestart( void );
+void		Com_ResumeLoggingAfterRestart( void );
+qboolean	Com_LoggingSuspendedForRestart( void );
 
 int			Com_EventLoop( void );
 int			Com_Milliseconds( void );	// will be journaled properly
