@@ -33,6 +33,7 @@ set(RENDERER_VULKAN_SOURCES
 	"${SOURCE_DIR}/renderervk/tr_shadows.c"
 	"${SOURCE_DIR}/renderervk/tr_sky.c"
 	"${SOURCE_DIR}/renderervk/tr_surface.c"
+	"${SOURCE_DIR}/renderervk/tr_ui.c"
 	"${SOURCE_DIR}/renderervk/tr_world.c"
 	"${SOURCE_DIR}/renderervk/vk.c"
 	"${SOURCE_DIR}/renderervk/vk.h"

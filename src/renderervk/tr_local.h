@@ -2171,6 +2171,22 @@ void RB_ExecuteRenderCommands( const void *data );
 /*
 =============================================================
 
+RENDERER CLIENT-SIDE UI
+
+=============================================================
+*/
+
+void R_UI_Init( void );
+void R_UI_Shutdown( void );
+qhandle_t RE_CreateUITexture( const char *name, const byte *rgba, int width, int height );
+void RE_DestroyUITexture( qhandle_t handle );
+int RE_GetUIGeneration( void );
+void RE_DrawUI( const refUiDrawData_t *data );
+void RE_GetRenderStats( refRenderStats_t *stats );
+
+/*
+=============================================================
+
 RENDERER BACK END COMMAND QUEUE
 
 =============================================================
@@ -2269,6 +2285,19 @@ typedef struct {
 	int commandId;
 } renderFinishCommand_t;
 
+typedef struct {
+	int commandId;
+	int size;			// padded total command size
+	int numVertices;
+	int numIndices;
+	int numCommands;
+	int vertexOffset;	// byte offsets from the start of this struct
+	int indexOffset;
+	int commandOffset;
+} drawUICommand_t;
+
+void R_UI_Draw( const drawUICommand_t *cmd );
+
 typedef enum {
 	RC_END_OF_LIST,
 	RC_SET_COLOR,
@@ -2284,6 +2313,7 @@ typedef enum {
 	RC_CLEARDEPTH,
 	RC_CLEARCOLOR,
 	RC_RENDERTOTEXTURE, //bani
+	RC_DRAW_UI,
 	RC_FINISH,   //bani
 	RC_DRAW_OMNIBOT
 } renderCommand_t;

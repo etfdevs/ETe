@@ -2113,6 +2113,26 @@ static const void *RB_Finish( const void *data ) {
 	return (const void *)( cmd + 1 );
 }
 
+
+/*
+====================
+RB_DrawUI
+
+Draws the client-side Nuklear batch queued by RE_DrawUI(). The client owns
+layout and widget logic; this only forwards the renderer-agnostic batch.
+====================
+*/
+static const void *RB_DrawUI( const void *data ) {
+	const drawUICommand_t *cmd = data;
+
+	RB_EndSurface();
+	RB_SetGL2D();
+
+	R_UI_Draw( cmd );
+
+	return (const byte *)cmd + cmd->size;
+}
+
 /*
 ====================
 RB_ExecuteRenderCommands
@@ -2165,6 +2185,9 @@ void RB_ExecuteRenderCommands( const void *data ) {
 			break;
 		case RC_RENDERTOTEXTURE:
 			data = RB_RenderToTexture( data );
+			break;
+		case RC_DRAW_UI:
+			data = RB_DrawUI( data );
 			break;
 			//bani
 		case RC_FINISH:
