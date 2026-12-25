@@ -217,8 +217,8 @@ typedef int dlHandle_t;
 typedef void(*dl_ended_callback)(dlHandle_t handle, qboolean success, const char *err_msg);
 typedef void(*dl_status_callback)(size_t total_bytes, size_t downloaded_bytes);
 
-void		NET_HTTP_Init();
-void		NET_HTTP_Shutdown();
+void		NET_HTTP_Init( void );
+void		NET_HTTP_Shutdown( void );
 void		NET_HTTP_ProcessEvents();
 void		NET_HTTP_AllowClient(int clientNum, netadr_t addr);
 void		NET_HTTP_DenyClient(int clientNum);
