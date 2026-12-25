@@ -418,6 +418,7 @@ vm_t	*VM_Create( vmIndex_t index, syscall_t systemCalls, dllSyscall_t dllSyscall
 
 void	VM_Free( vm_t *vm );
 void	VM_Clear(void);
+void	VM_ClearSlot( vmIndex_t index );
 void	VM_Forced_Unload_Start(void);
 void	VM_Forced_Unload_Done(void);
 vm_t	*VM_Restart( vm_t *vm );
@@ -770,6 +771,7 @@ void	FS_InitFilesystem ( void );
 void	FS_Shutdown( qboolean closemfp );
 
 qboolean	FS_ConditionalRestart( int checksumFeed, qboolean clientRestart );
+void		FS_ProcessDeferredRestart( void );
 
 void	FS_Restart( int checksumFeed );
 // shutdown and restart the filesystem so changes to fs_gamedir can take effect
@@ -791,6 +793,7 @@ char   *FS_BuildOSPath( const char *base, const char *game, const char *qpath );
 
 qboolean FS_CompareZipChecksum( const char *zipfile );
 int		FS_GetZipChecksum( const char *zipfile );
+void	FS_DiscardCachedPak( const char *zipfile );
 
 int		FS_LoadStack( void );
 void	FS_ResetLoadStack( void );
@@ -839,6 +842,7 @@ qboolean FS_FileIsInPAK( const char *filename, int *pChecksum, char *pakName );
 // returns qtrue if a file is in the PAK file, otherwise qfalse
 
 int     FS_Delete( const char *filename );    // only works inside the 'save' directory (for deleting savegames/images)
+int     FS_DeleteHomeGameFile( const char *gamedir, const char *filename );
 
 int		FS_PakIndexForHandle( fileHandle_t f );
 
@@ -921,6 +925,7 @@ qboolean FS_IsPureChecksum( int sum );
 qboolean FS_InvalidGameDir( const char *gamedir );
 qboolean FS_idPak( const char *pak, const char *base );
 qboolean FS_ComparePaks( char *neededpaks, int len, qboolean dlstring );
+qboolean FS_ComparePaksForGame( const char *gamedir, char *neededpaks, int len, qboolean dlstring );
 
 void FS_Rename( const char *from, const char *to );
 
@@ -943,6 +948,7 @@ const char *FS_GetHomePath( void );
 
 qboolean FS_StripExt( char *filename, const char *ext );
 qboolean FS_AllowedExtension( const char *fileName, qboolean allowPk3s, const char **ext );
+qboolean FS_AllowedLibraryName( const char *fileName, const char **ext );
 
 void *FS_LoadLibrary( const char *name );
 
@@ -954,7 +960,7 @@ char *FS_BuildOSPath( const char *base, const char *game, const char *qpath );
 
 #if !defined( DEDICATED )
 extern int cl_connectedToPureServer;
-qboolean FS_CL_ExtractFromPakFile( const char *path, const char *gamedir, const char *filename, const char *cvar_lastVersion );
+//qboolean FS_CL_ExtractFromPakFile( const char *path, const char *gamedir, const char *filename, const char *cvar_lastVersion );
 #endif
 
 void FS_CopyFile( const char *fromOSPath, const char *toOSPath );
@@ -969,6 +975,8 @@ fileHandle_t FS_PipeOpenWrite( const char *cmd, const char *filename );
 void FS_PipeClose( fileHandle_t f );
 
 gameMod_t FS_GetGameMod( void );
+
+const char  *FS_VerifyDownloadPath( const char *pk3file );
 
 
 /*
@@ -1092,8 +1100,10 @@ typedef struct gameInfo_s {
 extern gameInfo_t com_gameInfo;
 extern int currentGameMod;
 
-void Com_GetGameInfo( void );
+qboolean Com_GetGameInfo( void );
 void Com_UpdateDefaultGametype( void );
+qboolean Com_GameIsSinglePlayer( void );
+qboolean Com_GameIsCoop( void );
 
 // TTimo
 // centralized and cleaned, that's the max string you can send to a Com_Printf / Com_DPrintf (above gets truncated)

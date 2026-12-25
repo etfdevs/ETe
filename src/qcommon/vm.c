@@ -173,7 +173,7 @@ vm_t *VM_Restart( vm_t *vm ) {
 	return NULL;
 }
 
-
+qboolean FS_FindGameDLL(const void **startSearch, char *found, int foundlen, const char *name, qboolean unpure);
 /*
 ================
 VM_Create
@@ -186,6 +186,11 @@ vm_t *VM_Create( vmIndex_t index, syscall_t systemCalls, dllSyscall_t dllSyscall
 	const char	*name;
 //	vmHeader_t  *header;
 	vm_t        *vm;
+	char filename[MAX_OSPATH];
+	const void *startSearch = NULL;
+	qboolean pureServer, pureVM;
+	void *dllHandle;
+	vmMain_t entryPoint = NULL;
 
 	if ( !systemCalls ) {
 		Com_Error( ERR_FATAL, "VM_Create: bad parms" );
@@ -198,6 +203,7 @@ vm_t *VM_Create( vmIndex_t index, syscall_t systemCalls, dllSyscall_t dllSyscall
 	//remaining = Hunk_MemoryRemaining();
 
 	vm = &vmTable[ index ];
+	name = vmName[ index ];
 
 	// see if we already have the VM
 	if ( vm->name ) {
@@ -205,30 +211,52 @@ vm_t *VM_Create( vmIndex_t index, syscall_t systemCalls, dllSyscall_t dllSyscall
 			Com_Error( ERR_DROP, "VM_Create: bad allocated vm index %i", vm->index );
 			return NULL;
 		}
-		return vm;
-	}
-
-	name = vmName[ index ];
-
-	vm->name = name;
-	vm->index = index;
-	vm->systemCall = systemCalls;
-	vm->dllSyscall = dllSyscalls;
-	vm->privateFlag = CVAR_PRIVATE;
-
-	if ( interpret == VMI_NATIVE ) {
-		// try to load as a system dll
-		Com_Printf( "Loading dll file %s.\n", name );
-		vm->dllHandle = Sys_LoadGameDll( name, &vm->entryPoint, dllSyscalls );
-		// TTimo - never try qvm
-		if ( vm->dllHandle ) {
-			vm->privateFlag = 0; // allow reading private cvars
+		if ( vm->dllHandle && vm->entryPoint ) {
 			return vm;
 		}
+		// A previous failed load must not poison this slot forever.
+		Com_Printf( S_COLOR_YELLOW "VM_Create: clearing stale %s VM slot\n", vm->name );
+		VM_Free( vm );
+	}
+
+	// never try qvm
+	(void)interpret;
+
+#ifdef DEDICATED
+	pureServer = qfalse; // index == VM_GAME ?
+#else
+	pureServer = (cl_connectedToPureServer) ? qtrue : qfalse;
+#endif
+
+	pureVM = pureServer;
+
+	if ( !FS_FindGameDLL( &startSearch, filename, sizeof( filename ), name, !pureVM ) ) {
+		Com_DPrintf( "VM_Create: failed to locate %s module\n", name );
 		return NULL;
 	}
-	
-	return NULL;
+
+	// try to load as a system dll
+	Com_Printf( "Loading dll file %s (%s).\n", name, filename );
+	dllHandle = Sys_LoadGameDll( filename, &entryPoint, dllSyscalls );
+	if ( !dllHandle || !entryPoint ) {
+		if ( dllHandle ) {
+			Sys_UnloadLibrary( dllHandle );
+		}
+		Com_Printf( S_COLOR_YELLOW "VM_Create: failed to load %s from %s\n", name, filename );
+		Com_Memset( vm, 0, sizeof( *vm ) );
+		return NULL;
+	}
+
+	// commit only after the module is fully loaded
+	Com_Memset( vm, 0, sizeof( *vm ) );
+	vm->systemCall = systemCalls;
+	vm->name = name;
+	vm->index = index;
+	vm->dllHandle = dllHandle;
+	vm->entryPoint = entryPoint;
+	vm->dllSyscall = dllSyscalls;
+	vm->privateFlag = 0; // allow reading private cvars
+	return vm;
 }
 
 
@@ -264,6 +292,14 @@ void VM_Clear( void ) {
 	for ( i = 0; i < VM_COUNT; i++ ) {
 		VM_Free( &vmTable[ i ] );
 	}
+}
+
+
+void VM_ClearSlot( vmIndex_t index ) {
+	if ( (unsigned)index >= VM_COUNT ) {
+		return;
+	}
+	VM_Free( &vmTable[ index ] );
 }
 
 

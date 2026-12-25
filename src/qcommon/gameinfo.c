@@ -36,72 +36,102 @@ If you have questions concerning this license or the applicable additional terms
 gameInfo_t com_gameInfo;
 static qboolean firstLaunch = qtrue;
 
-/*void Com_InitGameInfo( void ) {
-	memset( &com_gameInfo, 0, sizeof( com_gameInfo ) );
-}*/
+#define COM_GAMEINFO_MAX_GAMETYPE 30
 
-void Com_GetGameInfo( void ) {
+static qboolean Com_GameInfoParseInt( const char *token, int *value ) {
+	char *end;
+	long parsed;
+
+	if ( !token || !token[0] ) {
+		return qfalse;
+	}
+
+	parsed = strtol( token, &end, 10 );
+	if ( end == token || *end != '\0' ) {
+		return qfalse;
+	}
+	if ( parsed < -1 || parsed > COM_GAMEINFO_MAX_GAMETYPE ) {
+		return qfalse;
+	}
+
+	*value = (int)parsed;
+	return qtrue;
+}
+
+static void Com_GameInfoParseList( const char *key, const char **buf, int *mask ) {
+	const char *token;
+
+	while ( ( token = COM_ParseExt( buf, qfalse ) ) != NULL && token[0] ) {
+		int value;
+
+		if ( !Com_GameInfoParseInt( token, &value ) ) {
+			Com_Printf( S_COLOR_YELLOW "Com_GetGameInfo: invalid value '%s' for '%s', ignoring\n", token, key );
+			continue;
+		}
+
+		if ( value < 0 ) {
+			*mask = 0;
+		} else {
+			*mask |= ( 1 << value );
+		}
+	}
+}
+
+static qboolean Com_GameInfoParseScalar( const char *key, const char **buf, int *value ) {
+	const char *token;
+
+	token = COM_ParseExt( buf, qfalse );
+	if ( !token || !token[0] ) {
+		Com_Printf( S_COLOR_YELLOW "Com_GetGameInfo: missing value for '%s', ignoring\n", key );
+		return qfalse;
+	}
+
+	if ( !Com_GameInfoParseInt( token, value ) ) {
+		Com_Printf( S_COLOR_YELLOW "Com_GetGameInfo: invalid value '%s' for '%s', ignoring\n", token, key );
+		return qfalse;
+	}
+
+	return qtrue;
+}
+
+qboolean Com_GetGameInfo( void ) {
 	union {
 		char* c;
 		void* v;
 	} text;
 	const char *buf, *token;
+	qboolean loaded = qfalse;
 
 	memset( &com_gameInfo, 0, sizeof( com_gameInfo ) );
+	text.v = NULL;
 
-	if ( FS_ReadFile( "gameinfo.dat", &text.v ) > 0 ) {
+	if ( FS_ReadFile( "gameinfo.dat", &text.v ) >= 0 && text.v ) {
+		loaded = qtrue;
 		buf = text.c;
 
 		while ( ( token = COM_Parse( &buf ) ) != NULL && token[0] ) {
 			if ( !Q_stricmp( token, "spEnabled" ) ) {
 				com_gameInfo.spEnabled = qtrue;
 			} else if ( !Q_stricmp( token, "spGameTypes" ) ) {
-				while ( ( token = COM_ParseExt( &buf, qfalse ) ) != NULL && token[0] ) {
-					int val = atoi( token );
-					if ( val >= 0 )
-						com_gameInfo.spGameTypes |= ( 1 << val );
-					else
-						com_gameInfo.spGameTypes = 0;
-				}
+				Com_GameInfoParseList( "spGameTypes", &buf, &com_gameInfo.spGameTypes );
 			} else if ( !Q_stricmp( token, "defaultSPGameType" ) ) {
-				if ( ( token = COM_ParseExt( &buf, qfalse ) ) != NULL && token[0] ) {
-					com_gameInfo.defaultSPGameType = atoi( token );
-				} else {
-					FS_FreeFile( text.v );
-					Com_Error( ERR_FATAL, "Com_GetGameInfo: bad syntax." );
-				}
+				Com_GameInfoParseScalar( "defaultSPGameType", &buf, &com_gameInfo.defaultSPGameType );
 			} else if ( !Q_stricmp( token, "coopGameTypes" ) ) {
-				while ( ( token = COM_ParseExt( &buf, qfalse ) ) != NULL && token[0] ) {
-					int val = atoi( token );
-					if ( val >= 0 )
-						com_gameInfo.coopGameTypes |= ( 1 << val );
-					else
-						com_gameInfo.coopGameTypes = 0;
-				}
+				Com_GameInfoParseList( "coopGameTypes", &buf, &com_gameInfo.coopGameTypes );
 			} else if ( !Q_stricmp( token, "defaultCoopGameType" ) ) {
-				if ( ( token = COM_ParseExt( &buf, qfalse ) ) != NULL && token[0] ) {
-					com_gameInfo.defaultCoopGameType = atoi( token );
-				} else {
-					FS_FreeFile( text.v );
-					Com_Error( ERR_FATAL, "Com_GetGameInfo: bad syntax." );
-				}
+				Com_GameInfoParseScalar( "defaultCoopGameType", &buf, &com_gameInfo.defaultCoopGameType );
 			} else if ( !Q_stricmp( token, "defaultGameType" ) ) {
-				if ( ( token = COM_ParseExt( &buf, qfalse ) ) != NULL && token[0] ) {
-					com_gameInfo.defaultGameType = atoi( token );
-				} else {
-					FS_FreeFile( text.v );
-					Com_Error( ERR_FATAL, "Com_GetGameInfo: bad syntax." );
-				}
+				Com_GameInfoParseScalar( "defaultGameType", &buf, &com_gameInfo.defaultGameType );
 			} else if ( !Q_stricmp( token, "usesProfiles" ) ) {
-				if ( ( token = COM_ParseExt( &buf, qfalse ) ) != NULL && token[0] ) {
-					com_gameInfo.usesProfiles = atoi( token );
-				} else {
-					FS_FreeFile( text.v );
-					Com_Error( ERR_FATAL, "Com_GetGameInfo: bad syntax." );
+				int value;
+				if ( Com_GameInfoParseScalar( "usesProfiles", &buf, &value ) ) {
+					com_gameInfo.usesProfiles = ( value != 0 ) ? qtrue : qfalse;
 				}
 			} else {
-				FS_FreeFile( text.v );
-				Com_Error( ERR_FATAL, "Com_GetGameInfo: bad syntax." );
+				Com_Printf( S_COLOR_YELLOW "Com_GetGameInfo: ignoring unknown token '%s'\n", token );
+				while ( ( token = COM_ParseExt( &buf, qfalse ) ) != NULL && token[0] ) {
+					// skip the rest of the unknown line
+				}
 			}
 		}
 
@@ -114,34 +144,56 @@ void Com_GetGameInfo( void ) {
 
 	if ( firstLaunch == qtrue )
 		firstLaunch = qfalse;
+
+	return loaded;
 }
 
 cvar_t *Cvar_Unset( cvar_t *cv );
 
 void Com_UpdateDefaultGametype( void ) {
+	int defaultGameType = com_gameInfo.defaultGameType;
+
+	if ( defaultGameType < 0 || defaultGameType > COM_GAMEINFO_MAX_GAMETYPE ) {
+		// -1 is a valid "no gametype" sentinel in some mods (not a valid shift).
+		if ( defaultGameType != -1 ) {
+			Com_Printf( S_COLOR_YELLOW "Com_UpdateDefaultGametype: invalid defaultGameType %i, using 0\n", defaultGameType );
+			defaultGameType = 0;
+		}
+	}
+
 	if ( sv_gameType ) {
 		Cvar_Unset( sv_gameType );
 		sv_gameType = NULL;
 	}
-	sv_gameType = Cvar_Get( "g_gametype", va( "%i", com_gameInfo.defaultGameType ), CVAR_SERVERINFO | CVAR_LATCH );
+	sv_gameType = Cvar_Get( "g_gametype", va( "%i", defaultGameType ), CVAR_SERVERINFO | CVAR_LATCH );
+}
+
+static qboolean Com_GameTypeInRange( int gameType ) {
+	return ( gameType >= 0 && gameType <= COM_GAMEINFO_MAX_GAMETYPE ) ? qtrue : qfalse;
 }
 
 /*
 ====================
-SV_GameIsSinglePlayer
+Com_GameIsSinglePlayer
 ====================
 */
 qboolean Com_GameIsSinglePlayer( void ) {
-	return( com_gameInfo.spGameTypes & ( 1 << sv_gameType->integer ) );
+	if ( !sv_gameType || !Com_GameTypeInRange( sv_gameType->integer ) ) {
+		return qfalse;
+	}
+	return ( com_gameInfo.spGameTypes & ( 1 << sv_gameType->integer ) ) ? qtrue : qfalse;
 }
 
 /*
 ====================
-SV_GameIsCoop
+Com_GameIsCoop
 
 This is a modified SinglePlayer, no savegame capability for example
 ====================
 */
 qboolean Com_GameIsCoop( void ) {
-	return( com_gameInfo.coopGameTypes & ( 1 << sv_gameType->integer ) );
+	if ( !sv_gameType || !Com_GameTypeInRange( sv_gameType->integer ) ) {
+		return qfalse;
+	}
+	return ( com_gameInfo.coopGameTypes & ( 1 << sv_gameType->integer ) ) ? qtrue : qfalse;
 }

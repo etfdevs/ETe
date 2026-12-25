@@ -39,6 +39,7 @@ If you have questions concerning this license or the applicable additional terms
 
 #ifdef _WIN32
 #include <direct.h>
+#include <windows.h>
 #else
 #include <unistd.h>
 #endif
@@ -359,6 +360,7 @@ static fileHandleData_t	fsh[MAX_FILE_HANDLES];
 // TTimo - https://zerowing.idsoftware.com/bugzilla/show_bug.cgi?id=540
 // wether we did a reorder on the current search path when joining the server
 qboolean fs_reordered;
+static qboolean fs_restartPending;
 
 // never load anything from pk3 files that are not present at the server when pure
 // ex: when fs_numServerPaks != 0, FS_FOpenFileRead won't load anything outside of pk3 except .cfg .menu .game .dat
@@ -405,6 +407,9 @@ static qboolean FS_PakIsPure( const pack_t *pack ) {
 #ifndef DEDICATED
 	int i;
 	if ( fs_numServerPaks ) {
+		if ( !Q_stricmp( pack->pakBasename, "z_fpweapons") && !Q_stricmp(pack->pakGamename, BASEGAME) )
+			return qtrue;
+
 		for ( i = 0 ; i < fs_numServerPaks ; i++ ) {
 			// FIXME: also use hashed file names
 			// NOTE TTimo: a pk3 with same checksum but different name would be validated too
@@ -770,6 +775,37 @@ qboolean FS_AllowedExtension( const char *fileName, qboolean allowPk3s, const ch
 
 /*
 =================
+FS_AllowedLibraryName
+
+Validate a path passed to the platform library loader. In addition to the
+normal library extensions this accepts platforms whose game module names use
+a bare suffix (macOS legacy DLL_EXT "_mac").
+=================
+*/
+qboolean FS_AllowedLibraryName( const char *fileName, const char **ext )
+{
+	size_t nameLen, extLen;
+
+	if ( ext )
+		*ext = "";
+
+	if ( !fileName || !*fileName )
+		return qfalse;
+
+	if ( !FS_AllowedExtension( fileName, qfalse, ext ) )
+		return qtrue;
+
+	extLen = strlen( DLL_EXT );
+	nameLen = strlen( fileName );
+	if ( DLL_EXT[0] != '.' && nameLen >= extLen && !Q_stricmp( fileName + nameLen - extLen, DLL_EXT ) )
+		return qtrue;
+
+	return qfalse;
+}
+
+
+/*
+=================
 FS_CheckFilenameIsNotExecutable
 
 ERR_FATAL if trying to manipulate a file with the platform library extension
@@ -882,7 +918,7 @@ FS_FileInPathExists
 Tests if the file exists, given an absolute path
 ================
 */
-/*static qboolean FS_FileInPathExists(const char *testpath)
+static qboolean FS_FileInPathExists(const char *testpath)
 {
 	FILE *filep = Sys_FOpen(testpath, "rb");	
 
@@ -893,7 +929,7 @@ Tests if the file exists, given an absolute path
 	}
 	
 	return qfalse;
-}*/
+}
 
 
 /*
@@ -1318,74 +1354,6 @@ fileHandle_t FS_FOpenFileWrite( const char *filename ) {
 
 	return f;
 }
-
-
-/*
-===========
-FS_FOpenDLLWrite
-
-Like FS_FOpenFileWrite except it allows dll/so/dylibs
-Used for extraction, expects that you know what you are doing
-as far as making sure the extension is allowed
-===========
-*/
-#ifndef DEDICATED
-static fileHandle_t FS_FOpenDLLWrite( const char *filename ) {
-	char *ospath;
-	fileHandle_t f;
-	fileHandleData_t *fd;
-
-	if (!fs_searchpaths)
-	{
-		Com_Error(ERR_FATAL, "Filesystem call made without initialization");
-	}
-
-	if (!filename || !*filename)
-	{
-		return FS_INVALID_HANDLE;
-	}
-	
-	if ( FS_CheckDirTraversal( filename ) ) {
-		return FS_INVALID_HANDLE;
-	}
-
-	//FS_CheckFilenameIsNotAllowed( filename, __func__, qfalse );
-
-	ospath = FS_BuildOSPath(fs_homepath->string, fs_gamedir, filename);
-
-	if (fs_debug->integer)
-	{
-		Com_Printf( "%s: %s\n", __func__, ospath);
-	}
-
-	f = FS_HandleForFile();
-	fd = &fsh[f];
-	FS_InitHandle(fd);
-
-	// enabling the following line causes a recursive function call loop
-	// when running with +set logfile 1 +set developer 1
-	//Com_DPrintf( "writing to: %s\n", ospath );
-	fd->handleFiles.file.o = Sys_FOpen(ospath, "wb");
-	if (fd->handleFiles.file.o == NULL)
-	{
-		if (FS_CreatePath(ospath))
-		{
-			return FS_INVALID_HANDLE;
-		}
-		fd->handleFiles.file.o = Sys_FOpen(ospath, "wb");
-		if (fd->handleFiles.file.o == NULL)
-		{
-			return FS_INVALID_HANDLE;
-		}
-	}
-
-	Q_strncpyz(fd->name, filename, sizeof(fd->name));
-	fd->handleSync = qfalse;
-	fd->zipFile = qfalse;
-
-	return f;
-}
-#endif
 
 
 /*
@@ -2089,115 +2057,163 @@ int FS_Home_FOpenFileRead( const char *filename, fileHandle_t *file )
 
 // TTimo
 // relevant to client only
-#if !defined(DEDICATED)
+#ifndef DEDICATED
 /*
 ==================
-FS_CL_ExtractFromPakFile
+FS_FilesEqual
 
-NERVE - SMF - Extracts the latest file from a pak file.
-
-Compares packed file against extracted file. If no differences, does not copy.
-This is necessary for exe/dlls which may or may not be locked.
-
-NOTE TTimo:
-  fullpath gives the full OS path to the dll that will potentially be loaded
-	on win32 it's always in fs_basepath/<fs_game>/
-	on linux it can be in fs_homepath/<fs_game>/ or fs_basepath/<fs_game>/
-  the dll is extracted to fs_homepath (== fs_basepath on win32) if needed
-
-  the return value doesn't tell wether file was extracted or not, it just says wether it's ok to continue
-  (i.e. either the right file was extracted successfully, or it was already present)
-
-  cvar_lastVersion is the optional name of a CVAR_ARCHIVE used to store the wolf version for the last extracted .so
-  show_bug.cgi?id=463
-
+Stream-compare two host files. Returns false if either file cannot be opened
+or their contents differ.
 ==================
 */
-qboolean FS_CL_ExtractFromPakFile(const char *fullpath, const char *gamedir, const char *filename, const char *cvar_lastVersion)
+static qboolean FS_FilesEqual( const char *pathA, const char *pathB )
 {
-	int srcLength;
-	int destLength;
-	byte *srcData;
-	byte *destData;
-	qboolean needToCopy = qtrue;
-	FILE *destHandle;
+	FILE	*a, *b;
+	byte	bufA[16384], bufB[16384];
+	qboolean equal = qtrue;
 
-	// read in compressed file (force it to exclude files from directories)
-	fs_filter_flag = FS_EXCLUDE_DIR;
-	srcLength = FS_ReadFile(filename, (void **)&srcData);
-	fs_filter_flag = 0;
-
-	// if its not in the pak, we bail
-	if (srcLength <= 0)
-	{
+	a = Sys_FOpen( pathA, "rb" );
+	if ( !a ) {
 		return qfalse;
 	}
 
-	// read in local file
-	destHandle = Sys_FOpen(fullpath, "rb");
-
-	// if we have a local file, we need to compare the two
-	if (destHandle)
-	{
-		destLength = FS_FileLength( destHandle );
-
-		if (destLength > 0)
-		{
-			destData = (byte *)Z_Malloc(destLength);
-
-			//			fread( destData, 1, destLength, destHandle );
-			if (fread(destData, destLength, 1, destHandle) != 1 && (!feof(destHandle) || ferror(destHandle)))
-			{
-				Z_Free(destData);
-				FS_FreeFile(srcData);
-				fclose(destHandle);
-				Com_Error(ERR_FATAL, "FS_CL_ExtractFromPakFile: Short read '%s'", filename);
-			}
-
-			// compare files
-			if (destLength == srcLength)
-			{
-				if (memcmp(srcData, destData, srcLength) == 0)
-				{
-					needToCopy = qfalse;
-				}
-			}
-
-			Z_Free(destData); // TTimo
-		}
-
-		fclose(destHandle);
+	b = Sys_FOpen( pathB, "rb" );
+	if ( !b ) {
+		fclose( a );
+		return qfalse;
 	}
 
-	// write file
-	if (needToCopy)
-	{
-		fileHandle_t f;
+	for ( ;; ) {
+		size_t na = fread( bufA, 1, sizeof( bufA ), a );
+		size_t nb = fread( bufB, 1, sizeof( bufB ), b );
 
-		// Com_DPrintf("FS_ExtractFromPakFile: FS_FOpenFileWrite '%s'\n", filename);
-		f = FS_FOpenDLLWrite(filename);
-		if (f == FS_INVALID_HANDLE)
-		{
-			Com_Printf("Failed to open %s\n", filename);
-			FS_FreeFile(srcData);
-			return qfalse;
+		if ( na != nb ) {
+			equal = qfalse;
+			break;
 		}
-
-		FS_Write(srcData, srcLength, f);
-
-		FS_FCloseFile(f);
-
-#ifdef __linux__
-		// show_bug.cgi?id=463
-		// need to keep track of what versions we extract
-		if (cvar_lastVersion)
-		{
-			Cvar_Set(cvar_lastVersion, Cvar_VariableString("version"));
+		if ( na == 0 ) {
+			if ( ferror( a ) || ferror( b ) ) {
+				equal = qfalse;
+			}
+			break;
 		}
+		if ( memcmp( bufA, bufB, na ) != 0 ) {
+			equal = qfalse;
+			break;
+		}
+		if ( na < sizeof( bufA ) ) {
+			if ( ferror( a ) || ferror( b ) ) {
+				equal = qfalse;
+			}
+			break;
+		}
+	}
+
+	fclose( a );
+	fclose( b );
+	return equal;
+}
+
+
+/*
+==================
+FS_ReplaceFile
+
+Atomically replace dst with src. On failure src is left untouched.
+==================
+*/
+static qboolean FS_ReplaceFile( const char *srcPath, const char *dstPath )
+{
+#ifdef _WIN32
+	return ( MoveFileExA( srcPath, dstPath, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH ) != 0 ) ? qtrue : qfalse;
+#else
+	return ( rename( srcPath, dstPath ) == 0 ) ? qtrue : qfalse;
 #endif
+}
+
+
+/*
+==================
+FS_WritePakFileAtomic
+
+Write an already-opened pak entry to destPath using a temp file and an atomic
+replace. If destPath already contains the same bytes, it is left untouched
+(important when the DLL is currently loaded or read-only).
+==================
+*/
+static qboolean FS_WritePakFileAtomic( fileHandle_t src, int srcLength, const char *destPath, const char *filename )
+{
+	char		tempPath[MAX_OSPATH * 2 + 64];
+	byte		buf[16384];
+	FILE		*out;
+	int			remaining = srcLength;
+	qboolean	ok = qtrue;
+	unsigned int seed;
+
+	if ( srcLength <= 0 || !destPath || !*destPath ) {
+		return qfalse;
 	}
 
-	FS_FreeFile(srcData);
+	// make sure the destination directory exists (FS_CreatePath has no useful return value)
+	FS_CreatePath( destPath );
+
+	seed = (unsigned int)Sys_Milliseconds() ^ ( (unsigned int)rand() << 16 );
+	Com_sprintf( tempPath, sizeof( tempPath ), "%s.%08x.tmp", destPath, seed );
+
+	out = Sys_FOpen( tempPath, "wb" );
+	if ( !out ) {
+		Com_Printf( S_COLOR_RED "FS_WritePakFileAtomic: failed to create '%s'\n", tempPath );
+		return qfalse;
+	}
+
+	while ( remaining > 0 ) {
+		int chunk = ( remaining > (int)sizeof( buf ) ) ? (int)sizeof( buf ) : remaining;
+		int got = FS_Read( buf, chunk, src );
+
+		if ( got != chunk ) {
+			Com_Printf( S_COLOR_RED "FS_WritePakFileAtomic: short read for '%s'\n", filename );
+			ok = qfalse;
+			break;
+		}
+		if ( fwrite( buf, 1, (size_t)got, out ) != (size_t)got ) {
+			Com_Printf( S_COLOR_RED "FS_WritePakFileAtomic: write failed for '%s'\n", tempPath );
+			ok = qfalse;
+			break;
+		}
+		remaining -= got;
+	}
+
+	if ( ok && fflush( out ) != 0 ) {
+		Com_Printf( S_COLOR_RED "FS_WritePakFileAtomic: flush failed for '%s'\n", tempPath );
+		ok = qfalse;
+	}
+	if ( fclose( out ) != 0 ) {
+		Com_Printf( S_COLOR_RED "FS_WritePakFileAtomic: close failed for '%s'\n", tempPath );
+		ok = qfalse;
+	}
+
+	if ( !ok ) {
+		remove( tempPath );
+		return qfalse;
+	}
+
+	if ( FS_FilesEqual( tempPath, destPath ) ) {
+		remove( tempPath );
+		if ( fs_debug->integer ) {
+			Com_Printf( "%s: %s is already up to date at %s\n", __func__, filename, destPath );
+		}
+		return qtrue;
+	}
+
+	if ( !FS_ReplaceFile( tempPath, destPath ) ) {
+		Com_Printf( S_COLOR_RED "FS_WritePakFileAtomic: failed to replace '%s' (is it loaded or locked?)\n", destPath );
+		remove( tempPath );
+		return qfalse;
+	}
+
+	if ( fs_debug->integer ) {
+		Com_Printf( "%s: extracted %s to %s\n", __func__, filename, destPath );
+	}
 	return qtrue;
 }
 #endif
@@ -2346,6 +2362,55 @@ int FS_Delete(const char *filename)
 		{ // success
 			return 1;
 		}
+	}
+
+	return 0;
+}
+
+
+/*
+==============
+FS_DeleteHomeGameFile
+TTimo - delete a file from a specific game directory under fs_homepath without
+temporarily rewriting fs_gamedir. Only profiles/saves/demos and .pid files are
+allowed, matching FS_Delete policy.
+==============
+*/
+int FS_DeleteHomeGameFile(const char *gamedir, const char *filename)
+{
+	const char *ospath;
+
+	if (!filename || filename[0] == 0)
+	{
+		return 0;
+	}
+
+	if (!fs_homepath)
+	{
+		return 0;
+	}
+
+	if (!FS_AllowDeletion(filename))
+	{
+		return 0;
+	}
+
+	if (FS_CheckDirTraversal(filename))
+	{
+		return 0;
+	}
+
+	FS_CheckFilenameIsNotAllowed(filename, __func__, qfalse);
+
+	if (!gamedir || gamedir[0] == 0)
+	{
+		gamedir = fs_gamedir;
+	}
+
+	ospath = FS_BuildOSPath(fs_homepath->string, gamedir, filename);
+	if (remove(ospath) != -1)
+	{
+		return 1;
 	}
 
 	return 0;
@@ -3017,6 +3082,9 @@ Check if file should NOT be added to hash search table
 */
 static qboolean FS_BannedPakFile( const char *pakbasename, const char *filename )
 {
+	if ( strlen( filename ) >= 23 && !strcmp( filename, "scripts/egyptsoc.shader" ) && !Q_stricmp( pakbasename, "unaligned_fianal" ) )
+		return qtrue;
+
 	if ( !strcmp( filename, "autoexec.cfg" ) || strstr( filename, Q3CONFIG_CFG ) )
 		return qtrue;
 	else
@@ -3732,9 +3800,13 @@ static pack_t *FS_LoadZipFile( const char *zipfile )
 	baseNameLen = (int) strlen( basename ) + 1;
 
 	uf = unzOpen( zipfile );
+	if ( !uf ) {
+		return NULL;
+	}
 	err = unzGetGlobalInfo( uf, &gi );
 
 	if ( err != UNZ_OK ) {
+		unzClose( uf );
 		return NULL;
 	}
 
@@ -3896,6 +3968,43 @@ static void FS_FreePak( pack_t *pak )
 	}
 
 	Z_Free( pak );
+}
+
+
+/*
+=================
+FS_DiscardCachedPak
+
+Evict a cached pak (and close its host handle) so a rejected download can be
+removed on platforms that refuse deleting open files. Active searchpath paks
+are left alone.
+=================
+*/
+void FS_DiscardCachedPak( const char *zipfile ) {
+#ifdef USE_PK3_CACHE
+	const searchpath_t *sp;
+	pack_t *pak;
+
+	if ( !zipfile || !*zipfile ) {
+		return;
+	}
+
+	pak = FS_FindInCache( zipfile );
+	if ( !pak ) {
+		return;
+	}
+
+	for ( sp = fs_searchpaths; sp; sp = sp->next ) {
+		if ( sp->pack == pak ) {
+			return;
+		}
+	}
+
+	FS_RemoveFromCache( pak );
+	FS_FreePak( pak );
+#else
+	(void)zipfile;
+#endif
 }
 
 
@@ -5160,7 +5269,46 @@ we are not interested in a download string format, we want something human-reada
 ================
 */
 qboolean CL_WWWBadChecksum(const char *pakname);
-qboolean FS_ComparePaks( char *neededpaks, int len, qboolean dlstring ) {
+
+static qboolean FS_GameDirHasPakChecksum( const char *gamedir, int checksum ) {
+	int i;
+
+	if ( !gamedir || !*gamedir ) {
+		return qfalse;
+	}
+
+	for ( i = 0; i < ARRAY_LEN( fs_pathVars ); i++ ) {
+		const cvar_t *pathVar = fs_pathVars[i];
+		char dirPath[MAX_OSPATH * 2 + 1];
+		char **paks;
+		int numPaks, k;
+
+		if ( !pathVar || !pathVar->string[0] ) {
+			continue;
+		}
+
+		Q_strncpyz( dirPath, FS_BuildOSPath( pathVar->string, gamedir, NULL ), sizeof( dirPath ) );
+		paks = Sys_ListFiles( dirPath, ".pk3", NULL, &numPaks, 0 );
+		if ( !paks ) {
+			continue;
+		}
+
+		for ( k = 0; k < numPaks; k++ ) {
+			char pakPath[MAX_OSPATH * 2 + 1];
+			Q_strncpyz( pakPath, FS_BuildOSPath( pathVar->string, gamedir, paks[k] ), sizeof( pakPath ) );
+			if ( FS_GetZipChecksum( pakPath ) == checksum ) {
+				Sys_FreeFileList( paks );
+				return qtrue;
+			}
+		}
+
+		Sys_FreeFileList( paks );
+	}
+
+	return qfalse;
+}
+
+static qboolean FS_ComparePaksInternal( const char *gamedir, char *neededpaks, int len, qboolean dlstring ) {
 	const searchpath_t	*sp;
 	qboolean havepak;
 	char *origpos = neededpaks;
@@ -5192,6 +5340,13 @@ qboolean FS_ComparePaks( char *neededpaks, int len, qboolean dlstring ) {
 				havepak = qtrue; // This is it!
 				break;
 			}
+		}
+
+		// Staged mod switches check the target game directory without
+		// activating it first so required paks can be downloaded while the
+		// current mod stays active.
+		if ( !havepak && gamedir && FS_GameDirHasPakChecksum( gamedir, fs_serverReferencedPaks[i] ) ) {
+			havepak = qtrue;
 		}
 
 		if ( !havepak && fs_serverReferencedPakNames[i] && *fs_serverReferencedPakNames[i] ) { 
@@ -5267,6 +5422,14 @@ qboolean FS_ComparePaks( char *neededpaks, int len, qboolean dlstring ) {
 	return qfalse; // We have them all
 }
 
+qboolean FS_ComparePaks( char *neededpaks, int len, qboolean dlstring ) {
+	return FS_ComparePaksInternal( NULL, neededpaks, len, dlstring );
+}
+
+qboolean FS_ComparePaksForGame( const char *gamedir, char *neededpaks, int len, qboolean dlstring ) {
+	return FS_ComparePaksInternal( gamedir, neededpaks, len, dlstring );
+}
+
 
 static const cmdListItem_t fs_cmds[] = {
 	{ "dir", FS_Dir_f, NULL },
@@ -5291,14 +5454,21 @@ void FS_Shutdown( qboolean closemfp )
 	searchpath_t	*p, *next;
 	int i;
 
-	// close opened files
-	if ( closemfp ) 
+	// close opened files: on final shutdown every handle; on FS restart keep
+	// regular engine handles (log/journal) but never leave handles pointing at
+	// pak data that is about to leave the search path/cache.
+	for ( i = 1; i < MAX_FILE_HANDLES; i++ )
 	{
-		for ( i = 1; i < MAX_FILE_HANDLES; i++ )
+		if ( closemfp )
 		{
 			if ( !fsh[i].handleFiles.file.v )
 				continue;
 
+			FS_FCloseFile( i );
+		}
+		else if ( fsh[i].zipFile && fsh[i].pak )
+		{
+			Com_Printf( S_COLOR_YELLOW "FS_Shutdown: closing leaked pak file handle for '%s'\n", fsh[i].name );
 			FS_FCloseFile( i );
 		}
 	}
@@ -5342,6 +5512,7 @@ void FS_Shutdown( qboolean closemfp )
 	fs_pk3dirCount = 0;
 	fs_packCount = 0;
 	fs_dirCount = 0;
+	fs_restartPending = qfalse;
 
 	Cmd_UnregisterArray( fs_cmds );
 
@@ -5576,6 +5747,8 @@ FS_Startup
 static void FS_Startup( void ) {
 	const char *homePath, *cdnPath;
 	int i, start, end;
+
+	fs_restartPending = qfalse;
 
 	Com_Printf( "----- FS_Startup -----\n" );
 
@@ -6302,13 +6475,10 @@ Reset pure server pack restriction state
 */
 void FS_ClearPureServerPaks(void)
 {
-	//int i;
+	int i;
 
 	fs_numServerPaks = 0;
 	fs_numServerReferencedPaks = 0;
-
-	/*memset( fs_serverPaks, 0, sizeof( fs_serverPaks ) );
-	memset( fs_serverReferencedPaks, 0, sizeof( fs_serverReferencedPaks ) );
 
 	for ( i = 0; i < MAX_STRING_TOKENS; i++ ) {
 		if ( fs_serverPakNames[i] )
@@ -6317,17 +6487,19 @@ void FS_ClearPureServerPaks(void)
 			Z_Free( fs_serverReferencedPakNames[i] );
 		fs_serverPakNames[i] = NULL;
 		fs_serverReferencedPakNames[i] = NULL;
-	}*/
+	}
 
 	FS_SetDirPolicy( DIR_ALLOW );
 
 	if (fs_reordered)
 	{
 		// https://zerowing.idsoftware.com/bugzilla/show_bug.cgi?id=540
-		// force a restart to make sure the search order will be correct
-		Com_DPrintf("FS search reorder is required\n");
-		FS_Restart(fs_checksumFeed);
-		return;
+		// force a restart to make sure the search order will be correct.
+		// Do not restart inline: this is called from disconnect/error paths
+		// while VMs may still be active. The lifecycle performs this at the
+		// next safe startup point.
+		Com_DPrintf("FS search reorder is deferred\n");
+		fs_restartPending = qtrue;
 	}
 }
 
@@ -6367,10 +6539,10 @@ void FS_PureServerSetLoadedPaks( const char *pakSums, const char *pakNames ) {
 		if ( fs_reordered )
 		{
 			// https://zerowing.idsoftware.com/bugzilla/show_bug.cgi?id=540
-			// force a restart to make sure the search order will be correct
-			Com_DPrintf( "FS search reorder is required\n" );
-			FS_Restart( fs_checksumFeed );
-			return;
+			// force a restart to make sure the search order will be correct.
+			// Defer until VMs are shut down (see FS_ClearPureServerPaks).
+			Com_DPrintf( "FS search reorder is deferred\n" );
+			fs_restartPending = qtrue;
 		}
 	}
 
@@ -6548,6 +6720,25 @@ FS_Reload
 */
 void FS_Reload( void ) 
 {
+	FS_Restart( fs_checksumFeed );
+}
+
+
+/*
+=================
+FS_ProcessDeferredRestart
+
+Perform a pure-pak reorder restart that was deferred because it originated
+from a disconnect/error path while filesystem/VMs were still live.
+=================
+*/
+void FS_ProcessDeferredRestart( void ) {
+	if ( !fs_restartPending ) {
+		return;
+	}
+
+	fs_restartPending = qfalse;
+	Com_DPrintf( "FS: processing deferred restart\n" );
 	FS_Restart( fs_checksumFeed );
 }
 
@@ -6919,6 +7110,10 @@ void FS_PipeClose( fileHandle_t f )
 	Com_Memset( &fsh[f], 0, sizeof( fsh[f] ) );
 }
 
+#ifndef _WIN32
+#include <dlfcn.h>
+#endif
+
 
 /*
 =================
@@ -6954,8 +7149,164 @@ void *FS_LoadLibrary( const char *name )
 
 	if (!libHandle)
 	{
+#ifndef _WIN32
+		char *error = dlerror();
+		Com_Printf( "%s(%s): failed: %s\n", __func__, name, error );
+#endif
 		return NULL;
 	}
 
 	return libHandle;
+}
+
+/*
+=================
+FS_FindVM
+
+Find a suitable VM file in search path order.
+
+In each searchpath try:
+ - open DLL file
+
+write found DLL or QVM to "found" and return VMI_NATIVE if DLL, VMI_COMPILED if QVM
+Return the searchpath in "startSearch".
+=================
+*/
+
+//#define FAKE_PURE 1
+
+/*
+=================
+FS_FindGameDLL
+
+Find a native game module in search path order. Loose files are returned
+directly; pak entries are materialized into the active homepath game directory
+and the resulting host path is returned.
+
+Keeping resolution and extraction here means platform Sys_LoadGameDll only
+loads a concrete path and does no searching.
+=================
+*/
+qboolean FS_FindGameDLL(const void **startSearch, char *found, int foundlen, const char *name, qboolean unpure) {
+	const searchpath_t	*search, *lastSearch;
+	char				dllName[MAX_OSPATH];
+#ifndef DEDICATED
+	char				destPath[MAX_OSPATH * 2 + 1];
+#endif
+	const char			*ext;
+	qboolean			serverdll;
+
+	if ( !fs_searchpaths ) {
+		Com_Error( ERR_FATAL, "Filesystem call made without initialization" );
+	}
+
+	if ( !startSearch || !found || foundlen <= 0 || !name || !*name ) {
+		return qfalse;
+	}
+
+	Q_strncpyz( dllName, Sys_GetDLLName( name ), sizeof( dllName ) );
+
+	if ( FS_CheckDirTraversal( dllName ) ) {
+		return qfalse;
+	}
+	if ( !FS_AllowedLibraryName( dllName, &ext ) ) {
+		Com_Printf( S_COLOR_YELLOW "FS_FindGameDLL: refusing %s (invalid extension '%s')\n", dllName, ext ? ext : "" );
+		return qfalse;
+	}
+
+	serverdll = ( Q_stricmp( name, "qagame" ) == 0 ) ? qtrue : qfalse;
+
+	lastSearch = *startSearch;
+	search = lastSearch ? lastSearch->next : fs_searchpaths;
+
+	while ( search ) {
+		if ( search->dir && ( unpure || serverdll ) ) {
+			const directory_t *dir = search->dir;
+			const char *netpath = FS_BuildOSPath( dir->path, dir->gamedir, dllName );
+
+			if ( FS_FileInPathExists( netpath ) ) {
+				Com_Printf( "Loading %s dll from %s/%s\n", name, dir->path, dir->gamedir );
+				Q_strncpyz( found, netpath, foundlen );
+				*startSearch = search;
+				return qtrue;
+			}
+		} else if ( search->pack ) {
+			const pack_t *pack = search->pack;
+
+			if ( lastSearch && lastSearch->pack ) {
+				// make sure we only try loading one VM file per game dir
+				// i.e. if VM from pak7.pk3 fails we won't try one from pak6.pk3
+
+				// note what about same gamename but different home/base/steam/gog paths
+
+				if ( !FS_FilenameCompare( lastSearch->pack->pakGamename, pack->pakGamename ) ) {
+					search = search->next;
+					continue;
+				}
+			}
+
+#ifndef DEDICATED
+			if ( !serverdll ) {
+				fileHandle_t src = FS_INVALID_HANDLE;
+				int len = FS_FOpenFileReadDir( dllName, search, &src, qfalse );
+
+				if ( len > 0 && src != FS_INVALID_HANDLE ) {
+					const char *builtPath = FS_BuildOSPath( fs_homepath->string, fs_gamedir, dllName );
+
+					Q_strncpyz( destPath, builtPath, sizeof( destPath ) );
+					Com_Printf( "Loading %s dll from %s\n", name, pack->pakFilename );
+
+					if ( !FS_WritePakFileAtomic( src, len, destPath, dllName ) ) {
+						Com_Printf( S_COLOR_RED "FS_FindGameDLL: failed to extract %s from %s\n", dllName, pack->pakFilename );
+						FS_FCloseFile( src );
+						return qfalse;
+					}
+
+					FS_FCloseFile( src );
+					Com_Printf( "Extracted %s dll to %s\n", name, destPath );
+					Q_strncpyz( found, destPath, foundlen );
+					*startSearch = search;
+					return qtrue;
+				}
+
+				if ( src != FS_INVALID_HANDLE ) {
+					FS_FCloseFile( src );
+				}
+			}
+#endif
+		}
+
+		search = search->next;
+	}
+
+	return qfalse;
+}
+
+// only referenced pk3 files can be downloaded
+// returns the path to the root directory of the requested file.
+const char *FS_VerifyDownloadPath(const char *pk3file) {
+	char path[MAX_OSPATH];
+	const searchpath_t	*search;
+
+	for (search = fs_searchpaths; search; search = search->next) {
+		if (!search->pack)
+			continue;
+
+		Com_sprintf(path, sizeof(path), "%s/%s", search->pack->pakGamename, search->pack->pakBasename);
+		if (FS_idPak(path, BASEGAME))
+			continue;
+
+		Q_strcat(path, sizeof(path), ".pk3");
+
+		if (!Q_stricmp(path, pk3file)) {
+			if (search->pack->exclude)
+				return NULL;
+
+			if (search->pack->referenced) {
+				return search->pack->pakFilename;
+			}
+		}
+	}
+
+	return NULL;
 }
