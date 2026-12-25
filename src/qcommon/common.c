@@ -122,6 +122,7 @@ static cvar_t	*com_cameraMode;
 static cvar_t	*com_noErrorInterrupt;
 #endif
 #ifndef DEDICATED
+static cvar_t	*com_recommended;
 static cvar_t	*com_recommendedSet;
 #endif
 
@@ -3594,74 +3595,10 @@ static void Com_GameRestart_f( void )
 }
 
 void Com_SetRecommended( void ) {
-	cvar_t *r_highQualityVideo;//,* com_recommended;
-	qboolean goodVideo;
-	float cpuSpeed;
-	//qboolean goodCPU;
-	// will use this for recommended settings as well.. do i outside the lower check so it gets done even with command line stuff
-	r_highQualityVideo = Cvar_Get( "r_highQualityVideo", "1", CVAR_ARCHIVE );
-	/*com_recommended = */Cvar_Get( "com_recommended", "-1", CVAR_ARCHIVE );
-	goodVideo = ( r_highQualityVideo && r_highQualityVideo->integer );
-
-	cpuSpeed = 3000;//Sys_GetCPUSpeed();
-
-	if ( cpuSpeed > 1500 ) {
-		if ( goodVideo ) {
-			Com_Printf( "Found high quality video and fast CPU\n" );
-			Cbuf_AddText( "exec preset_high.cfg\n" );
-			Cvar_Set( "com_recommended", "0" );
-		} else {
-			Com_Printf( "Found low quality video and fast CPU\n" );
-			Cbuf_AddText( "exec preset_normal.cfg\n" );
-			Cvar_Set( "com_recommended", "1" );
-		}
-	} else if ( cpuSpeed > 850 ) {
-		if ( goodVideo ) {
-			Com_Printf( "Found high quality video and normal CPU\n" );
-		} else {
-			Com_Printf( "Found low quality video and normal CPU\n" );
-		}
-		Cbuf_AddText( "exec preset_normal.cfg\n" );
-		Cvar_Set( "com_recommended", "1" );
-	} else if ( cpuSpeed < 200 ) {   // do the < 200 check just in case we barf, better than falling back to ugly fast
-		if ( goodVideo ) {
-			Com_Printf( "Found high quality video but didn't manage to detect a CPU properly\n" );
-		} else {
-			Com_Printf( "Found low quality video but didn't manage to detect a CPU properly\n" );
-		}
-		Cbuf_AddText( "exec preset_normal.cfg\n" );
-		Cvar_Set( "com_recommended", "1" );
-	} else {
-		if ( goodVideo ) {
-			Com_Printf( "Found high quality video and slow CPU\n" );
-			Cbuf_AddText( "exec preset_fast.cfg\n" );
-			Cvar_Set( "com_recommended", "2" );
-		} else {
-			Com_Printf( "Found low quality video and slow CPU\n" );
-			Cbuf_AddText( "exec preset_fastest.cfg\n" );
-			Cvar_Set( "com_recommended", "3" );
-		}
-	}
-
-
-	/*goodCPU = Sys_GetHighQualityCPU();
-
-	if (goodVideo && goodCPU) {
-		Com_Printf ("Found high quality video and CPU\n");
-		Cbuf_AddText ("exec highVidhighCPU.cfg\n");
-	} else if (goodVideo && !goodCPU) {
-		Cbuf_AddText ("exec highVidlowCPU.cfg\n");
-		Com_Printf ("Found high quality video and low quality CPU\n");
-	} else if (!goodVideo && goodCPU) {
-		Cbuf_AddText ("exec lowVidhighCPU.cfg\n");
-		Com_Printf ("Found low quality video and high quality CPU\n");
-	} else {
-		Cbuf_AddText ("exec lowVidlowCPU.cfg\n");
-		Com_Printf ("Found low quality video and low quality CPU\n");
-	}*/
-
-// (SA) set the cvar so the menu will reflect this on first run
-//	Cvar_Set("ui_glCustom", "999");	// 'recommended'
+	// Compatibility command for older mod UIs. The engine no longer guesses
+	// or applies system presets on first launch.
+	Cvar_Get( "com_recommended", "0", CVAR_ARCHIVE );
+	Cvar_Set( "com_recommended", "0" );
 }
 
 // bani - checks if profile.pid is valid
@@ -4552,7 +4489,10 @@ void Com_Init( char *commandLine ) {
 	Cvar_SetDescription( com_introPlayed, "Skips the introduction cinematic" );
 	com_skipIdLogo  = Cvar_Get( "com_skipIdLogo", "0", CVAR_ARCHIVE );
 	Cvar_SetDescription( com_skipIdLogo, "Skip playing Id Software logo cinematic at startup" );
-	com_recommendedSet = Cvar_Get( "com_recommendedSet", "0", CVAR_ARCHIVE );
+	com_recommended = Cvar_Get( "com_recommended", "0", CVAR_ARCHIVE );
+	Cvar_SetDescription( com_recommended, "Legacy UI compatibility value for recommended system settings" );
+	com_recommendedSet = Cvar_Get( "com_recommendedSet", "1", CVAR_ARCHIVE );
+	Cvar_SetDescription( com_recommendedSet, "Legacy compatibility marker for first-run recommended settings" );
 #endif
 
 	com_hunkused = Cvar_Get( "com_hunkused", "0", CVAR_ROM|CVAR_PROTECTED|CVAR_PRIVATE );
@@ -4657,13 +4597,6 @@ void Com_Init( char *commandLine ) {
 #ifndef DEDICATED
 	// make sure single player is off by default
 	Cvar_Set( "ui_singlePlayerActive", "0" );
-
-	// NERVE - SMF - force recommendedSet and don't do vid_restart if in safe mode
-	if ( !com_recommendedSet->integer && !safeMode ) {
-		Com_SetRecommended();
-		Cbuf_ExecuteText( EXEC_APPEND, "vid_restart\n" );
-	}
-	Cvar_Set( "com_recommendedSet", "1" );
 #endif
 
 	com_fullyInitialized = qtrue;
