@@ -923,6 +923,8 @@ static void CL_ParseGamestate( msg_t *msg ) {
 	}
 
 	if ( !stagedGameSwitch ) {
+		qboolean fsRestarted;
+
 		// Keep gamestate and connection state while switching gamedirs.
 		CL_SetGameSwitch( gamedirModified );
 
@@ -933,11 +935,21 @@ static void CL_ParseGamestate( msg_t *msg ) {
 		}
 
 		// reinitialize the filesystem when needed (gamedir, checksum feed or pure reorder)
-		FS_ConditionalRestart( clc.checksumFeed, gamedirModified );
+		fsRestarted = FS_ConditionalRestart( clc.checksumFeed, gamedirModified );
 
 		// restore \cl_reconnectAgrs
 		if ( gamedirModified ) {
 			Cvar_Set( "cl_reconnectArgs", reconnectArgs );
+		}
+
+		if ( gamedirModified && fsRestarted ) {
+			// The mod-switch restart already started the client subsystems
+			// for the new filesystem; CL_DownloadsComplete must not flush them.
+			cl_lifecycle.hunkRestarted = qtrue;
+		} else if ( fsRestarted ) {
+			// A checksum-feed filesystem restart invalidates prior client
+			// resources, so the normal flush before loading is still required.
+			cl_lifecycle.hunkRestarted = qfalse;
 		}
 
 		CL_SetGameSwitch( qfalse );

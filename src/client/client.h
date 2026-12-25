@@ -370,6 +370,7 @@ typedef struct {
 	qboolean	suppressRestore;
 	qboolean	restoreAttempted;
 	int			teardownDepth;
+	qboolean	hunkRestarted;
 	qboolean	stagedGameSwitch;
 	char		stagedGame[MAX_CVAR_VALUE_STRING];
 	char		stagedReconnectArgs[MAX_CVAR_VALUE_STRING];

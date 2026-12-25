@@ -229,6 +229,9 @@ static qboolean CL_CommitStagedGameSwitch( void ) {
 		return qfalse;
 	}
 
+	// Com_GameRestart already restarted the client subsystems for the new
+	// filesystem; do not flush and restart them again before loading cgame.
+	cl_lifecycle.hunkRestarted = qtrue;
 	return qtrue;
 }
 
@@ -1547,6 +1550,7 @@ void CL_ResetOldGame( void )
 	cl_oldGameSet = qfalse;
 	cl_oldGame[0] = '\0';
 	cl_lifecycle.restoreAttempted = qfalse;
+	cl_lifecycle.hunkRestarted = qfalse;
 	CL_ClearStagedGameSwitch();
 }
 
@@ -1684,6 +1688,7 @@ qboolean CL_Disconnect( qboolean showMainMenu ) {
 	}
 
 	CL_ClearStagedGameSwitch();
+	cl_lifecycle.hunkRestarted = qfalse;
 
 	// ETJump
 	Cvar_ForceReset( "shared" );
@@ -2409,6 +2414,7 @@ static void CL_DownloadsComplete( void ) {
 	// if we downloaded files we need to restart the file system
 	if ( clc.downloadRestart ) {
 		clc.downloadRestart = qfalse;
+		cl_lifecycle.hunkRestarted = qfalse;
 
 		if ( cl_lifecycle.stagedGameSwitch ) {
 			// Downloads were collected for a staged mod switch; now activate
@@ -2454,7 +2460,14 @@ static void CL_DownloadsComplete( void ) {
 	// this will also (re)load the UI
 	// if this is a local client then only the client part of the hunk
 	// will be cleared, note that this is done after the hunk mark has been set
-	CL_FlushMemory();
+	if ( cl_lifecycle.hunkRestarted ) {
+		// A gamestate-driven mod switch already restarted the client
+		// subsystems for the new filesystem.
+		CL_StartHunkUsers();
+		cl_lifecycle.hunkRestarted = qfalse;
+	} else {
+		CL_FlushMemory();
+	}
 
 	// initialize the CGame
 	cls.cgameStarted = qtrue;
@@ -5204,6 +5217,7 @@ void CL_Shutdown( const char *finalmsg, qboolean quit ) {
 	cl_lifecycle.suppressRestore = qfalse;
 	cl_lifecycle.restoreAttempted = qfalse;
 	cl_lifecycle.teardownDepth = 0;
+	cl_lifecycle.hunkRestarted = qfalse;
 	CL_ClearStagedGameSwitch();
 
 	Com_Memset( &cls, 0, sizeof( cls ) );
