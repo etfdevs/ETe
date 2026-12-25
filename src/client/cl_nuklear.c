@@ -1416,7 +1416,7 @@ static void CL_Nuklear_FeedInput( void ) {
 	uiButtonEventCount = 0;
 }
 
-static void CL_Nuklear_StatsRow( const char *label, const char *fmt, ... ) {
+static Q_PRINTF_FUNC(2, 3) void CL_Nuklear_StatsRow( const char *label, const char *fmt, ... ) {
 	char value[128];
 	va_list argptr;
 	float rowHeight = uiFontHeight + 6.0f;
