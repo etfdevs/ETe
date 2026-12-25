@@ -412,6 +412,11 @@ void Q_NO_RETURN Q_PRINTF_FUNC(2, 3) QDECL Com_Error( errorParm_t code, const ch
 	Q_vsnprintf( com_errorMessage, sizeof( com_errorMessage ), fmt, argptr );
 	va_end( argptr );
 
+	if ( code == ERR_VID_FATAL ) {
+		Q_strcat( com_errorMessage, sizeof( com_errorMessage ),
+			"\n\nIf this started after changing video settings, launch with +safe to skip the saved configuration." );
+	}
+
 	if ( code != ERR_DISCONNECT && code != ERR_NEED_CD ) {
 		// we can't recover from ERR_FATAL so there is no recipients for com_errorMessage
 		// also if ERR_FATAL was called from S_Malloc - CopyString for a long (2+ chars) text
@@ -555,6 +560,8 @@ quake3 set test blah + map test
 #define	MAX_CONSOLE_LINES	32
 static int	com_numConsoleLines;
 static char	*com_consoleLines[MAX_CONSOLE_LINES];
+static qboolean com_safeModeActive = qfalse;
+static qboolean com_safeModeParsed = qfalse;
 
 // master rcon password
 char	rconPassword2[MAX_CVAR_VALUE_STRING];
@@ -677,11 +684,17 @@ skip loading of etconfig.cfg
 qboolean Com_SafeMode( void ) {
 	int		i;
 
+	if ( com_safeModeParsed ) {
+		return com_safeModeActive;
+	}
+	com_safeModeParsed = qtrue;
+
 	for ( i = 0 ; i < com_numConsoleLines ; i++ ) {
 		Cmd_TokenizeString( com_consoleLines[i] );
 		if ( !Q_stricmp( Cmd_Argv(0), "safe" )
 			|| !Q_stricmp( Cmd_Argv(0), "cvar_restart" ) ) {
 			com_consoleLines[i][0] = '\0';
+			com_safeModeActive = qtrue;
 			return qtrue;
 		}
 	}

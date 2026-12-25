@@ -1416,7 +1416,7 @@ void CL_InitUI( void ) {
 	uivm = VM_Create( VM_UI, CL_UISystemCalls, UI_DllSyscall, VMI_NATIVE );
 	if ( !uivm ) {
 		cls.uiStarted = qfalse;
-		Com_Error( ERR_FATAL, "VM_Create on UI failed\n\nMake sure " S_COLOR_GREEN "%s" S_COLOR_NULL " exists in the mod folder (%s)\nIf it does not, the mod may be incompatible with your system or a file extraction error has occured!", SYS_DLLNAME_UI, FS_GetCurrentGameDir() );
+		Com_Error( ERR_FATAL, "VM_Create on UI failed\n\nMake sure " S_COLOR_GREEN "%s" S_COLOR_NULL " exists in the mod folder (%s)\nIf it does not, the mod may be incompatible with your system or a file extraction error has occured!\n\nTry launching with +safe or verify the mod installation.", SYS_DLLNAME_UI, FS_GetCurrentGameDir() );
 		return;
 	}
 
@@ -1428,7 +1428,7 @@ void CL_InitUI( void ) {
 		uivm = NULL;
 		cls.uiStarted = qfalse;
 
-		Com_Error( ERR_FATAL, "User Interface is version %d, expected %d", v, UI_API_VERSION );
+		Com_Error( ERR_FATAL, "User Interface is version %d, expected %d\n\nThe UI module is incompatible with this engine; verify the mod installation.", v, UI_API_VERSION );
 		return;
 	}
 

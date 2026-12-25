@@ -6731,11 +6731,11 @@ void FS_Restart( int checksumFeed ) {
 			lastValidGame[0] = '\0';
 			execConfig = qtrue;
 			FS_Restart( checksumFeed );
-			Com_Error( ERR_DROP, "Invalid game folder" );
+			Com_Error( ERR_DROP, "Invalid game folder - check that the selected mod directory exists or launch with +safe" );
 			return;
 		}
 		// TTimo - added some verbosity, 'couldn't load default.cfg' confuses the hell out of users
-		Com_Error( ERR_FATAL, "Couldn't load default.cfg - I am missing essential files - verify your installation?" );
+		Com_Error( ERR_FATAL, "Couldn't load default.cfg - I am missing essential files - verify your installation?\n\nTry launching with +safe or removing the profile configuration if this started after changing settings." );
 	}
 
 	// new check before safeMode
