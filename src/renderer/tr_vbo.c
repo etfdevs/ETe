@@ -257,7 +257,37 @@ static const char *BuildVP( int multitexture, int fogmode, int texgen, int glfog
 }
 
 
-const char *BuildFP( int multitexture, int alphatest, int fogMode, int glfog )
+static void BuildFogAdjustFP( char *buf, int acff ) {
+	if ( acff == ACFF_NONE ) {
+		return;
+	}
+
+	// Match RB_CalcModulateColorsByFog(): vertices outside the fog (s <= 0
+	// or t <= 0) are not adjusted, while saturation clamps the fade to zero.
+	strcat( buf,
+		"MAX acff.x, fragment.texcoord[4].x, {0.0}.x; \n"
+		"MAX acff.y, fragment.texcoord[4].y, {0.0}.x; \n"
+		"MUL acff.x, acff.x, acff.y; \n"
+		"SUB acff.x, {1.0}, acff.x; \n"
+		"MAX acff.x, acff.x, {0.0}.x; \n" );
+
+	switch ( acff ) {
+	case ACFF_MODULATE_RGB:
+		strcat( buf, "MUL base.xyz, base.xyz, acff.x; \n" );
+		break;
+	case ACFF_MODULATE_ALPHA:
+		strcat( buf, "MUL base.a, base.a, acff.x; \n" );
+		break;
+	case ACFF_MODULATE_RGBA:
+		strcat( buf, "MUL base, base, acff.x; \n" );
+		break;
+	default:
+		break;
+	}
+}
+
+
+const char *BuildFP( int multitexture, int alphatest, int fogMode, int glfog, int acff )
 {
 	static char buf[2048];
 
@@ -275,6 +305,9 @@ const char *BuildFP( int multitexture, int alphatest, int fogMode, int glfog )
 	}
 
 	strcat( buf, "TEMP base; \n" );
+	if ( acff != ACFF_NONE && fogMode != FP_FOG_ONLY ) {
+		strcat( buf, "TEMP acff; \n" );
+	}
 
 	if ( fogMode == FP_FOG_ONLY ) {
 		strcat( buf, "TEX base, fragment.texcoord[4], texture[2], 2D; \n" );
@@ -311,6 +344,7 @@ const char *BuildFP( int multitexture, int alphatest, int fogMode, int glfog )
 
 	if ( fogMode == FP_FOG_BLEND ) {
 		strcat( buf, "MUL base, base, fragment.color; \n" );
+		BuildFogAdjustFP( buf, acff );
 		strcat( buf, genATestFP( alphatest ) );
 		strcat( buf, "TEMP fog; \n"
 		"TEX fog, fragment.texcoord[4], texture[2], 2D; \n"
@@ -318,8 +352,9 @@ const char *BuildFP( int multitexture, int alphatest, int fogMode, int glfog )
 		"LRP_SAT result.color, fog.a, fog, base; \n"
 		"END \n" );
 	} else {
-		if ( alphatest || glfog ) {
+		if ( alphatest || glfog || acff != ACFF_NONE ) {
 			strcat( buf, "MUL base, base, fragment.color; \n" );
+			BuildFogAdjustFP( buf, acff );
 			if ( alphatest )
 				strcat( buf, genATestFP( alphatest ) );
 			strcat( buf,
@@ -346,7 +381,8 @@ static GLuint vbo_vp[4*4*2*4+1];
 // alpha test modes: disabled, GT0, LT80, GE80
 // glFog: disabled, enabled
 // fog modes: disabled, blend, fog-only, unused
-static GLuint vbo_fp[4*4*4*4+1];
+// fog adjustment: none, modulate RGB, modulate alpha, modulate RGBA
+static GLuint vbo_fp[4*4*4*4*4+1];
 
 static int getVPindex( int multitexture, int fogmode, int texgen, int glfog )
 {
@@ -373,7 +409,7 @@ static int getVPindex( int multitexture, int fogmode, int texgen, int glfog )
 }
 
 
-static int getFPindex( int multitexture, int atest, int fogmode, int glfog )
+static int getFPindex( int multitexture, int atest, int fogmode, int glfog, int acff )
 {
 	int index;
 
@@ -399,6 +435,9 @@ static int getFPindex( int multitexture, int atest, int fogmode, int glfog )
 
 	index <<= 2; // reserve bits for fog mode
 	index |= fogmode & 3; // disabled, blend, fog-only
+
+	index <<= 2; // reserve bits for fog adjustment
+	index |= acff & 3; // none, modulate RGB, alpha, RGBA
 
 	return index + 1;
 }
@@ -513,13 +552,13 @@ static void CompileVertexProgram( int VPindex, int mtx, int fogMode, int texgen,
 }
 
 
-static void CompileFragmentProgram( int FPindex, int mtx, int atestBits, int fogMode, int glfog )
+static void CompileFragmentProgram( int FPindex, int mtx, int atestBits, int fogMode, int glfog, int acff )
 {
 	if ( vbo_fp[ FPindex ] == 0 )
 	{
 		// generate fragment program
 		qglGenProgramsARB( 1, &vbo_fp[ FPindex ] );
-		ARB_CompileProgram( Fragment, BuildFP( mtx, atestBits, fogMode, glfog ), vbo_fp[ FPindex ] );
+		ARB_CompileProgram( Fragment, BuildFP( mtx, atestBits, fogMode, glfog, acff ), vbo_fp[ FPindex ] );
 	}
 }
 
@@ -554,8 +593,6 @@ static qboolean isStaticShader( shader_t *shader )
 		if ( !stage || !stage->active )
 			break;
 		if ( stage->depthFragment )
-			return qfalse;
-		if ( stage->adjustColorsForFog != ACFF_NONE )
 			return qfalse;
 		if ( !isStaticTCmod( &stage->bundle[0] ) || !isStaticTCmod( &stage->bundle[1] ) )
 			return qfalse;
@@ -608,19 +645,19 @@ static qboolean isStaticShader( shader_t *shader )
 		{
 			stage->vboVPindex[1] = getVPindex( mtx, VP_FOG_EYE_IN, texgen, 0 );
 			stage->vboVPindex[2] = getVPindex( mtx, VP_FOG_EYE_OUT, texgen, 0 );
-			stage->vboFPindex[1] = getFPindex( mtx, atestBits, FP_FOG_BLEND, 0 );
+			stage->vboFPindex[1] = getFPindex( mtx, atestBits, FP_FOG_BLEND, 0, 0 );
 			stage->vboVPindexGLFog[1] = getVPindex( mtx, VP_FOG_EYE_IN, texgen, 1 );
 			stage->vboVPindexGLFog[2] = getVPindex( mtx, VP_FOG_EYE_OUT, texgen, 1 );
 			CompileVertexProgram( stage->vboVPindex[1], mtx, VP_FOG_EYE_IN, texgen, 0 );
 			CompileVertexProgram( stage->vboVPindex[2], mtx, VP_FOG_EYE_OUT, texgen, 0 );
-			CompileFragmentProgram( stage->vboFPindex[1], mtx, atestBits, FP_FOG_BLEND, 0 );
+			CompileFragmentProgram( stage->vboFPindex[1], mtx, atestBits, FP_FOG_BLEND, 0, 0 );
 			CompileVertexProgram( stage->vboVPindexGLFog[1], mtx, VP_FOG_EYE_IN, texgen, 1 );
 			CompileVertexProgram( stage->vboVPindexGLFog[2], mtx, VP_FOG_EYE_OUT, texgen, 1 );
 			stage->vboVPindex[0] = getVPindex( mtx, VP_FOG_NONE, texgen, 0 );
-			stage->vboFPindex[0] = getFPindex( mtx, atestBits, FP_FOG_NONE, 0 );
+			stage->vboFPindex[0] = getFPindex( mtx, atestBits, FP_FOG_NONE, 0, 0 );
 			stage->vboVPindexGLFog[0] = getVPindex( mtx, VP_FOG_NONE, texgen, 1 );
 			CompileVertexProgram( stage->vboVPindex[0], mtx, VP_FOG_NONE, texgen, 0 );
-			CompileFragmentProgram( stage->vboFPindex[0], mtx, atestBits, FP_FOG_NONE, 0 );
+			CompileFragmentProgram( stage->vboFPindex[0], mtx, atestBits, FP_FOG_NONE, 0, 0 );
 			CompileVertexProgram( stage->vboVPindexGLFog[0], mtx, VP_FOG_NONE, texgen, 1 );
 		}
 	}
@@ -631,7 +668,7 @@ static qboolean isStaticShader( shader_t *shader )
 	world_vbo.fogVPindexGLFog[0] = getVPindex( 0, VP_FOG_EYE_IN, 0, 1 );
 	world_vbo.fogVPindexGLFog[1] = getVPindex( 0, VP_FOG_EYE_OUT, 0, 1 );
 
-	world_vbo.fogFPindex = getFPindex( 0, 0, FP_FOG_ONLY, 0 );
+	world_vbo.fogFPindex = getFPindex( 0, 0, FP_FOG_ONLY, 0, 0 );
 
 	CompileVertexProgram( world_vbo.fogVPindex[0], 0, VP_FOG_EYE_IN, 0, 0 );
 	CompileVertexProgram( world_vbo.fogVPindex[1], 0, VP_FOG_EYE_OUT, 0, 0 );
@@ -639,7 +676,7 @@ static qboolean isStaticShader( shader_t *shader )
 	CompileVertexProgram( world_vbo.fogVPindexGLFog[0], 0, VP_FOG_EYE_IN, 0, 1 );
 	CompileVertexProgram( world_vbo.fogVPindexGLFog[1], 0, VP_FOG_EYE_OUT, 0, 1 );
 
-	CompileFragmentProgram( world_vbo.fogFPindex, 0 /*mtx*/, 0 /*atest*/, FP_FOG_ONLY, 0 );
+	CompileFragmentProgram( world_vbo.fogFPindex, 0 /*mtx*/, 0 /*atest*/, FP_FOG_ONLY, 0, 0 );
 
 	return qtrue;
 }
@@ -1459,11 +1496,11 @@ static int VBO_GLFogMode( const fogState_t *fog )
 ** use. The fog option is part of the program, so the variant has to match the
 ** fog that is currently active.
 */
-static GLuint VBO_FragmentProgram( int mtx, int atestBits, int fogMode, int glfog )
+static GLuint VBO_FragmentProgram( int mtx, int atestBits, int fogMode, int glfog, int acff )
 {
-	int index = getFPindex( mtx, atestBits, fogMode, glfog );
+	int index = getFPindex( mtx, atestBits, fogMode, glfog, acff );
 
-	CompileFragmentProgram( index, mtx, atestBits, fogMode, glfog );
+	CompileFragmentProgram( index, mtx, atestBits, fogMode, glfog, acff );
 
 	return vbo_fp[ index ];
 }
@@ -1509,11 +1546,13 @@ static void RB_IterateStagesVBO( const shaderCommands_t *input )
 	const fogProgramParms_t *fparm;
 	const fogState_t *activeFog;
 	int i;
+	int acffMode;
 	GLbitfield stateBits, normalMask;
 	qboolean fogPass;
 	qboolean fogCombined;
 	qboolean lightmapStage;
 	qboolean stageFogged;
+	qboolean programSet;
 	GLuint vp, fp;
 
 	fogPass = ( tess.fogNum && tess.shader->fogPass );
@@ -1533,11 +1572,15 @@ static void RB_IterateStagesVBO( const shaderCommands_t *input )
 		if ( pStage->fogEnabled ) {
 			if ( activeFog ) {
 				fparm = VBO_SetupFog( pStage->vboVPindexGLFog[1],
-					VBO_FragmentProgram( pStage->mtEnv, pStage->stateBits & GLS_ATEST_BITS, FP_FOG_BLEND, VBO_GLFogMode( activeFog ) ),
+					VBO_FragmentProgram( pStage->mtEnv, pStage->stateBits & GLS_ATEST_BITS, FP_FOG_BLEND,
+						VBO_GLFogMode( activeFog ), pStage->adjustColorsForFog ),
 					&vp, &fp );
 				VBO_SetupGLFog();
 			} else {
-				fparm = VBO_SetupFog( pStage->vboVPindex[1], vbo_fp[ pStage->vboFPindex[1] ], &vp, &fp );
+				fparm = VBO_SetupFog( pStage->vboVPindex[1],
+					VBO_FragmentProgram( pStage->mtEnv, pStage->stateBits & GLS_ATEST_BITS, FP_FOG_BLEND,
+						0, pStage->adjustColorsForFog ),
+					&vp, &fp );
 			}
 			fogCombined = qtrue;
 		} else {
@@ -1578,6 +1621,14 @@ static void RB_IterateStagesVBO( const shaderCommands_t *input )
 		// at shader load; only fixed-function fallback stages need GL_FOG.
 		stageFogged = ( activeFog != NULL && pStage->fogEnabled );
 
+		// Fog colour adjustment (additive/alpha-blended stages) is the same
+		// CPU-side fog fade R_ComputeColors() applies in the generic path.
+		acffMode = ACFF_NONE;
+		if ( tess.fogNum && !tess.shader->noFog && pStage->adjustColorsForFog != ACFF_NONE ) {
+			acffMode = pStage->adjustColorsForFog;
+		}
+
+		programSet = qfalse;
 		if ( fparm == NULL || lightmapStage ) {
 			if ( lightmapStage ) {
 				vp = fp = 0;
@@ -1585,16 +1636,27 @@ static void RB_IterateStagesVBO( const shaderCommands_t *input )
 				// path, so the combined fog program is not used and the fog
 				// volume has to be applied by the separate pass below
 				fogCombined = qfalse;
+			} else if ( acffMode != ACFF_NONE ) {
+				GLuint fragProgram = VBO_FragmentProgram( pStage->mtEnv, pStage->stateBits & GLS_ATEST_BITS, FP_FOG_NONE,
+					stageFogged ? VBO_GLFogMode( activeFog ) : 0, acffMode );
+				int vpBase = stageFogged ? pStage->vboVPindexGLFog[1] : pStage->vboVPindex[1];
+
+				VBO_SetupFog( vpBase, fragProgram, &vp, &fp );
+				if ( stageFogged )
+					VBO_SetupGLFog();
+				programSet = qtrue;
 			} else if ( stageFogged ) {
 				vp = vbo_vp[ pStage->vboVPindexGLFog[0] ];
-				fp = VBO_FragmentProgram( pStage->mtEnv, pStage->stateBits & GLS_ATEST_BITS, FP_FOG_NONE, VBO_GLFogMode( activeFog ) );
+				fp = VBO_FragmentProgram( pStage->mtEnv, pStage->stateBits & GLS_ATEST_BITS, FP_FOG_NONE, VBO_GLFogMode( activeFog ), ACFF_NONE );
 			} else {
 				vp = vbo_vp[ pStage->vboVPindex[0] ];
 				fp = vbo_fp[ pStage->vboFPindex[0] ];
 			}
-			ARB_ProgramEnableExt( vp, fp );
-			if ( fp && stageFogged )
-				VBO_SetupGLFog();
+			if ( !programSet ) {
+				ARB_ProgramEnableExt( vp, fp );
+				if ( fp && stageFogged )
+					VBO_SetupGLFog();
+			}
 		}
 
 		// ARB programs apply fog through OPTION ARB_fog_* and ignore GL_FOG;
@@ -1705,11 +1767,11 @@ static void RB_IterateStagesVBO( const shaderCommands_t *input )
 		// result.fogcoord, or the driver leaves the pass unfogged.
 		if ( glfogMode ) {
 			VBO_SetupFog( world_vbo.fogVPindexGLFog[0],
-				VBO_FragmentProgram( 0, 0, FP_FOG_ONLY, glfogMode ), &vp, &fp );
+				VBO_FragmentProgram( 0, 0, FP_FOG_ONLY, glfogMode, ACFF_NONE ), &vp, &fp );
 			VBO_SetupGLFog();
 		} else {
 			VBO_SetupFog( world_vbo.fogVPindex[0],
-				VBO_FragmentProgram( 0, 0, FP_FOG_ONLY, 0 ), &vp, &fp );
+				VBO_FragmentProgram( 0, 0, FP_FOG_ONLY, 0, ACFF_NONE ), &vp, &fp );
 		}
 
 		if ( tess.shader->fogPass == FP_EQUAL ) {

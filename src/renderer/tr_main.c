@@ -294,8 +294,15 @@ void R_SetFog( int fogvar, int var1, int var2, float r, float g, float b, float 
 	memcpy( &fogSettings[FOG_TARGET], &fogSettings[fogType], sizeof( fogState_t ) );
 
 	// setup transition times
-	fogSettings[FOG_TARGET].startTime = tr.refdef.time;
-	fogSettings[FOG_TARGET].finishTime = tr.refdef.time + var2;
+	if ( var2 > 0 ) {
+		fogSettings[FOG_TARGET].startTime = tr.refdef.time;
+		fogSettings[FOG_TARGET].finishTime = tr.refdef.time + var2;
+	} else {
+		// instant switch (used by vid_restart fog replay): R_SetFrameFog()
+		// copies the target directly when finishTime is zero
+		fogSettings[FOG_TARGET].startTime = 0;
+		fogSettings[FOG_TARGET].finishTime = 0;
+	}
 }
 
 //----(SA) end

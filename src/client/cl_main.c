@@ -1467,6 +1467,8 @@ void CL_ClearState( void ) {
 
 	cl.cmdBackup = CMD_BACKUP;
 	cl.cmdMask = CMD_MASK;
+
+	CL_ResetFogReplay();
 }
 
 /*

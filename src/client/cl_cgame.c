@@ -103,6 +103,157 @@ static void CL_GetClipboardData( char *buf, int buflen ) {
 
 /*
 ====================
+Client-side fog replay
+
+The renderer is torn down by vid_restart, but cgame is not required to send
+its fog state again. Record the fog commands cgame actually issued through the
+renderer API and replay the last state after CG_INIT.
+
+This deliberately does not inspect CS_FOGVARS or CS_GLOBALFOGVARS: those slots
+are mod-defined, and a mod that does not use them may store unrelated data
+there.
+====================
+*/
+typedef struct {
+	qboolean valid;
+	int nearDist;
+	int farDist;
+	vec3_t color;
+	float density;
+} clFogSlot_t;
+
+typedef struct {
+	qboolean switchValid;
+	int switchTarget;
+
+	clFogSlot_t server;
+	clFogSlot_t map;
+
+	qboolean globalValid;
+	qboolean globalRestore;
+	vec3_t globalColor;
+	float globalDepth;
+
+	qboolean inCGameInit;
+	qboolean cgameTouchedFogState;
+	qboolean cgameTouchedGlobalFog;
+} clFogReplay_t;
+
+static clFogReplay_t cl_fogReplay;
+
+
+/*
+====================
+CL_ResetFogReplay
+
+Called when a new gamestate is installed (map change or disconnect), not on
+vid_restart.
+====================
+*/
+void CL_ResetFogReplay( void ) {
+	Com_Memset( &cl_fogReplay, 0, sizeof( cl_fogReplay ) );
+}
+
+
+/*
+====================
+CL_RecordFog
+====================
+*/
+static void CL_RecordFog( int fogvar, int var1, int var2, float r, float g, float b, float density ) {
+	clFogSlot_t *slot = NULL;
+
+	if ( cl_fogReplay.inCGameInit &&
+		 ( fogvar == FOG_CMD_SWITCHFOG || fogvar == FOG_SERVER || fogvar == FOG_MAP ) ) {
+		cl_fogReplay.cgameTouchedFogState = qtrue;
+	}
+
+	if ( fogvar == FOG_CMD_SWITCHFOG ) {
+		cl_fogReplay.switchValid = qtrue;
+		cl_fogReplay.switchTarget = var1;
+		return;
+	}
+
+	if ( fogvar == FOG_SERVER ) {
+		slot = &cl_fogReplay.server;
+	} else if ( fogvar == FOG_MAP ) {
+		slot = &cl_fogReplay.map;
+	}
+
+	if ( !slot ) {
+		return;
+	}
+
+	slot->valid = qtrue;
+	slot->nearDist = var1;
+	slot->farDist = var2;
+	slot->color[0] = r;
+	slot->color[1] = g;
+	slot->color[2] = b;
+	slot->density = density;
+}
+
+
+/*
+====================
+CL_RecordGlobalFog
+====================
+*/
+static void CL_RecordGlobalFog( qboolean restore, float r, float g, float b, float depth ) {
+	if ( cl_fogReplay.inCGameInit ) {
+		cl_fogReplay.cgameTouchedGlobalFog = qtrue;
+	}
+
+	cl_fogReplay.globalValid = qtrue;
+	cl_fogReplay.globalRestore = restore;
+	cl_fogReplay.globalColor[0] = r;
+	cl_fogReplay.globalColor[1] = g;
+	cl_fogReplay.globalColor[2] = b;
+	cl_fogReplay.globalDepth = depth;
+}
+
+
+/*
+====================
+CL_ReplayFog
+====================
+*/
+static void CL_ReplayFog( void ) {
+	if ( !cl_fogReplay.cgameTouchedFogState ) {
+		if ( cl_fogReplay.server.valid ) {
+			re.SetFog( FOG_SERVER, cl_fogReplay.server.nearDist, cl_fogReplay.server.farDist,
+				cl_fogReplay.server.color[0], cl_fogReplay.server.color[1], cl_fogReplay.server.color[2],
+				cl_fogReplay.server.density );
+		}
+
+		if ( cl_fogReplay.map.valid ) {
+			re.SetFog( FOG_MAP, cl_fogReplay.map.nearDist, cl_fogReplay.map.farDist,
+				cl_fogReplay.map.color[0], cl_fogReplay.map.color[1], cl_fogReplay.map.color[2],
+				cl_fogReplay.map.density );
+		}
+
+		if ( cl_fogReplay.switchValid ) {
+			if ( cl_fogReplay.switchTarget == FOG_SERVER ) {
+				re.SetFog( FOG_CMD_SWITCHFOG, FOG_SERVER, 0, 0, 0, 0, 0 );
+			} else if ( cl_fogReplay.switchTarget == FOG_MAP ) {
+				re.SetFog( FOG_CMD_SWITCHFOG, FOG_MAP, 0, 0, 0, 0, 0 );
+			}
+		}
+	}
+
+	if ( !cl_fogReplay.cgameTouchedGlobalFog && cl_fogReplay.globalValid && re.SetGlobalFog ) {
+		if ( cl_fogReplay.globalRestore ) {
+			re.SetGlobalFog( qtrue, 0, 0, 0, 0, 0 );
+		} else {
+			re.SetGlobalFog( qfalse, 0, cl_fogReplay.globalColor[0], cl_fogReplay.globalColor[1],
+				cl_fogReplay.globalColor[2], cl_fogReplay.globalDepth );
+		}
+	}
+}
+
+
+/*
+====================
 CL_GetUserCmd
 ====================
 */
@@ -936,9 +1087,11 @@ static intptr_t CL_CgameSystemCalls( intptr_t *args ) {
 		re.AddCoronaToScene( VMA(1), VMF(2), VMF(3), VMF(4), VMF(5), args[6], args[7] );
 		return 0;
 	case CG_R_SETFOG:
+		CL_RecordFog( args[1], args[2], args[3], VMF(4), VMF(5), VMF(6), VMF(7) );
 		re.SetFog( args[1], args[2], args[3], VMF(4), VMF(5), VMF(6), VMF(7) );
 		return 0;
 	case CG_R_SETGLOBALFOG:
+		CL_RecordGlobalFog( (qboolean)args[1], VMF(3), VMF(4), VMF(5), VMF(6) );
 		re.SetGlobalFog( args[1], args[2], VMF(3), VMF(4), VMF(5), VMF(6) );
 		return 0;
 	case CG_R_RENDERSCENE:
@@ -1374,6 +1527,10 @@ void CL_InitCGame( void ) {
 
 	Cmd_RegisterArray( cl_cmds, MODULE_CLIENT );
 
+	cl_fogReplay.inCGameInit = qtrue;
+	cl_fogReplay.cgameTouchedFogState = qfalse;
+	cl_fogReplay.cgameTouchedGlobalFog = qfalse;
+
 	// init for this gamestate
 	// use the lastExecutedServerCommand instead of the serverCommandSequence
 	// otherwise server commands sent just before a gamestate are dropped
@@ -1384,6 +1541,13 @@ void CL_InitCGame( void ) {
 	else {
 		VM_Call( cgvm, CG_INIT, clc.serverMessageSequence, clc.lastExecutedServerCommand, clc.clientNum, clc.demoplaying );
 	}
+
+	cl_fogReplay.inCGameInit = qfalse;
+
+	// vid_restart tears down the renderer and cgame, but cgame is not
+	// guaranteed to send its fog state again. Replay the last fog commands it
+	// issued through the renderer API.
+	CL_ReplayFog();
 
 	// reset any CVAR_CHEAT cvars registered by cgame
 	if ( !clc.demoplaying && !cl_connectedToCheatServer )

@@ -3,8 +3,8 @@
 All notable user-facing changes to ETe are documented in this file.
 
 This is an initial draft for the next release. Entries are grouped by user
-impact; renderer fog, decal, Vulkan and experimental OpenAL work are
-intentionally omitted while that work is still in progress.
+impact; decal, Vulkan and experimental OpenAL work are intentionally omitted
+while that work is still in progress.
 
 ## Unreleased
 
@@ -66,6 +66,12 @@ intentionally omitted while that work is still in progress.
   `r_dlightMaxIntensity`) is applied while collecting pmlight draws instead of
   mutating submitted scene lights, preserving original values for entity
   lighting and directed-light flicker amplitude.
+- OpenGL renderer fog handling now matches vanilla across dynamic server fog
+  (`target_fog`), brush/global fog volumes, multi-stage shaders and the VBO/ARB
+  programs, including per-stage fog enable, fog color adjustment on blended
+  stages, `r_lightmap` and `r_wolffog 0`. The current dynamic/global fog state
+  is recorded and replayed across `vid_restart` without depending on mod
+  configstring slot layouts.
 
 ### Fixed
 
@@ -82,3 +88,7 @@ intentionally omitted while that work is still in progress.
   `r_dlightMode 0` normals on BSP surfaces, pmlight brush and game model
   coverage, model lighting-stage fallback for shaders without a lightmap stage,
   and `cg_shadows 2` shadow direction with directed, linear and pmlight lights.
+- Fixed `r_fastsky` full-screen clears wiping mirror views; the fastsky clear
+  color is now applied once before views are rendered.
+- Fixed zero-duration fog switches taking effect a frame late.
+- Fixed global fog updates on maps without a BSP global fog volume.

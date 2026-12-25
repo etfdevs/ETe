@@ -71,6 +71,8 @@ It is based on ioquake3-r1160 (latest non-SDL revision) with upstream patches an
 *   **you can use \\record during \\demo playback**
 *   [**conditional shader stages**](#condstages)
 *   **linear dynamic lights**
+*   OpenGL fog improvements: accurate dynamic, global and brush fog in the VBO/ARB path, per-stage fog controls, fog color adjustment for blended stages, and fog state preserved across **vid\_restart**
+*   **\\r\_fastsky** no longer wipes mirror views
 
 **Server-specific changes/additions:**
 

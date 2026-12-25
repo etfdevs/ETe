@@ -491,6 +491,37 @@ static void SetViewportAndScissor( void ) {
 
 /*
 =================
+RB_GetFastSkyClearColor
+
+Color used by the full-screen fastsky clear. This runs before any views, so
+the main view no longer has to clear the colour buffer again (which would wipe
+mirror views rendered ahead of it).
+=================
+*/
+static void RB_GetFastSkyClearColor( vec4_t color ) {
+	if ( tr.world && tr.world->globalFog >= 0 ) {
+		const fogParms_t *fog = &tr.world->fogs[tr.world->globalFog].shader->fogParms;
+		color[0] = fog->color[0] * tr.identityLight;
+		color[1] = fog->color[1] * tr.identityLight;
+		color[2] = fog->color[2] * tr.identityLight;
+		color[3] = 1.0f;
+	} else if ( fogSettings[FOG_CURRENT].registered ) {
+		color[0] = fogSettings[FOG_CURRENT].color[0];
+		color[1] = fogSettings[FOG_CURRENT].color[1];
+		color[2] = fogSettings[FOG_CURRENT].color[2];
+		color[3] = fogSettings[FOG_CURRENT].color[3];
+	} else if ( skyboxportal && !r_portalsky->integer ) {
+		color[0] = color[1] = color[2] = 0.5f;
+		color[3] = 1.0f;
+	} else {
+		color[0] = color[1] = color[2] = 0.05f;
+		color[3] = 1.0f;
+	}
+}
+
+
+/*
+=================
 RB_BeginDrawingView
 
 Any mirrored or portaled views have already been drawn, so prepare
@@ -537,11 +568,14 @@ static void RB_BeginDrawingView( void ) {
 	// ydnar: global q3 fog volume
 	if ( tr.world && tr.world->globalFog >= 0 ) {
 		clearBits |= GL_DEPTH_BUFFER_BIT;
-		clearBits |= GL_COLOR_BUFFER_BIT;
-		//
-		qglClearColor( tr.world->fogs[tr.world->globalFog].shader->fogParms.color[ 0 ] * tr.identityLight,
-					   tr.world->fogs[tr.world->globalFog].shader->fogParms.color[ 1 ] * tr.identityLight,
-					   tr.world->fogs[tr.world->globalFog].shader->fogParms.color[ 2 ] * tr.identityLight, 1.0 );
+		// With fastsky the full-screen clear in RB_ClearColor() already filled
+		// the colour buffer with the global fog colour.
+		if ( !r_fastsky->integer ) {
+			clearBits |= GL_COLOR_BUFFER_BIT;
+			qglClearColor( tr.world->fogs[tr.world->globalFog].shader->fogParms.color[ 0 ] * tr.identityLight,
+						   tr.world->fogs[tr.world->globalFog].shader->fogParms.color[ 1 ] * tr.identityLight,
+						   tr.world->fogs[tr.world->globalFog].shader->fogParms.color[ 2 ] * tr.identityLight, 1.0 );
+		}
 	}
 	else if ( skyboxportal ) {
 		if ( backEnd.refdef.rdflags & RDF_SKYBOXPORTAL ) { // portal scene, clear whatever is necessary
@@ -574,20 +608,23 @@ static void RB_BeginDrawingView( void ) {
 
 			clearBits |= GL_DEPTH_BUFFER_BIT;   // this will go when I get the portal sky rendering way out in the zbuffer (or not writing to zbuffer at all)
 
-			if ( fogType > FOG_NONE && fogSettings[FOG_CURRENT].registered ) {
-				if ( backEnd.refdef.rdflags & RDF_UNDERWATER ) {
-					if ( fogSettings[FOG_CURRENT].mode == GL_LINEAR ) {
+			// fastsky already cleared the whole screen before any views
+			if ( !r_fastsky->integer ) {
+				if ( fogType > FOG_NONE && fogSettings[FOG_CURRENT].registered ) {
+					if ( backEnd.refdef.rdflags & RDF_UNDERWATER ) {
+						if ( fogSettings[FOG_CURRENT].mode == GL_LINEAR ) {
+							clearBits |= GL_COLOR_BUFFER_BIT;
+						}
+
+					} else if ( !( r_portalsky->integer ) ) {    // portal skies have been manually turned off, clear bg color
 						clearBits |= GL_COLOR_BUFFER_BIT;
 					}
 
-				} else if ( !( r_portalsky->integer ) ) {    // portal skies have been manually turned off, clear bg color
+					qglClearColor( fogSettings[FOG_CURRENT].color[0], fogSettings[FOG_CURRENT].color[1], fogSettings[FOG_CURRENT].color[2], fogSettings[FOG_CURRENT].color[3] );
+				} else if ( !( r_portalsky->integer ) ) {      // ydnar: portal skies have been manually turned off, clear bg color
 					clearBits |= GL_COLOR_BUFFER_BIT;
+					qglClearColor( 0.5, 0.5, 0.5, 1.0 );
 				}
-
-				qglClearColor( fogSettings[FOG_CURRENT].color[0], fogSettings[FOG_CURRENT].color[1], fogSettings[FOG_CURRENT].color[2], fogSettings[FOG_CURRENT].color[3] );
-			} else if ( !( r_portalsky->integer ) ) {      // ydnar: portal skies have been manually turned off, clear bg color
-				clearBits |= GL_COLOR_BUFFER_BIT;
-				qglClearColor( 0.5, 0.5, 0.5, 1.0 );
 			}
 		}
 	} else {                                              // world scene with no portal sky
@@ -599,17 +636,10 @@ static void RB_BeginDrawingView( void ) {
 		}
 
 		// -NERVE - SMF
-		else if ( r_fastsky->integer || backEnd.refdef.rdflags & RDF_NOWORLDMODEL ) {
-
-			clearBits |= GL_COLOR_BUFFER_BIT;
-
-			if ( fogSettings[FOG_CURRENT].registered ) { // try to clear fastsky with current fog color
-				qglClearColor( fogSettings[FOG_CURRENT].color[0], fogSettings[FOG_CURRENT].color[1], fogSettings[FOG_CURRENT].color[2], fogSettings[FOG_CURRENT].color[3] );
-			} else {
-//				qglClearColor ( 0.0, 0.0, 1.0, 1.0 );	// blue clear for testing world sky clear
-				qglClearColor( 0.05f, 0.05f, 0.05f, 1.0f );  // JPW NERVE changed per id req was 0.5s
-			}
-		} else {        // world scene, no portal sky, not fastsky, clear color if fog says to, otherwise, just set the clearcolor
+		// Fastsky is cleared full-screen by RB_ClearColor() before any view is
+		// rendered. Clearing it again here would wipe mirror views that were
+		// rendered ahead of the main view.
+		else if ( !r_fastsky->integer && !( backEnd.refdef.rdflags & RDF_NOWORLDMODEL ) ) {
 			if ( fogSettings[FOG_CURRENT].registered ) { // try to clear fastsky with current fog color
 				qglClearColor( fogSettings[FOG_CURRENT].color[0], fogSettings[FOG_CURRENT].color[1], fogSettings[FOG_CURRENT].color[2], fogSettings[FOG_CURRENT].color[3] );
 
@@ -1787,7 +1817,13 @@ static const void *RB_ClearColor( const void *data )
 		qglColorMask( GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE );
 	}
 
-	qglClearColor( 0.0f, 0.0f, 0.0f, 1.0f );
+	if ( cmd->fullscreen ) {
+		vec4_t fastSkyColor;
+		RB_GetFastSkyClearColor( fastSkyColor );
+		qglClearColor( fastSkyColor[0], fastSkyColor[1], fastSkyColor[2], fastSkyColor[3] );
+	} else {
+		qglClearColor( 0.0f, 0.0f, 0.0f, 1.0f );
+	}
 
 	if ( cmd->frontAndBack )
 	{

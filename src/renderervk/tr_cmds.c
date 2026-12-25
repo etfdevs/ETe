@@ -419,6 +419,11 @@ RE_SetGlobalFog
 ====================
 */
 void RE_SetGlobalFog( qboolean restore, int duration, float r, float g, float b, float depthForOpaque ) {
+	// no BSP global fog volume (or no world yet)
+	if ( !tr.world || tr.world->globalFog < 0 ) {
+		return;
+	}
+
 	if ( restore ) {
 		if ( duration > 0 ) {
 			VectorCopy( tr.world->fogs[tr.world->globalFog].shader->fogParms.color, tr.world->globalTransStartFog );
