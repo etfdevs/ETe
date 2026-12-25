@@ -2369,56 +2369,6 @@ int FS_Delete(const char *filename)
 	return 0;
 }
 
-
-/*
-==============
-FS_DeleteHomeGameFile
-TTimo - delete a file from a specific game directory under fs_homepath without
-temporarily rewriting fs_gamedir. Only profiles/saves/demos and .pid files are
-allowed, matching FS_Delete policy.
-==============
-*/
-int FS_DeleteHomeGameFile(const char *gamedir, const char *filename)
-{
-	const char *ospath;
-
-	if (!filename || filename[0] == 0)
-	{
-		return 0;
-	}
-
-	if (!fs_homepath)
-	{
-		return 0;
-	}
-
-	if (!FS_AllowDeletion(filename))
-	{
-		return 0;
-	}
-
-	if (FS_CheckDirTraversal(filename))
-	{
-		return 0;
-	}
-
-	FS_CheckFilenameIsNotAllowed(filename, __func__, qfalse);
-
-	if (!gamedir || gamedir[0] == 0)
-	{
-		gamedir = fs_gamedir;
-	}
-
-	ospath = FS_BuildOSPath(fs_homepath->string, gamedir, filename);
-	if (remove(ospath) != -1)
-	{
-		return 1;
-	}
-
-	return 0;
-}
-
-
 /*
 =================
 FS_Read

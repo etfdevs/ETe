@@ -72,11 +72,11 @@ static fileHandle_t logfile = FS_INVALID_HANDLE;
 static fileHandle_t com_journalFile = FS_INVALID_HANDLE ; // events are written here
 fileHandle_t com_journalDataFile = FS_INVALID_HANDLE; // config files are written here
 
-cvar_t	*com_crashed = NULL;        // ydnar: set in case of a crash, kept for legacy mod/UI compatibility
+cvar_t	*com_crashed = NULL;        // legacy compatibility cvar; automatic crash handling has been removed
 //bani - explicit NULL to make win32 teh happy
 
-cvar_t	*com_ignorecrash = NULL;    // bani - let experienced users ignore crashes, explicit NULL to make win32 teh happy
-cvar_t	*com_pid;       // bani - process id
+cvar_t	*com_ignorecrash = NULL;    // legacy compatibility cvar; automatic crash handling has been removed
+cvar_t	*com_pid;       // bani - process id, used by legacy mod UIs
 
 cvar_t	*com_viewlog;
 cvar_t	*com_speeds;
@@ -3343,11 +3343,6 @@ static void Com_Crash_f( void ) {
 #endif
 
 
-extern char fs_gamedir[MAX_OSPATH];
-
-static char com_profilePidGamedir[MAX_OSPATH];
-static char com_profilePidPath[MAX_OSPATH];
-
 static qboolean Com_ValidProfileName( const char *profile ) {
 	if ( !profile || !profile[0] ) {
 		return qfalse;
@@ -3359,21 +3354,14 @@ static qboolean Com_ValidProfileName( const char *profile ) {
 	return qtrue;
 }
 
-static void Com_DeleteTrackedProfile( void ) {
-	if ( com_profilePidGamedir[0] && com_profilePidPath[0] ) {
-		if ( FS_DeleteHomeGameFile( com_profilePidGamedir, com_profilePidPath ) ) {
-			Com_DPrintf( "Com_TrackProfile: deleted old pid file [%s/%s]\n", com_profilePidGamedir, com_profilePidPath );
-		}
-	}
-	com_profilePidGamedir[0] = '\0';
-	com_profilePidPath[0] = '\0';
-}
+static void Com_DeleteProfilePid( const char *profile ) {
+	char	path[MAX_QPATH];
 
-static void Com_DeleteCurrentProfilePid( const char *profile ) {
-	if ( !profile || !Com_ValidProfileName( profile ) ) {
+	if ( !FS_Initialized() || !Com_ValidProfileName( profile ) ) {
 		return;
 	}
-	FS_DeleteHomeGameFile( fs_gamedir, va( "profiles/%s/profile.pid", profile ) );
+	Com_sprintf( path, sizeof( path ), "profiles/%s/profile.pid", profile );
+	FS_Delete( path );
 }
 
 
@@ -3428,18 +3416,12 @@ void Com_ExecuteCfg(qboolean safeMode)
 			}
 
 			if ( cl_profileStr[0] ) {
-				// bani - check existing pid file and make sure it's ok
-				if ( !Com_CheckProfile( va( "profiles/%s/profile.pid", cl_profileStr ) ) ) {
-#ifndef _DEBUG
-					Com_Printf( "^3WARNING: profile.pid found for profile '%s' - previous session may not have exited cleanly\n", cl_profileStr );
-					// ydnar: set crashed state
-					Cvar_Set( "com_crashed", "1" );
-#endif
-				}
+				char	profilePid[MAX_QPATH];
 
-				// bani - write a new one
-				if ( !Com_WriteProfile( va( "profiles/%s/profile.pid", cl_profileStr ) ) ) {
-					Com_Printf( "^3WARNING: couldn't write profiles/%s/profile.pid\n", cl_profileStr );
+				// bani - legacy profile.pid marker used by mod UIs
+				Com_sprintf( profilePid, sizeof( profilePid ), "profiles/%s/profile.pid", cl_profileStr );
+				if ( !Com_WriteProfile( profilePid ) ) {
+					Com_Printf( "^3WARNING: couldn't write %s\n", profilePid );
 				}
 
 				// exec the config
@@ -3457,9 +3439,6 @@ void Com_ExecuteCfg(qboolean safeMode)
 		Cbuf_ExecuteText(EXEC_NOW, "exec autoexec.cfg\n");
 		Cbuf_Execute();
 	}
-
-	// ydnar: reset crashed state
-	Cvar_Set( "com_crashed", "0" );
 }
 
 
@@ -3530,13 +3509,8 @@ qboolean Com_GameRestart( int checksumFeed, qboolean clientRestart )
 		Con_ResetHistory();
 
 #ifndef DEDICATED
-		{
-			const char *cl_profileStr = Cvar_VariableString( "cl_profile" );
-			// delete pid file for the active profile and any previously tracked one
-			if ( com_gameInfo.usesProfiles ) {
-				Com_DeleteCurrentProfilePid( cl_profileStr );
-			}
-			Com_DeleteTrackedProfile();
+		if ( com_gameInfo.usesProfiles ) {
+			Com_DeleteProfilePid( Cvar_VariableString( "cl_profile" ) );
 		}
 
 		Com_CheckDefaultProfile();
@@ -3614,91 +3588,19 @@ void Com_SetRecommended( void ) {
 	Cvar_Set( "com_recommended", "0" );
 }
 
-// bani - checks if profile.pid is valid
-// return qtrue if it is
-// return qfalse if it isn't(!)
-qboolean Com_CheckProfile( const char *profile_path ) {
-	fileHandle_t f = FS_INVALID_HANDLE;
-	char f_data[32] = {0};
-	int f_pid;
-	int len;
-
-	//let user override this
-	if ( com_ignorecrash->integer ) {
-		return qtrue;
-	}
-
-	len = FS_Home_FOpenFileRead( profile_path, &f );
-	if ( len < 0 ) {
-		//no profile found, we're ok
-		return qtrue;
-	}
-
-	if ( len == 0 ) {
-		// empty pid file is corrupt
-		FS_FCloseFile( f );
-		FS_DeleteHomeGameFile( fs_gamedir, profile_path );
-		return qfalse;
-	}
-
-	len = FS_Read( f_data, sizeof( f_data ) - 1, f );
-	if ( len <= 0 ) {
-		//b0rk3d!
-		FS_FCloseFile( f );
-		//try to delete corrupted pid file
-		FS_DeleteHomeGameFile( fs_gamedir, profile_path );
-		return qfalse;
-	}
-	f_data[len] = '\0';
-
-	f_pid = atoi( f_data );
-	if ( f_pid != com_pid->integer ) {
-		//pid doesn't match
-		FS_FCloseFile( f );
-		return qfalse;
-	}
-
-	//we're all ok
-	FS_FCloseFile( f );
-	return qtrue;
-}
-
-//bani - track profile changes, delete old profile.pid if we change fs_game(dir) or profile
-void Com_TrackProfile( const char *profile_path ) {
-	if ( com_profilePidPath[0] && com_profilePidGamedir[0]
-		&& ( strcmp( com_profilePidGamedir, fs_gamedir ) != 0
-			|| strcmp( com_profilePidPath, profile_path ) != 0 ) ) {
-		if ( FS_DeleteHomeGameFile( com_profilePidGamedir, com_profilePidPath ) ) {
-			Com_DPrintf( "Com_TrackProfile: deleted old pid file [%s/%s]\n", com_profilePidGamedir, com_profilePidPath );
-		}
-	}
-
-	Q_strncpyz( com_profilePidGamedir, fs_gamedir, sizeof( com_profilePidGamedir ) );
-	Q_strncpyz( com_profilePidPath, profile_path, sizeof( com_profilePidPath ) );
-}
-
 // bani - writes pid to profile
 // returns qtrue if successful
 // returns qfalse if not(!!)
 qboolean Com_WriteProfile( const char *profile_path ) {
-	fileHandle_t f;
+	fileHandle_t f = FS_FOpenFileWrite( profile_path );
 
-	if ( FS_FileExists( profile_path ) ) {
-		FS_Delete( profile_path );
-	}
-
-	f = FS_FOpenFileWrite( profile_path );
 	if ( f == FS_INVALID_HANDLE ) {
 		Com_Printf( "Com_WriteProfile: Can't write %s.\n", profile_path );
 		return qfalse;
 	}
 
 	FS_Printf( f, "%d", com_pid->integer );
-
 	FS_FCloseFile( f );
-
-	//track profile changes
-	Com_TrackProfile( profile_path );
 
 	return qtrue;
 }
@@ -4340,11 +4242,11 @@ void Com_Init( char *commandLine ) {
 	Com_StartupVariable( "com_ignorecrash" );
 	com_ignorecrash = Cvar_Get( "com_ignorecrash", "0", 0 );
 	Cvar_CheckRange( com_ignorecrash, "0", "1", CV_INTEGER );
-	Cvar_SetDescription( com_ignorecrash, "Ignore crashed state of a previous session" );
+	Cvar_SetDescription( com_ignorecrash, "Legacy compatibility setting; crash recovery is handled manually with +safe" );
 
 	// ydnar: init crashed variable as early as possible
 	com_crashed = Cvar_Get( "com_crashed", "0", CVAR_TEMP );
-	Cvar_SetDescription( com_crashed, "Status to indicate whether a previous session crashed" );
+	Cvar_SetDescription( com_crashed, "Legacy compatibility status cvar; automatic crash handling has been removed" );
 
 	Com_StartupVariable( "journal" );
 	com_journal = Cvar_Get( "journal", "0", CVAR_INIT | CVAR_PROTECTED );
@@ -5092,11 +4994,8 @@ static void Com_Shutdown( qboolean badProfile ) {
 	const char *cl_profileStr = Cvar_VariableString( "cl_profile" );
 
 	// delete pid file
-	if ( !badProfile ) {
-		if ( com_gameInfo.usesProfiles ) {
-			Com_DeleteCurrentProfilePid( cl_profileStr );
-		}
-		Com_DeleteTrackedProfile();
+	if ( !badProfile && com_gameInfo.usesProfiles ) {
+		Com_DeleteProfilePid( cl_profileStr );
 	}
 
 #ifndef DEDICATED

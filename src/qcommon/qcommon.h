@@ -855,7 +855,6 @@ qboolean FS_FileIsInPAK( const char *filename, int *pChecksum, char *pakName );
 // returns qtrue if a file is in the PAK file, otherwise qfalse
 
 int     FS_Delete( const char *filename );    // only works inside the 'save' directory (for deleting savegames/images)
-int     FS_DeleteHomeGameFile( const char *gamedir, const char *filename );
 
 int		FS_PakIndexForHandle( fileHandle_t f );
 
@@ -1195,9 +1194,6 @@ static ID_INLINE unsigned int log2pad( unsigned int v, int roundup )
 
 
 
-//bani - profile functions
-void Com_TrackProfile( const char *profile_path );
-qboolean Com_CheckProfile( const char *profile_path );
 qboolean Com_WriteProfile( const char *profile_path );
 #ifndef DEDICATED
 void Com_CheckDefaultProfile( void );
