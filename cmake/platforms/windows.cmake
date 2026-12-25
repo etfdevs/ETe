@@ -90,8 +90,7 @@ set_source_files_properties(${SOURCE_DIR}/win32/win_resource.rc
 set_property(SOURCE ${SOURCE_DIR}/win32/win_resource.rc APPEND PROPERTY COMPILE_DEFINITIONS
     ETE_VERSION_MAJOR=${VERSION_MAJOR}
     ETE_VERSION_MINOR=${VERSION_MINOR}
-    ETE_VERSION_PATCH=${VERSION_PATCH}
-    "ETE_VERSION_STRING=\"${PROJECT_VERSION}\"")
+    ETE_VERSION_PATCH=${VERSION_PATCH})
 
 if(MSVC)
     # We have our own manifest, disable auto creation

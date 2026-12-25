@@ -68,6 +68,8 @@ IDI_ICON1               ICON    DISCARDABLE     "wolfet.ico"
 // Version
 //
 
+#include "ete_version.h"
+
 #ifndef ETE_VERSION_MAJOR
 #define ETE_VERSION_MAJOR 1
 #define ETE_VERSION_MINOR 0
