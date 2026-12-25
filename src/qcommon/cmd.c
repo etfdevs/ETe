@@ -425,12 +425,6 @@ static void Cmd_Exec_f( void ) {
 
 	Cbuf_InsertText( f.c );
 
-#ifdef DELAY_WRITECONFIG
-	if ( strstr( filename, Q3CONFIG_CFG ) ) {
-		Com_WriteConfiguration(); // to avoid loading outdated values
-	}
-#endif
-
 	FS_FreeFile( f.v );
 }
 
