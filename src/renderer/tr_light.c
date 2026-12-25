@@ -334,7 +334,7 @@ static qboolean R_AddPmlightShadowDir( vec3_t shadowLightDir, const dlight_t *dl
 	vec3_t	dir, lightColor;
 	float	d, power, radius;
 
-	if ( dl->shader ) {
+	if ( dl->shader || ( dl->flags & REF_JUNIOR_DLIGHT ) ) {
 		return qfalse;
 	}
 
@@ -487,11 +487,14 @@ void R_SetupEntityLighting( const trRefdef_t *refdef, trRefEntity_t *ent, qboole
 				continue;
 			}
 
-			if ( pmlightBsp ) {
-				continue;
-			}
-			if ( pmlightModel && !( dl->flags & REF_DIRECTED_DLIGHT ) ) {
-				continue; // ball/linear are applied per-pixel on mode 2 models
+			// junior lights are entity-lighting only in all modes
+			if ( !( dl->flags & REF_JUNIOR_DLIGHT ) ) {
+				if ( pmlightBsp ) {
+					continue;
+				}
+				if ( pmlightModel && !( dl->flags & REF_DIRECTED_DLIGHT ) ) {
+					continue; // ball/linear are applied per-pixel on mode 2 models
+				}
 			}
 
 			// directional dlight, origin is a directional normal

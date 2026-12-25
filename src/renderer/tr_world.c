@@ -123,13 +123,13 @@ qboolean R_LightCullBounds( const dlight_t* dl, const vec3_t mins, const vec3_t 
 {
 	float radius;
 
-	// directional lights affect every surface regardless of position
-	if ( dl->flags & REF_DIRECTED_DLIGHT )
-		return qfalse;
-
 	// junior lights only contribute to the entity light grid, never to surfaces
 	if ( dl->flags & REF_JUNIOR_DLIGHT )
 		return qtrue;
+
+	// directional lights affect every surface regardless of position
+	if ( dl->flags & REF_DIRECTED_DLIGHT )
+		return qfalse;
 
 	radius = R_GetDlightRadius( dl );
 
