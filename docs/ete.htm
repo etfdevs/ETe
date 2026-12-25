@@ -44,9 +44,11 @@ It also contains some changes imported from ET:Legacy engine upstream for poster
 </li>
 <li><b><a href="#r_bloom">\r_bloom</a></b> <font color=silver><b>0</b>|1|2</font> - high-quality light bloom postprocessing effect</li>
 <li><b>\r_dlightMode</b> <font color=silver>0|<b>1</b>|2</font> - dynamic light mode</li>
-&nbsp;&nbsp; 0 - VET 'fake' dynamic lights<br>
-&nbsp;&nbsp; 1 - new high-quality per-pixel dynamic lights, slightly faster than VET's on modern hardware<br>
-&nbsp;&nbsp; 2 - same as 1 but applies to all MD3/MDC/MDM/MDX/IQM models too<br>
+&nbsp;&nbsp; 0 - vanilla ET dynamic lights<br>
+&nbsp;&nbsp; 1 - per-pixel pmlight ball/linear lights on world and brush models; models use entity lighting<br>
+&nbsp;&nbsp; 2 - same as 1, plus per-pixel pmlight ball/linear lights on MD3/MDC/MDM/MDS/IQM/CMesh models<br>
+&nbsp;&nbsp; directed lights keep vanilla-style lighting in all modes: BSP geometry uses the directed ARB path, non-BSP models use entity lighting<br>
+<li><b>\r_dlightMaxIntensity</b> <font color=silver><b>1.25</b>|0..8</font> - maximum intensity for per-pixel dynamic lights; values above it no longer brighten the light, which suppresses overbright flicker from mods that animate intensity, 0 = unlimited</li>
 <li><b>\r_modeFullscreen</b> - dedicated mode string for fullscreen mode, set to -2 to use desktop resolution, set empty to use <b>\r_mode</b> in all cases</li>
 <li><b>\r_nomip</b> <font color=silver><b>0</b>|1</font>- apply picmip only on worldspawn textures</li>
 <li><b>\r_neatsky</b> <font color=silver><b>0</b>|1</font> - nopicmip for skyboxes</li>
@@ -225,6 +227,9 @@ Requires <b><a href="#r_fbo">\r_fbo 1</a></b>, available operation modes via <b>
 <li>0 - (r|g|b) >= threshold</li>
 <li>1 - (r+g+b)/3 >= threshold</li>
 <li>2 - luma(r,g,b) >= threshold</li>
+<li>3 - subtractive, per-channel: max(rgb-threshold, 0), normalized</li>
+<li>4 - soft knee, scaled by ((r+g+b)/3-threshold)/(1-threshold)</li>
+<li>5 - soft knee, scaled by (luma(r,g,b)-threshold)/(1-threshold)</li>
 </ul>
 <b>\r_bloom_modulate</b> - modulate extracted color:<br>
 <ul>
@@ -234,6 +239,11 @@ Requires <b><a href="#r_fbo">\r_fbo 1</a></b>, available operation modes via <b>
 </ul>
 <b>\r_bloom_intensity</b> - final bloom blend factor, default is 0.5<br>
 <br>
+<b>\r_bloom_saturation</b> - saturation of extracted bloom color, default is 1<br>
+<ul>
+<li>1 - preserve source color</li>
+<li>0 - fully desaturated (neutral glow)</li>
+</ul>
 <b>\r_bloom_passes</b> - count of downsampled passes (framebuffers) to blend on final bloom image, default is 5<br>
 <br>
 <b>\r_bloom_blend_base</b> - 0-based, topmost downsampled framebuffer to use for final image, high values can be used for stronger haze effect, results in overall weaker intensity<br>

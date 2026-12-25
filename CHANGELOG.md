@@ -3,7 +3,7 @@
 All notable user-facing changes to ETe are documented in this file.
 
 This is an initial draft for the next release. Entries are grouped by user
-impact; renderer fog/dlight, decal, Vulkan and experimental OpenAL work are
+impact; renderer fog, decal, Vulkan and experimental OpenAL work are
 intentionally omitted while that work is still in progress.
 
 ## Unreleased
@@ -25,6 +25,9 @@ intentionally omitted while that work is still in progress.
   selection (`cl_downloadProtocol`) and fallback to legacy UDP downloads and
   `sv_wwwDownload` redirects.
 - `BUILD_PARSER_TESTS` option and parser/lexer regression tests.
+- `r_dlightMaxIntensity` cvar to cap non-directed per-pixel dynamic light
+  intensity and suppress overbright flicker from mods that animate intensity;
+  `0` disables the cap.
 
 ### Changed
 
@@ -52,6 +55,17 @@ intentionally omitted while that work is still in progress.
   and generates version resources for Windows/macOS and `ete_version.json`.
 - Discord Rich Presence integration now supports bundled, system or
   dynamically loaded `discord-rpc` libraries and cleans up its runtime state.
+- OpenGL `r_dlightMode` behavior is now consistent: directed lights keep
+  vanilla-style lighting in all modes (BSP world/brush models use the
+  multiplicative directed ARB path, non-BSP models use entity lighting). Mode 1
+  applies per-pixel pmlight ball/linear lights to world and brush models with
+  models on entity lighting, while mode 2 adds per-pixel pmlight ball/linear
+  lights on MD3/MDC/MDM/MDS/IQM/CMesh models. Junior lights
+  (`REF_JUNIOR_DLIGHT`) remain entity-lighting only.
+- Dynamic light scaling (`r_dlightScale`, `r_dlightIntensity`,
+  `r_dlightMaxIntensity`) is applied while collecting pmlight draws instead of
+  mutating submitted scene lights, preserving original values for entity
+  lighting and directed-light flicker amplitude.
 
 ### Fixed
 
@@ -64,3 +78,7 @@ intentionally omitted while that work is still in progress.
   leftovers in client/server lifecycle paths.
 - Fixed missing or stale WAV/demo/cinematic state across disconnects and
   shutdown.
+- Fixed OpenGL dynamic lighting for directed-light orientation and brightness,
+  `r_dlightMode 0` normals on BSP surfaces, pmlight brush and game model
+  coverage, model lighting-stage fallback for shaders without a lightmap stage,
+  and `cg_shadows 2` shadow direction with directed, linear and pmlight lights.

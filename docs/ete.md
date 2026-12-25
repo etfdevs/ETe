@@ -4,7 +4,7 @@ This client aims to be fully compatible with original etmain and (most) other va
 
 **Do not recommend using with ET:Legacy mod, as it implements new features that are not yet present.**
 
-It is based on ioquake3-r1160 (latest non-SDL revision) with upstream patches and many custom improvements. It also contains some changes imported from etlegacy upstream for posterity and compatibility as well as additional fixes.
+It is based on ioquake3-r1160 (latest non-SDL revision) with upstream patches and many custom improvements. It also contains some changes imported from ET:Legacy upstream for posterity and compatibility as well as additional fixes.
   
 **Common changes/additions:**
 
@@ -42,9 +42,11 @@ It is based on ioquake3-r1160 (latest non-SDL revision) with upstream patches an
        1 - 16 bit, enhanced blending precision, no color banding, might decrease performance on AMD/Intel GPUs  
     *   **[\\r\_bloom](#r_bloom)** **0**|1|2 - high-quality light bloom postprocessing effect
 *   **\\r\_dlightMode** 0|**1**|2 - dynamic light mode
-   0 - VET 'fake' dynamic lights  
-   1 - new high-quality per-pixel dynamic lights, slightly faster than VET's on modern hardware  
-   2 - same as 1 but applies to all MD3/MDC/MDM/MDX/IQM models too  
+   0 - vanilla ET dynamic lights  
+   1 - per-pixel pmlight ball/linear lights on world and brush models; models use entity lighting  
+   2 - same as 1, plus per-pixel pmlight ball/linear lights on MD3/MDC/MDM/MDS/IQM/CMesh models  
+   directed lights keep vanilla-style lighting in all modes: BSP geometry uses the directed ARB path, non-BSP models use entity lighting  
+*   **\\r\_dlightMaxIntensity** **1.25**|0..8 - maximum intensity for per-pixel dynamic lights; values above it no longer brighten the light, which suppresses overbright flicker from mods that animate intensity, 0 = unlimited
 *   **\\r\_modeFullscreen** - dedicated mode string for fullscreen mode, set to -2 to use desktop resolution, set empty to use **\\r\_mode** in all cases
 *   **\\r\_nomip** **0**|1\- apply picmip only on worldspawn textures
 *   **\\r\_neatsky** **0**|1 - nopicmip for skyboxes
@@ -224,6 +226,9 @@ Requires **[\\r\_fbo 1](#r_fbo)**, available operation modes via **\\r\_bloom** 
 *   0 - (r|g|b) >= threshold
 *   1 - (r+g+b)/3 >= threshold
 *   2 - luma(r,g,b) >= threshold
+*   3 - subtractive, per-channel: max(rgb-threshold, 0), normalized
+*   4 - soft knee, scaled by ((r+g+b)/3-threshold)/(1-threshold)
+*   5 - soft knee, scaled by (luma(r,g,b)-threshold)/(1-threshold)
 
 **\\r\_bloom\_modulate** - modulate extracted color:  
 
@@ -232,6 +237,11 @@ Requires **[\\r\_fbo 1](#r_fbo)**, available operation modes via **\\r\_bloom** 
 *   2 - by intensity (color=color\*luma(color))
 
 **\\r\_bloom\_intensity** - final bloom blend factor, default is 0.5  
+**\\r\_bloom\_saturation** - saturation of extracted bloom color, default is 1  
+
+*   1 - preserve source color
+*   0 - fully desaturated (neutral glow)
+
   
 **\\r\_bloom\_passes** - count of downsampled passes (framebuffers) to blend on final bloom image, default is 5  
   
