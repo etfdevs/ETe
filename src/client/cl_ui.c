@@ -1415,21 +1415,9 @@ void CL_InitUI( void ) {
 
 	uivm = VM_Create( VM_UI, CL_UISystemCalls, UI_DllSyscall, VMI_NATIVE );
 	if ( !uivm ) {
-		/*if ( cl_connectedToPureServer && CL_GameSwitch() ) {
-			// server-side modification may require and reference only single custom ui.qvm
-			// so allow referencing everything until we download all files
-			// new gamestate will be requested after downloads complete
-			// which will correct filesystem permissions
-			fs_reordered = qfalse;
-			FS_ClearPureServerPaks();
-			//FS_PureServerSetLoadedPaks( "", "" );
-			uivm = VM_Create( VM_UI, CL_UISystemCalls, UI_DllSyscall, VMI_NATIVE );
-			if ( !uivm ) {
-				Com_Error( ERR_FATAL, "VM_Create on UI failed\n\nMake sure " S_COLOR_GREEN "%s" S_COLOR_NULL " exists in the mod folder (%s)\nIf it does not, the mod may be incompatible with your system or a file extraction error has occured!", SYS_DLLNAME_UI, FS_GetCurrentGameDir() );
-			}
-		} else {*/
-			Com_Error( ERR_FATAL, "VM_Create on UI failed\n\nMake sure " S_COLOR_GREEN "%s" S_COLOR_NULL " exists in the mod folder (%s)\nIf it does not, the mod may be incompatible with your system or a file extraction error has occured!", SYS_DLLNAME_UI, FS_GetCurrentGameDir() );
-		//}
+		cls.uiStarted = qfalse;
+		Com_Error( ERR_FATAL, "VM_Create on UI failed\n\nMake sure " S_COLOR_GREEN "%s" S_COLOR_NULL " exists in the mod folder (%s)\nIf it does not, the mod may be incompatible with your system or a file extraction error has occured!", SYS_DLLNAME_UI, FS_GetCurrentGameDir() );
+		return;
 	}
 
 	// sanity check
@@ -1438,17 +1426,17 @@ void CL_InitUI( void ) {
 		// Free uivm now, so UI_SHUTDOWN doesn't get called later.
 		VM_Free( uivm );
 		uivm = NULL;
+		cls.uiStarted = qfalse;
 
 		Com_Error( ERR_FATAL, "User Interface is version %d, expected %d", v, UI_API_VERSION );
-		cls.uiStarted = qfalse;
+		return;
 	}
-	else {
-		// init for this gamestate
-		if ( currentGameMod == GAMEMOD_LEGACY || currentGameMod == GAMEMOD_ETJUMP )
-			VM_Call( uivm, UI_INIT, ( cls.state >= CA_AUTHORIZING && cls.state < CA_ACTIVE ), qtrue, com_legacyVersion->integer );
-		else
-			VM_Call( uivm, UI_INIT, ( cls.state >= CA_AUTHORIZING && cls.state < CA_ACTIVE ) );
-	}
+
+	// init for this gamestate
+	if ( currentGameMod == GAMEMOD_LEGACY || currentGameMod == GAMEMOD_ETJUMP )
+		VM_Call( uivm, UI_INIT, ( cls.state >= CA_AUTHORIZING && cls.state < CA_ACTIVE ), qtrue, com_legacyVersion->integer );
+	else
+		VM_Call( uivm, UI_INIT, ( cls.state >= CA_AUTHORIZING && cls.state < CA_ACTIVE ) );
 }
 
 
