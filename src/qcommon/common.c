@@ -162,8 +162,6 @@ qboolean	gw_minimized = qfalse; // this will be always true for dedicated server
 qboolean	gw_active = qtrue;
 #endif
 
-static netadr_t logAddress;
-
 int currentGameMod = GAMEMOD_UNKNOWN;
 
 static char com_errorMessage[ MAXPRINTMSG ];
