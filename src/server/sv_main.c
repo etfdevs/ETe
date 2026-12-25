@@ -28,6 +28,7 @@ If you have questions concerning this license or the applicable additional terms
 
 
 #include "server.h"
+#include "ete_version.h"
 
 serverStatic_t svs;                 // persistant server info
 server_t sv;                        // local server
@@ -1017,7 +1018,7 @@ static void SVC_Info( const netadr_t *from ) {
 	// echo back the parameter to status. so servers can use it as a challenge
 	// to prevent timed spoofed reply packets that add ghost servers
 	Info_SetValueForKey( infostring, "challenge", Cmd_Argv(1) );
-	Info_SetValueForKey( infostring, "version", va( "%s %s %s", Q3_VERSION, PLATFORM_STRING, __DATE__ ) );
+	Info_SetValueForKey( infostring, "version", va( "%s %s %s", Q3_VERSION, PLATFORM_STRING, ETE_BUILD_DATE ) );
 	Info_SetValueForKey( infostring, "protocol", va( "%i", com_protocol->integer ) );
 	Info_SetValueForKey( infostring, "hostname", sv_hostname->string );
 	Info_SetValueForKey( infostring, "serverload", va( "%i", svs.serverLoad ) );

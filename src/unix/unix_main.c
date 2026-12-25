@@ -27,6 +27,7 @@ If you have questions concerning this license or the applicable additional terms
 */
 #include "../qcommon/q_shared.h"
 #include "../qcommon/qcommon.h"
+#include "ete_version.h"
 #include "linux_local.h"
 #include <unistd.h>
 #include <signal.h>
@@ -1081,7 +1082,7 @@ void Sys_ConfigureFPU(void) // bk001213 - divide by zero
 
 void Sys_PrintBinVersion(const char *name)
 {
-	const char *date = __DATE__;
+	const char *date = ETE_BUILD_DATE;
 	const char *time = __TIME__;
 	const char *sep = "==============================================================";
 

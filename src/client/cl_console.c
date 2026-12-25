@@ -29,6 +29,7 @@ If you have questions concerning this license or the applicable additional terms
 // cl_console.c
 
 #include "client.h"
+#include "ete_version.h"
 
 #define DEFAULT_CONSOLE_WIDTH   78
 #define MAX_CONSOLE_WIDTH 120
@@ -761,7 +762,8 @@ static void Con_DrawNotify( void )
 	}
 }
 
-#define CONSOLE_BUILD_STRING "Build Date: " __DATE__
+#define CONSOLE_VERSION_STRING "ETe " ETE_RELEASE_VERSION " (" ETE_BRAND_VERSION ")"
+#define CONSOLE_BUILD_STRING "Build Date: " ETE_BUILD_DATE
 
 
 /*
@@ -863,8 +865,8 @@ static void Con_DrawSolidConsole( float frac ) {
 	// draw the version number
 	re.SetColor( g_color_table[ ColorIndex( CONSOLE_COLOR ) ] );
 
-	SCR_DrawSmallString( cls.glconfig.vidWidth - ( ARRAY_LEN( ETe_VERSION ) ) * smallchar_width,
-		lines - smallchar_height, ETe_VERSION, ARRAY_LEN( ETe_VERSION ) - 1 );
+	SCR_DrawSmallString( cls.glconfig.vidWidth - ( ARRAY_LEN( CONSOLE_VERSION_STRING ) ) * smallchar_width,
+		lines - smallchar_height, CONSOLE_VERSION_STRING, ARRAY_LEN( CONSOLE_VERSION_STRING ) - 1 );
 
 	SCR_DrawSmallString( cls.glconfig.vidWidth - ( ARRAY_LEN( CONSOLE_BUILD_STRING ) ) * smallchar_width,
 		lines - (smallchar_height*2), CONSOLE_BUILD_STRING, ARRAY_LEN( CONSOLE_BUILD_STRING ) - 1 );

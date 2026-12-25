@@ -32,13 +32,10 @@ If you have questions concerning this license or the applicable additional terms
 // q_shared.h -- included first by ALL program modules.
 // A user mod should never modify this file
 
-#define Q3_VERSION      "ET 2.60e"
+#define ETE_BRAND_VERSION "ET 2.60e"
+#define Q3_VERSION        ETE_BRAND_VERSION
+#define ETe_VERSION       ETE_BRAND_VERSION
 
-#define ETe_VERSION		"ET 2.60e"
-
-#ifndef GIT_VERSION
-#define GIT_VERSION Q3_VERSION
-#endif
 #define CLIENT_WINDOW_TITLE   "Enemy Territory"
 #define CLIENT_WINDOW_CLASS   CLIENT_WINDOW_TITLE
 #ifdef _WIN32

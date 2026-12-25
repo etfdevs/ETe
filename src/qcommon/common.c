@@ -29,6 +29,7 @@ If you have questions concerning this license or the applicable additional terms
 
 #include "q_shared.h"
 #include "qcommon.h"
+#include "ete_version.h"
 #include <setjmp.h>
 #ifndef _WIN32
 #include <netinet/in.h>
@@ -4137,13 +4138,15 @@ Com_Init
 void Com_Init( char *commandLine ) {
 	const char *s;
 	int	qport;
+	cvar_t	*ete_version;
+	cvar_t	*ete_build;
 	// TTimo gcc warning: variable `safeMode' might be clobbered by `longjmp' or `vfork'
 	volatile qboolean safeMode = qtrue;
 
 	// get the initial time base
 	Sys_Milliseconds();
 
-	Com_Printf( "%s %s %s\n", Q3_VERSION, PLATFORM_STRING, __DATE__ ); // GIT/SVN_VERSION?
+	Com_Printf( "%s %s %s\n", Q3_VERSION, PLATFORM_STRING, ETE_BUILD_DATE ); // GIT/SVN_VERSION?
 
 	if ( Q_setjmp( abortframe ) ) {
 		Sys_Error ("Error during initialization");
@@ -4373,9 +4376,14 @@ void Com_Init( char *commandLine ) {
 
 	Cmd_RegisterArray( com_cmds, MODULE_COMMON );
 
-	s = va( "%s %s %s", Q3_VERSION, PLATFORM_STRING, __DATE__ );
+	s = va( "%s %s %s", Q3_VERSION, PLATFORM_STRING, ETE_BUILD_DATE );
 	com_version = Cvar_Get( "version", s, CVAR_PROTECTED | CVAR_ROM | CVAR_SERVERINFO );
 	Cvar_SetDescription( com_version, "Contains the version of the game engine" );
+
+	ete_version = Cvar_Get( "ete_version", ETE_RELEASE_VERSION, CVAR_PROTECTED | CVAR_ROM | CVAR_NORESTART );
+	Cvar_SetDescription( ete_version, "ETe release version" );
+	ete_build = Cvar_Get( "ete_build", ETE_BUILD_ID, CVAR_PROTECTED | CVAR_ROM | CVAR_NORESTART );
+	Cvar_SetDescription( ete_build, "ETe build identifier" );
 
 	// this cvar is the single entry point of the entire extension system
 	Cvar_Get( "//trap_GetValue", va( "%i", COM_TRAP_GETVALUE ), CVAR_PROTECTED | CVAR_ROM | CVAR_NOTABCOMPLETE );

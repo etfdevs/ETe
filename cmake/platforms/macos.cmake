@@ -35,6 +35,9 @@ if(XCODE)
 	    "${CMAKE_FILES_DIR}/utils/source_group.cmake"
 	    "${CMAKE_FILES_DIR}/client.cmake"
 	    "${CMAKE_FILES_DIR}/identity.cmake"
+	    "${CMAKE_FILES_DIR}/VersionDescription.cmake"
+	    "${CMAKE_FILES_DIR}/ete_version.json.in"
+	    "${CMAKE_FILES_DIR}/ete_version.h.in"
 	    "${CMAKE_FILES_DIR}/renderer_common.cmake"
 	    "${CMAKE_FILES_DIR}/renderer_opengl.cmake"
 	    "${CMAKE_FILES_DIR}/renderer_vulkan.cmake"
@@ -74,8 +77,8 @@ function(finish_macos_app)
     set(MACOS_APP_EXECUTABLE_NAME ${CLIENT_BINARY})
     set(MACOS_APP_GUI_IDENTIFIER ${MACOS_BUNDLE_ID})
     set(MACOS_APP_ICON_FILE ${MACOS_ICON_FILE})
-    set(MACOS_APP_SHORT_VERSION_STRING ${PRODUCT_VERSION})
-    set(MACOS_APP_BUNDLE_VERSION ${PRODUCT_VERSION})
+    set(MACOS_APP_SHORT_VERSION_STRING ${PROJECT_VERSION})
+    set(MACOS_APP_BUNDLE_VERSION ${PROJECT_VERSION})
     set(MACOS_APP_DEPLOYMENT_TARGET ${CMAKE_OSX_DEPLOYMENT_TARGET})
     set(MACOS_APP_COPYRIGHT ${COPYRIGHT})
 

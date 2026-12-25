@@ -29,11 +29,32 @@ If you have questions concerning this license or the applicable additional terms
 
 #ifdef USE_DISCORD
 
-//#include "../qcommon/q_shared.h"
-//#include "../qcommon/qcommon.h"
 #include "client.h"
-#include "discord_rpc.h"
-#include "discord_register.h"
+#include "cl_discord.h"
+
+// The engine-side part of bg_public.h defines pmtype_t but not the pmove
+// flags, which normally only the game modules need. Keep the protocol value
+// local so the client can detect follow-mode spectators.
+#ifndef PMF_FOLLOW
+#define PMF_FOLLOW 4096
+#endif
+
+static void *discordlib = NULL;
+
+static void (*discordRegister)(const char* applicationId, const char* command);
+static void (*discordRegisterSteamGame)(const char* applicationId, const char* steamId);
+
+static void (*discordInitialize)(const char* applicationId,
+                                       DiscordEventHandlers* handlers,
+                                       int autoRegister,
+                                       const char* optionalSteamId);
+
+static void (*discordShutdown)(void);
+static void (*discordRunCallbacks)(void);
+static void (*discordUpdatePresence)(const DiscordRichPresence* presence);
+static void (*discordClearPresence)(void);
+static void (*discordRespond)(const char* userid, /* DISCORD_REPLY_ */ int reply);
+static void (*discordUpdateHandlers)(DiscordEventHandlers* handlers);
 
 // This is the discord appid for Enemy Territory (ETe)
 static const char* discord_appid = "556373888875888640";
@@ -312,13 +333,95 @@ static void Discord_JoinRequest(const DiscordUser* request)
 	);
 
 	if (response != -1) {
-		Discord_Respond(request->userId, response);
+		discordRespond(request->userId, response);
 	}
+}
+
+#ifdef USE_DISCORD_DLOPEN
+static void *GPA(const char *str)
+{
+	void *rv;
+
+	rv = Sys_LoadFunction(discordlib, str);
+	if(!rv)
+	{
+		Com_Printf("Can't load symbol %s\n", str);
+		cls.discordEnabled = qfalse;
+		return NULL;
+	}
+	else
+	{
+		Com_DPrintf("Loaded symbol %s (0x%p)\n", str, rv);
+		return rv;
+	}
+}
+#endif
+
+static qboolean Discord_Load(void) {
+	if (discordlib) {
+		return qtrue;
+	}
+
+#ifdef USE_DISCORD_DLOPEN
+	Com_Printf("Loading \"%s\"...", DEFAULT_DISCORD_LIB);
+	if( (discordlib = Sys_LoadLibrary(DEFAULT_DISCORD_LIB)) == 0 )
+	{
+#ifndef _WIN32
+		char fn[1024];
+		Q_strncpyz( fn, Sys_Pwd(), sizeof( fn ) );
+		strncat( fn, "/", sizeof( fn ) - strlen( fn ) - 1 );
+		strncat( fn, DEFAULT_DISCORD_LIB, sizeof( fn ) - strlen( fn ) - 1 );
+		if((discordlib = Sys_LoadLibrary(fn)) == 0)
+		{
+			return qfalse;
+		}
+#else
+		return qfalse;
+#endif
+	}
+	cls.discordEnabled = qtrue;
+
+	discordRegister = GPA("Discord_Register");
+	discordRegisterSteamGame = GPA("Discord_RegisterSteamGame");
+	discordInitialize = GPA("Discord_Initialize");
+	discordShutdown = GPA("Discord_Shutdown");
+	discordRunCallbacks = GPA("Discord_RunCallbacks");
+	discordUpdatePresence = GPA("Discord_UpdatePresence");
+	discordClearPresence = GPA("Discord_ClearPresence");
+	discordRespond = GPA("Discord_Respond");
+	discordUpdateHandlers = GPA("Discord_UpdateHandlers");
+
+	if(!cls.discordEnabled)
+	{
+		CL_DiscordShutdown();
+		Com_Printf("FAIL One or more symbols not found\n");
+		return qfalse;
+	}
+	Com_Printf("OK\n");
+#else
+	discordRegister = Discord_Register;
+	discordRegisterSteamGame = Discord_RegisterSteamGame;
+	discordInitialize = Discord_Initialize;
+	discordShutdown = Discord_Shutdown;
+	discordRunCallbacks = Discord_RunCallbacks;
+	discordUpdatePresence = Discord_UpdatePresence;
+	discordClearPresence = Discord_ClearPresence;
+	discordRespond = Discord_Respond;
+	discordUpdateHandlers = Discord_UpdateHandlers;
+
+	cls.discordEnabled = qtrue;
+#endif
+
+	return qtrue;
 }
 
 static DiscordRichPresence discordPresence;
 static DiscordEventHandlers handlers;
 void CL_DiscordInitialize(void) {
+	if ( !Discord_Load() ) {
+		Com_Printf("WARNING: could not load Discord RPC library\n");
+		return;
+	}
 	memset(&handlers, 0, sizeof(handlers));
 	handlers.ready = Discord_OnReady;
 	handlers.errored = Discord_OnErrored;
@@ -327,10 +430,10 @@ void CL_DiscordInitialize(void) {
 	handlers.spectateGame = Discord_SpectateGame;
 	handlers.joinRequest = Discord_JoinRequest;
 
-	Discord_Initialize(discord_appid, &handlers, 1, "");
-	Discord_Register(discord_appid, NULL);
+	discordInitialize(discord_appid, &handlers, 1, "1873030");
+	discordRegister(discord_appid, NULL);
 
-	Discord_UpdateHandlers(&handlers);
+	discordUpdateHandlers(&handlers);
 
 	cl_discordRichPresenceSharePassword = Cvar_Get("cl_discordRichPresenceSharePassword", "1", CVAR_ARCHIVE_ND);
 	Cvar_SetDescription(cl_discordRichPresenceSharePassword, "If set, sends password to Discord friends who request to join your game");
@@ -342,13 +445,34 @@ void CL_DiscordInitialize(void) {
 		cl.discord.isETF = qtrue;
 	else
 		cl.discord.isETF = qfalse;
+
+	cls.discordInit = qtrue;
 }
 
 void CL_DiscordShutdown(void)
 {
-	Discord_Shutdown();
-}
+	if( cls.discordEnabled && discordShutdown ) {
+		discordShutdown();
+	}
 
+	if( discordlib ) {
+		Sys_UnloadLibrary( discordlib );
+		discordlib = NULL;
+	}
+	discordRegister = NULL;
+	discordRegisterSteamGame = NULL;
+	discordInitialize = NULL;
+	discordShutdown = NULL;
+	discordRunCallbacks = NULL;
+	discordUpdatePresence = NULL;
+	discordClearPresence = NULL;
+	discordRespond = NULL;
+	discordUpdateHandlers = NULL;
+
+	cls.discordUpdateTime = 0;
+	cls.discordInit = qfalse;
+	cls.discordEnabled = qfalse;
+}
 
 void CL_DiscordUpdatePresence(void)
 {
@@ -388,9 +512,9 @@ void CL_DiscordUpdatePresence(void)
 		//}
 		discordPresence.joinSecret = joinID; // Server-IP zum discordJoin ausf�hren - serverip for discordjoin to execute
 	}
-	Discord_UpdatePresence(&discordPresence);
+	discordUpdatePresence(&discordPresence);
 
-	Discord_RunCallbacks();
+	discordRunCallbacks();
 }
 
 #endif

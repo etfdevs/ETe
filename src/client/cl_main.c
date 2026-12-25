@@ -3406,7 +3406,6 @@ void CL_Frame( int msec, int realMsec ) {
 		if ( cls.realtime >= 5000 && !cls.discordInit )
 		{ //we just turned it on
 			CL_DiscordInitialize();
-			cls.discordInit = qtrue;
 		}
 	
 		if ( cls.realtime >= cls.discordUpdateTime && cls.discordInit)
@@ -3417,8 +3416,6 @@ void CL_Frame( int msec, int realMsec ) {
 	}
 	else if (cls.discordInit) { //we just turned it off
 		CL_DiscordShutdown();
-		cls.discordUpdateTime = 0;
-		cls.discordInit = qfalse;
 	}
 #endif
 }
@@ -4538,7 +4535,6 @@ void CL_Init( void ) {
 #ifdef USE_DISCORD
 	if (cl_discordRichPresence->integer) {
 		CL_DiscordInitialize();
-		cls.discordInit = qtrue;
 	}
 #endif
 

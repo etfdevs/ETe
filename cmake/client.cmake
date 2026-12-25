@@ -44,7 +44,9 @@ set(CLIENT_SOURCES
 )
 
 if(USE_DISCORD)
-	list(APPEND CLIENT_SOURCES "${SOURCE_DIR}/client/cl_discord.c")
+	list(APPEND CLIENT_SOURCES
+		"${SOURCE_DIR}/client/cl_discord.c"
+		"${SOURCE_DIR}/client/cl_discord.h")
 endif()
 
 if(USE_OPENAL)

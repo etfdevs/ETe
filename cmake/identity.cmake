@@ -1,5 +1,5 @@
 set(PROJECT_NAME ETe)
-set(PROJECT_VERSION "2.60e")
+set(PROJECT_BRAND_VERSION "ET 2.60e")
 
 set(SERVER_NAME "${PROJECT_NAME}.ded" CACHE STRING "Ded Server Binary Name")
 set(CLIENT_NAME "${PROJECT_NAME}" CACHE STRING "Client Binary Name")

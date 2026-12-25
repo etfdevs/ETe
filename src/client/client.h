@@ -379,6 +379,7 @@ typedef struct {
 	int			realFrametime;		// ignoring pause, so console always works
 
 #ifdef USE_DISCORD
+	qboolean	discordEnabled;
 	qboolean	discordInit;
 	int			discordUpdateTime;
 #endif

@@ -1,0 +1,10 @@
+{
+  "schema": 1,
+  "product": "@PROJECT_NAME_LOWER@",
+  "channel": "@ETE_CHANNEL@",
+  "release": "@ETE_RELEASE_VERSION@",
+  "brand": "@ETE_BRAND_VERSION@",
+  "build": "@ETE_BASE_VERSION_COMMIT_HASH_SHORT@",
+  "git": "@ETE_BASE_VERSION_COMMIT_HASH@",
+  "is_release": @ETE_BASE_VERSION_IS_RELEASE@
+}
