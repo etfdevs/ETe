@@ -1598,12 +1598,12 @@ static qboolean CL_RestoreOldGame( void )
 			// Keep the cvar consistent with the still-active filesystem.
 			Cvar_Set( "fs_game", currentGame );
 			Cvar_SetModified( "fs_game", qfalse );
+			CL_ResetOldGame();
 			return qfalse;
 		}
 	}
 
-	cl_oldGameSet = qfalse;
-	cl_lifecycle.restoreAttempted = qfalse;
+	CL_ResetOldGame();
 	return qtrue;
 }
 
