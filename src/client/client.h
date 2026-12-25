@@ -264,6 +264,12 @@ typedef struct {
 	int downloadFlags;         // misc download behaviour flags sent by the server
 	char downloadList[BIG_INFO_STRING];        // list of paks we need to download
 	qboolean	downloadRestart;	// if true, we need to do another FS_Restart because we downloaded a pak
+
+	qboolean	downloadMenuActive;
+	qboolean	downloadWaitingOnUser;
+	qboolean	downloadFinished;
+	int			downloadTime;
+
 	// www downloading
 	qboolean bWWWDl;    // we have a www download going
 	qboolean bWWWDlAborting;    // disable the CL_WWWDownload until server gets us a gamestate (used for aborts)
@@ -303,6 +309,9 @@ typedef struct {
 	int		demoCommandSequence;
 	int		demoDeltaNum;
 	int		demoMessageSequence;
+
+	dlHandle_t	httpHandle;
+	char        httpdl[128];
 
 } clientConnection_t;
 
@@ -456,6 +465,8 @@ extern	clLifecycle_t	cl_lifecycle;
 
 void CL_SetGameSwitch( qboolean active );
 void CL_StageGameSwitch( const char *game );
+void CL_RemoveDownloadTempFile( void );
+void CL_RemoveDownloadedFile( const char *filename );
 
 #ifdef USE_CURL
 
@@ -501,6 +512,10 @@ extern	cvar_t	*cl_aviPipeFormat;
 extern	cvar_t	*cl_activeAction;
 
 extern	cvar_t	*cl_allowDownload;
+extern	cvar_t	*cl_downloadName;
+extern	cvar_t	*cl_downloadPrompt;
+extern	cvar_t	*cl_downloadOverlay;
+extern	cvar_t	*cl_downloadProtocol;
 #ifdef USE_CURL
 extern	cvar_t	*cl_mapAutoDownload;
 extern	cvar_t	*cl_dlDirectory;
@@ -584,6 +599,7 @@ void CL_StopRecord_f(void);
 
 void CL_InitDownloads(void);
 void CL_NextDownload(void);
+void CL_BeginDownloadConfirm(void);
 
 void CL_GetPing( int n, char *buf, int buflen, int *pingtime );
 void CL_GetPingInfo( int n, char *buf, int buflen );
@@ -606,6 +622,8 @@ qboolean CL_CheckPaused( void );
 qboolean CL_NoDelay( void );
 
 qboolean CL_GetModeInfo( int *width, int *height, float *windowAspect, int mode, const char *modeFS, int dw, int dh, qboolean fullscreen );
+int CL_GetVideoModeCount( void );
+const char *CL_GetVideoModeDescription( int mode );
 
 
 //
@@ -678,6 +696,10 @@ void CL_ParsePlayerInfo(void);
 #endif
 
 void CL_ParseServerMessage( msg_t *msg );
+
+void CL_EndHTTPDownload(dlHandle_t handle, qboolean success, const char *err_msg);
+void CL_ProcessHTTPDownload(size_t dltotal, size_t dlnow);
+void CL_KillDownload();
 
 //====================================================================
 
@@ -802,6 +824,7 @@ void CL_InitUI( void );
 void CL_ShutdownUI( void );
 int Key_GetCatcher( void );
 void Key_SetCatcher( int catcher );
+void Key_ClearStates( void );
 void Key_VM_SetCatcher( int catcher );
 int LAN_AddFavAddr( const char *address );
 

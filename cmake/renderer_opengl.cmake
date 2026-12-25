@@ -35,6 +35,7 @@ set(RENDERER_OPENGL_SOURCES
 	"${SOURCE_DIR}/renderer/tr_shadows.c"
 	"${SOURCE_DIR}/renderer/tr_sky.c"
 	"${SOURCE_DIR}/renderer/tr_surface.c"
+	"${SOURCE_DIR}/renderer/tr_ui.c"
 	"${SOURCE_DIR}/renderer/tr_vbo.c"
 	"${SOURCE_DIR}/renderer/tr_world.c"
 )

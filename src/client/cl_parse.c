@@ -631,6 +631,55 @@ static void CL_ParseSystemInfoReferencedPaks( void ) {
 
 /*
 ==================
+CL_ParseServerInfoHTTP
+
+Read the server's HTTP download endpoint from CS_SERVERINFO. The server may
+advertise either an explicit base URL (mvhttpurl) or just the port of its
+built-in webserver (mvhttp), in which case the server's IPv4 address is used.
+==================
+*/
+static void CL_ParseServerInfoHTTP( void ) {
+	const char *serverInfo = cl.gameState.stringData + cl.gameState.stringOffsets[ CS_SERVERINFO ];
+	const char *val;
+	char newHttpdl[sizeof( clc.httpdl )];
+	char host[NET_ADDRSTRMAXLEN];
+	size_t len;
+
+	newHttpdl[0] = '\0';
+
+	val = Info_ValueForKey( serverInfo, "mvhttpurl" );
+	if ( val && *val && !Q_stricmpn( val, "http://", 7 ) ) {
+		Q_strncpyz( newHttpdl, val, sizeof( newHttpdl ) );
+		len = strlen( newHttpdl );
+		while ( len > 0 && newHttpdl[len - 1] == '/' ) {
+			newHttpdl[--len] = '\0';
+		}
+	} else {
+		val = Info_ValueForKey( serverInfo, "mvhttp" );
+		if ( val && *val ) {
+			int port = atoi( val );
+
+			if ( port > 0 && port <= 65535 ) {
+				host[0] = '\0';
+				if ( clc.serverAddress.type == NA_LOOPBACK ) {
+					Q_strncpyz( host, "127.0.0.1", sizeof( host ) );
+				} else if ( clc.serverAddress.type == NA_IP ) {
+					Q_strncpyz( host, NET_AdrToString( &clc.serverAddress ), sizeof( host ) );
+				}
+
+				if ( host[0] ) {
+					Com_sprintf( newHttpdl, sizeof( newHttpdl ), "http://%s:%i", host, port );
+				}
+			}
+		}
+	}
+
+	Q_strncpyz( clc.httpdl, newHttpdl, sizeof( clc.httpdl ) );
+}
+
+
+/*
+==================
 CL_ParseServerInfo
 ==================
 */
@@ -843,6 +892,7 @@ static void CL_ParseGamestate( msg_t *msg ) {
 
 	// parse serverId and other cvars
 	CL_SystemInfoChanged( qtrue );
+	CL_ParseServerInfoHTTP();
 
 	// stop recording now so the demo won't have an unnecessary level load at the end.
 	if ( cl_autoRecordDemo->integer && clc.demorecording ) {
@@ -1055,6 +1105,9 @@ static void CL_ParseDownload( msg_t *msg ) {
 		if ( !CL_ValidPakSignature( data, size ) )
 		{
 			Com_Printf( S_COLOR_YELLOW "Invalid pak signature for %s\n", cls.downloadName );
+			CL_RemoveDownloadTempFile();
+			*cls.downloadTempName = *cls.downloadName = '\0';
+			Cvar_Set( "cl_downloadName", "" );
 			CL_AddReliableCommand( "stopdl", qfalse );
 			CL_NextDownload();
 			return;
@@ -1065,6 +1118,9 @@ static void CL_ParseDownload( msg_t *msg ) {
 		if ( clc.download == FS_INVALID_HANDLE )
 		{
 			Com_Printf( "Could not create %s\n", cls.downloadTempName );
+			CL_RemoveDownloadTempFile();
+			*cls.downloadTempName = *cls.downloadName = '\0';
+			Cvar_Set( "cl_downloadName", "" );
 			CL_AddReliableCommand( "stopdl", qfalse );
 			CL_NextDownload();
 			return;
@@ -1090,6 +1146,18 @@ static void CL_ParseDownload( msg_t *msg ) {
 			// rename the file
 			FS_SV_Rename( cls.downloadTempName, cls.downloadName );
 		}
+
+		if ( *cls.downloadName ) {
+			char zipPath[MAX_OSPATH * 2 + 1];
+			Q_strncpyz( zipPath, FS_BuildOSPath( Cvar_VariableString( "fs_homepath" ), cls.downloadName, NULL ), sizeof( zipPath ) );
+			if ( !FS_CompareZipChecksum( zipPath ) ) {
+				Com_Printf( S_COLOR_YELLOW "Incorrect checksum for downloaded file: %s\n", cls.downloadName );
+				CL_RemoveDownloadedFile( cls.downloadName );
+				Com_Error( ERR_DROP, "Incorrect checksum for file: %s", cls.downloadName );
+				return;
+			}
+		}
+
 		*cls.downloadTempName = *cls.downloadName = '\0';
 		Cvar_Set( "cl_downloadName", "" );
 
@@ -1137,7 +1205,7 @@ static void CL_ParseCommandString( msg_t *msg ) {
 
 	// -EC- : we may stuck on downloading because of non-working cgvm
 	// or in "awaiting snapshot..." state so handle "disconnect" here
-	if ( ( !cgvm && cls.state == CA_CONNECTED && clc.download != FS_INVALID_HANDLE ) || ( cgvm && cls.state == CA_PRIMED ) ) {
+	if ( ( !cgvm && cls.state == CA_CONNECTED && ( clc.download != FS_INVALID_HANDLE || cls.downloadName[0] ) ) || ( cgvm && cls.state == CA_PRIMED ) ) {
 		const char *text;
 		Cmd_TokenizeString( s );
 		if ( !Q_stricmp( Cmd_Argv(0), "disconnect" ) ) {

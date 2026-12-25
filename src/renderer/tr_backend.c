@@ -2035,6 +2035,101 @@ static const void *RB_Finish( const void *data ) {
 
 /*
 ====================
+RB_DrawUI
+
+Draws the client-side Nuklear batch. This is a plain GL1.1 indexed triangle
+pass; the client owns all layout/widget logic and the renderer only has to be
+able to upload the RGBA texture and draw these batches.
+====================
+*/
+static const void *RB_DrawUI( const void *data ) {
+	const drawUICommand_t *cmd = data;
+	const refUiVertex_t *verts;
+	const unsigned short *indices;
+	const refUiDrawCommand_t *commands;
+	int i;
+
+	if ( cmd->numVertices <= 0 || cmd->numIndices <= 0 || cmd->numCommands <= 0 ) {
+		return (const byte *)cmd + cmd->size;
+	}
+
+	verts = (const refUiVertex_t *)( (const byte *)cmd + cmd->vertexOffset );
+	indices = (const unsigned short *)( (const byte *)cmd + cmd->indexOffset );
+	commands = (const refUiDrawCommand_t *)( (const byte *)cmd + cmd->commandOffset );
+
+	RB_EndSurface();
+	RB_SetGL2D();
+
+	R_FogOff();
+	GL_ProgramDisable();
+	// Nuklear's AA polygon fill and text quads can have opposite winding;
+	// make absolutely sure culling is off even if the cached state drifted.
+	qglDisable( GL_CULL_FACE );
+	glState.faceCulling = CT_TWO_SIDED;
+	GL_SelectTexture( 0 );
+	qglEnable( GL_TEXTURE_2D );
+	GL_TexEnv( GL_MODULATE );
+	GL_State( GLS_DEPTHTEST_DISABLE |
+		GLS_SRCBLEND_SRC_ALPHA |
+		GLS_DSTBLEND_ONE_MINUS_SRC_ALPHA );
+	GL_ClientState( 0, CLS_COLOR_ARRAY | CLS_TEXCOORD_ARRAY );
+
+	qglVertexPointer( 2, GL_FLOAT, sizeof( refUiVertex_t ), &verts[0].x );
+	qglTexCoordPointer( 2, GL_FLOAT, sizeof( refUiVertex_t ), &verts[0].u );
+	qglColorPointer( 4, GL_UNSIGNED_BYTE, sizeof( refUiVertex_t ), &verts[0].rgba );
+
+	for ( i = 0; i < cmd->numCommands; i++ ) {
+		const refUiDrawCommand_t *c = &commands[i];
+		GLuint texture;
+		int x0, y0, x1, y1;
+
+		if ( c->numIndices <= 0 ) {
+			continue;
+		}
+
+		texture = R_GetUITextureNum( c->texture );
+		if ( !texture ) {
+			continue;
+		}
+
+		x0 = c->scissorX;
+		y0 = c->scissorY;
+		x1 = x0 + c->scissorWidth;
+		y1 = y0 + c->scissorHeight;
+
+		if ( x0 < 0 ) {
+			x0 = 0;
+		}
+		if ( y0 < 0 ) {
+			y0 = 0;
+		}
+		if ( x1 > glConfig.vidWidth ) {
+			x1 = glConfig.vidWidth;
+		}
+		if ( y1 > glConfig.vidHeight ) {
+			y1 = glConfig.vidHeight;
+		}
+		if ( x1 <= x0 || y1 <= y0 ) {
+			continue;
+		}
+
+		GL_BindTexNum( texture );
+
+		// UI coordinates are top-left based; GL scissor is bottom-left based.
+		qglScissor( x0, glConfig.vidHeight - y1, x1 - x0, y1 - y0 );
+		qglDrawElements( GL_TRIANGLES, c->numIndices, GL_UNSIGNED_SHORT,
+			indices + c->firstIndex );
+	}
+
+	GL_ClientState( 0, CLS_NONE );
+	qglScissor( 0, 0, glConfig.vidWidth, glConfig.vidHeight );
+
+	return (const byte *)cmd + cmd->size;
+}
+
+
+/*
+====================
 RB_ExecuteRenderCommands
 ====================
 */
@@ -2087,6 +2182,9 @@ void RB_ExecuteRenderCommands( const void *data ) {
 			break;
 		case RC_RENDERTOTEXTURE:
 			data = RB_RenderToTexture( data );
+			break;
+		case RC_DRAW_UI:
+			data = RB_DrawUI( data );
 			break;
 			//bani
 		case RC_FINISH:

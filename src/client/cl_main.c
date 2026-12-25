@@ -29,6 +29,7 @@ If you have questions concerning this license or the applicable additional terms
 // cl_main.c  -- client main loop
 
 #include "client.h"
+#include "cl_nuklear.h"
 
 cvar_t  *cl_noprint;
 cvar_t  *cl_debugMove;
@@ -66,6 +67,10 @@ cvar_t	*cl_wwwDownload;
 #ifdef USE_CURL
 cvar_t	*cl_mapAutoDownload;
 #endif
+cvar_t	*cl_downloadName;
+cvar_t	*cl_downloadPrompt;
+cvar_t	*cl_downloadOverlay;
+cvar_t	*cl_downloadProtocol;
 cvar_t	*cl_conXOffset;
 cvar_t	*cl_conColor;
 cvar_t	*cl_inGameVideo;
@@ -1249,6 +1254,7 @@ CL_ShutdownAll
 */
 void CL_ShutdownAll( void ) {
 	CL_BeginTeardown();
+	CL_KillDownload();
 	CL_ClearNextCinematic();
 
 	// Finalize any open AVI stream before client resources are torn down.
@@ -1338,6 +1344,7 @@ qboolean CL_MapLoading( void ) {
 		CL_Disconnect( qtrue );
 		Q_strncpyz( cls.servername, "localhost", sizeof(cls.servername) );
 		cls.state = CA_CHALLENGING;		// so the connect screen is drawn
+		clc.httpdl[0] = '\0';
 		Key_SetCatcher( 0 );
 		cls.framecount++;
 		SCR_UpdateScreen();
@@ -1460,12 +1467,73 @@ CL_ClearStaticDownload
 Clear download information that we keep in cls (disconnected download support)
 =====================
 */
+static qboolean cl_httpRetryLegacy = qfalse;
+
 void CL_ClearStaticDownload( void ) {
 	assert( !cls.bWWWDlDisconnected ); // reset before calling
 	cls.downloadRestart = qfalse;
 	cls.downloadTempName[0] = '\0';
 	cls.downloadName[0] = '\0';
 	cls.originalDownloadName[0] = '\0';
+	cl_httpRetryLegacy = qfalse;
+}
+
+
+/*
+=====================
+CL_IsOSPath
+
+True for paths already resolved to the host filesystem (WWW download temp
+paths can be absolute), false for homepath-relative qpaths.
+=====================
+*/
+static qboolean CL_IsOSPath( const char *path ) {
+	if ( !path || !*path ) {
+		return qfalse;
+	}
+#ifdef _WIN32
+	if ( path[0] == '/' || path[0] == '\\' ) {
+		return qtrue;
+	}
+	if ( ( ( path[0] >= 'A' && path[0] <= 'Z' ) || ( path[0] >= 'a' && path[0] <= 'z' ) ) && path[1] == ':' ) {
+		return qtrue;
+	}
+#else
+	if ( path[0] == '/' ) {
+		return qtrue;
+	}
+#endif
+	return qfalse;
+}
+
+/*
+=====================
+CL_RemoveDownloadedFile
+
+Remove an aborted temp file or a corrupt downloaded pak. Accepts either a
+homepath-relative qpath or an already-resolved OS path.
+=====================
+*/
+void CL_RemoveDownloadedFile( const char *filename ) {
+	char	osPath[MAX_OSPATH * 2 + 1];
+
+	if ( !filename || !*filename || !FS_Initialized() ) {
+		return;
+	}
+
+	if ( CL_IsOSPath( filename ) ) {
+		Q_strncpyz( osPath, filename, sizeof( osPath ) );
+	} else {
+		Q_strncpyz( osPath, FS_BuildOSPath( FS_GetHomePath(), filename, NULL ), sizeof( osPath ) );
+	}
+
+	Com_DPrintf( "CL_RemoveDownloadedFile: '%s'\n", osPath );
+	FS_DiscardCachedPak( osPath );
+	remove( osPath );
+}
+
+void CL_RemoveDownloadTempFile( void ) {
+	CL_RemoveDownloadedFile( cls.downloadTempName );
 }
 
 
@@ -1543,6 +1611,9 @@ This is also called on Com_Error and Com_Quit, so it shouldn't cause any errors
 */
 qboolean CL_Disconnect( qboolean showMainMenu ) {
 	qboolean cl_restarted = qfalse;
+	int			wwwDlTime = clc.downloadTime;
+	int			wwwDlSize = clc.downloadSize;
+	int			wwwDlCount = clc.downloadCount;
 
 	if ( !com_cl_running || !com_cl_running->integer ) {
 		return cl_restarted;
@@ -1567,15 +1638,8 @@ qboolean CL_Disconnect( qboolean showMainMenu ) {
 		clc.demofile = FS_INVALID_HANDLE;
 	}
 
-	// Finish downloads
-	if ( !cls.bWWWDlDisconnected ) {
-		if ( clc.download != FS_INVALID_HANDLE ) {
-			FS_FCloseFile( clc.download );
-			clc.download = FS_INVALID_HANDLE;
-		}
-		*cls.downloadTempName = *cls.downloadName = '\0';
-		Cvar_Set( "cl_downloadName", "" );
-	}
+	// Finish downloads (stop an active HTTP transfer before removing its temp file)
+	CL_KillDownload();
 	CL_ClearNextCinematic();
 
 	// Finish any active AVI video
@@ -1636,9 +1700,19 @@ qboolean CL_Disconnect( qboolean showMainMenu ) {
 
 	// wipe the client connection
 	Com_Memset( &clc, 0, sizeof( clc ) );
+	clc.httpHandle = -1;
 
 	if ( !cls.bWWWDlDisconnected ) {
 		CL_ClearStaticDownload();
+	} else {
+		// A disconnected wwwdl redirect keeps running after the server drops
+		// us. Preserve its progress/UI state across the connection reset.
+		clc.downloadTime = ( wwwDlTime > 0 ) ? wwwDlTime : cls.realtime;
+		clc.downloadSize = wwwDlSize;
+		clc.downloadCount = wwwDlCount;
+		if ( cl_downloadOverlay && cl_downloadOverlay->integer ) {
+			clc.downloadMenuActive = qtrue;
+		}
 	}
 	cls.state = CA_DISCONNECTED;
 
@@ -1938,6 +2012,7 @@ static void CL_Connect_f( void ) {
 		cls.state = CA_CHALLENGING;
 	} else {
 		cls.state = CA_CONNECTING;
+		clc.httpdl[0] = '\0';
 
 		// Set a client challenge number that ideally is mirrored back by the server.
 		//clc.challenge = ((rand() << 16) ^ rand()) ^ Com_Milliseconds();
@@ -2323,6 +2398,9 @@ Called when all downloading has been completed
 =================
 */
 static void CL_DownloadsComplete( void ) {
+	clc.downloadWaitingOnUser = qfalse;
+	clc.downloadMenuActive = qfalse;
+	CL_Nuklear_ResetDownloadUI();
 
 	// if we downloaded files we need to restart the file system
 	if ( clc.downloadRestart ) {
@@ -2342,6 +2420,7 @@ static void CL_DownloadsComplete( void ) {
 		if ( !cls.bWWWDlDisconnected ) {
 			// inform the server so we get new gamestate info
 			CL_AddReliableCommand( "donedl", qfalse );
+			clc.downloadFinished = qtrue;
 		}
 		// we can reset that now
 		cls.bWWWDlDisconnected = qfalse;
@@ -2383,6 +2462,94 @@ static void CL_DownloadsComplete( void ) {
 	CL_WritePacket( 2 );
 }
 
+static qboolean CL_HTTPDownloadAllowed( void ) {
+	const char *protocol;
+
+	if ( !clc.httpdl[0] ) {
+		return qfalse;
+	}
+
+	if ( cl_wwwDownload && !cl_wwwDownload->integer ) {
+		return qfalse;
+	}
+
+	protocol = cl_downloadProtocol ? cl_downloadProtocol->string : "";
+	if ( protocol[0] && !Q_stricmp( protocol, "Legacy" ) ) {
+		return qfalse;
+	}
+
+	return qtrue;
+}
+
+
+static qboolean CL_StartHTTPDownload( void ) {
+	char	osTempPath[MAX_OSPATH * 2 + 1];
+	char	url[MAX_STRING_CHARS];
+	dlHandle_t handle;
+	const char *remoteName;
+
+	if ( !cls.downloadTempName[0] || !cls.downloadName[0] || !cl_downloadName || !cl_downloadName->string[0] ) {
+		return qfalse;
+	}
+	if ( CL_IsOSPath( cls.downloadTempName ) ) {
+		return qfalse;
+	}
+
+	remoteName = cl_downloadName->string;
+	if ( strlen( clc.httpdl ) + strlen( remoteName ) + 2 >= sizeof( url ) ) {
+		Com_Printf( S_COLOR_YELLOW "HTTP download URL too long for '%s'\n", remoteName );
+		return qfalse;
+	}
+
+	Com_sprintf( url, sizeof( url ), "%s/%s", clc.httpdl, remoteName );
+	Q_strncpyz( osTempPath, FS_BuildOSPath( FS_GetHomePath(), cls.downloadTempName, NULL ), sizeof( osTempPath ) );
+
+	handle = NET_HTTP_StartDownload( url, osTempPath, CL_EndHTTPDownload, CL_ProcessHTTPDownload );
+	if ( handle < 0 ) {
+		CL_RemoveDownloadTempFile();
+		return qfalse;
+	}
+
+	clc.httpHandle = handle;
+	Com_DPrintf( "CL_StartHTTPDownload: %s -> %s\n", url, osTempPath );
+	return qtrue;
+}
+
+
+void CL_BeginDownloadConfirm( void ) {
+	clc.downloadWaitingOnUser = qfalse;
+	clc.downloadMenuActive = ( cl_downloadOverlay && cl_downloadOverlay->integer ) ? qtrue : qfalse;
+
+	Com_DPrintf("***** CL_BeginDownload(%s) *****\n"
+				"Localname: %s\n"
+				"Remotename: %s\n"
+				"****************************\n", cl_downloadPrompt->string, cls.downloadName, cl_downloadName->string);
+
+	clc.downloadBlock = 0; // Starting new file
+	clc.downloadCount = 0;
+	clc.downloadSize = 0;
+	clc.downloadTime = cls.realtime;
+	clc.download = FS_INVALID_HANDLE;
+	clc.httpHandle = -1;
+
+	Cvar_SetIntegerValue( "cl_downloadSize", 0 );
+	Cvar_SetIntegerValue( "cl_downloadCount", 0 );
+
+	// Set current time to make sure the module knows the real start time after the delay
+	Cvar_SetValue( "cl_downloadTime", (float) cls.realtime );
+
+	if ( !cl_httpRetryLegacy && CL_HTTPDownloadAllowed() ) {
+		if ( CL_StartHTTPDownload() ) {
+			Com_DPrintf( "CL_BeginDownload: using HTTP download for '%s'\n", cls.downloadName );
+			return;
+		}
+		Com_Printf( S_COLOR_YELLOW "HTTP download could not be started for '%s', falling back to legacy download\n", cls.downloadName );
+	}
+	cl_httpRetryLegacy = qfalse;
+
+	CL_AddReliableCommand( va("download %s", cl_downloadName->string), qfalse );
+}
+
 
 /*
 =================
@@ -2393,6 +2560,32 @@ game directory.
 =================
 */
 static void CL_BeginDownload( const char *localName, const char *remoteName ) {
+	Q_strncpyz ( cls.downloadName, localName, sizeof(cls.downloadName) );
+	Com_sprintf( cls.downloadTempName, sizeof(cls.downloadTempName), "%s.tmp", localName );
+
+	// Set so UI gets access to it
+	Cvar_Set( "cl_downloadName", remoteName );
+	Cvar_Set( "cl_downloadSize", "0" );
+	Cvar_Set( "cl_downloadCount", "0" );
+	Cvar_SetIntegerValue( "cl_downloadTime", cls.realtime );
+	//Cvar_SetValue( "cl_downloadTime", (float) cls.realtime );
+
+	// Prompt the user when Nuklear is available; otherwise auto-confirm so a
+	// missing renderer UI can never block the connection.
+	if ( cl_downloadPrompt->integer && CL_Nuklear_DownloadUIAvailable() ) {
+		clc.downloadMenuActive = qtrue;
+		clc.downloadWaitingOnUser = qtrue;
+	} else {
+		if ( cl_downloadPrompt->integer ) {
+			Com_DPrintf( "CL_BeginDownload: Nuklear download prompt unavailable, auto-confirming '%s'\n",
+				( cl_downloadName && cl_downloadName->string[0] ) ? cl_downloadName->string : localName );
+		}
+		CL_BeginDownloadConfirm();
+	}
+	/*
+
+
+
 
 	Com_DPrintf("***** CL_BeginDownload *****\n"
 				"Localname: %s\n"
@@ -2411,7 +2604,7 @@ static void CL_BeginDownload( const char *localName, const char *remoteName ) {
 	clc.downloadBlock = 0; // Starting new file
 	clc.downloadCount = 0;
 
-	CL_AddReliableCommand( va("download %s", remoteName), qfalse );
+	CL_AddReliableCommand( va("download %s", remoteName), qfalse );*/
 }
 
 
@@ -2427,14 +2620,7 @@ void CL_NextDownload( void )
 	char *s;
 	char *remoteName, *localName;
 
-	// A download has finished, check whether this matches a referenced checksum
-	if(*cls.downloadName)
-	{
-		const char *zippath = FS_BuildOSPath(Cvar_VariableString("fs_homepath"), cls.downloadName, NULL );
-
-		if(!FS_CompareZipChecksum(zippath))
-			Com_Error(ERR_DROP, "Incorrect checksum for file: %s", cls.downloadName);
-	}
+	clc.downloadWaitingOnUser = qfalse;
 
 	*cls.downloadTempName = *cls.downloadName = '\0';
 	Cvar_Set("cl_downloadName", "");
@@ -2483,6 +2669,97 @@ void CL_NextDownload( void )
 
 
 /*
+=====================
+CL_EndHTTPDownload
+
+HTTP download ended
+=====================
+*/
+void CL_EndHTTPDownload(dlHandle_t handle, qboolean success, const char *err_msg) {
+	if ( clc.httpHandle != handle ) {
+		return;
+	}
+	clc.httpHandle = -1;
+
+	if ( success ) {
+		char osPath[MAX_OSPATH * 2 + 1];
+
+		FS_SV_Rename( cls.downloadTempName, cls.downloadName );
+		CL_RemoveDownloadTempFile();
+
+		Q_strncpyz( osPath, FS_BuildOSPath( FS_GetHomePath(), cls.downloadName, NULL ), sizeof( osPath ) );
+		if ( FS_CompareZipChecksum( osPath ) ) {
+			*cls.downloadTempName = *cls.downloadName = '\0';
+			Cvar_Set( "cl_downloadName", "" );
+			CL_NextDownload();
+			return;
+		}
+
+		Com_Printf( S_COLOR_YELLOW "Incorrect checksum for HTTP downloaded file: %s\n", cls.downloadName );
+		CL_RemoveDownloadedFile( cls.downloadName );
+	} else {
+		Com_Printf( S_COLOR_YELLOW "HTTP download failed for '%s': %s\n",
+			cls.downloadName, ( err_msg && err_msg[0] ) ? err_msg : "unknown error" );
+		CL_RemoveDownloadTempFile();
+	}
+
+	clc.httpdl[0] = '\0';
+	cl_httpRetryLegacy = qtrue;
+	CL_BeginDownloadConfirm();
+}
+
+
+/*
+=====================
+CL_ProcessHTTPDownload
+
+Current status of the HTTP download has changed
+=====================
+*/
+void CL_ProcessHTTPDownload(size_t dltotal, size_t dlnow) {
+	if ( dltotal > 0 ) {
+		clc.downloadSize = (int)dltotal;
+		Cvar_SetIntegerValue( "cl_downloadSize", (int)dltotal );
+	}
+	clc.downloadCount = (int)dlnow;
+	Cvar_SetIntegerValue( "cl_downloadCount", (int)dlnow );
+}
+
+
+/*
+=====================
+CL_KillDownload
+=====================
+*/
+void CL_KillDownload( void ) {
+	clc.downloadWaitingOnUser = qfalse;
+	clc.downloadMenuActive = qfalse;
+	CL_Nuklear_ResetDownloadUI();
+
+	if ( clc.httpHandle >= 0 ) {
+		NET_HTTP_StopDownload( clc.httpHandle );
+		clc.httpHandle = -1;
+	}
+	cl_httpRetryLegacy = qfalse;
+
+	if ( clc.download != FS_INVALID_HANDLE ) {
+		FS_FCloseFile( clc.download );
+		clc.download = FS_INVALID_HANDLE;
+	}
+#ifdef USE_CURL
+	if ( !cls.bWWWDlDisconnected ) {
+		DL_Cleanup();
+	}
+#endif
+	if ( !cls.bWWWDlDisconnected ) {
+		CL_RemoveDownloadTempFile();
+	}
+	*cls.downloadTempName = *cls.downloadName = '\0';
+	Cvar_Set( "cl_downloadName", "" );
+}
+
+
+/*
 =================
 CL_InitDownloads
 
@@ -2495,6 +2772,18 @@ void CL_InitDownloads( void ) {
 	char missingfiles[ MAXPRINTMSG ];
 	qboolean staged = cl_lifecycle.stagedGameSwitch;
 	qboolean needDownload = qfalse;
+
+	if ( clc.downloadFinished ) {
+		// If we just finished a download with a "donedl" we are getting another gamestate and we would be asked to
+		// download skipped files again. To avoid this we just skip this one...
+		clc.downloadFinished = qfalse;
+		CL_DownloadsComplete();
+		return;
+	}
+
+	clc.downloadWaitingOnUser = qfalse;
+	clc.downloadMenuActive = qfalse;
+	CL_Nuklear_ResetDownloadUI();
 
 	// TTimo
 	// init some of the www dl data
@@ -3572,6 +3861,8 @@ void CL_Frame( int msec, int realMsec ) {
 		return;
 	}
 
+	CL_Nuklear_UpdateDownloadUI();
+
 	// save the msec before checking pause
 	cls.realFrametime = realMsec;
 
@@ -3763,6 +4054,8 @@ static void CL_ShutdownRef( refShutdownCode_t code ) {
 
 	SCR_Done();
 
+	CL_Nuklear_Shutdown();
+
 	if ( re.Shutdown ) {
 		re.Shutdown( code );
 	}
@@ -3825,6 +4118,8 @@ static void CL_InitRenderer( void ) {
 	}
 
 	SCR_Init();
+
+	CL_Nuklear_Init();
 }
 
 
@@ -4399,6 +4694,18 @@ qboolean CL_GetModeInfo( int *width, int *height, float *windowAspect, int mode,
 	return qtrue;
 }
 
+int CL_GetVideoModeCount( void ) {
+	return s_numVidModes;
+}
+
+const char *CL_GetVideoModeDescription( int mode ) {
+	if ( mode < 0 || mode >= s_numVidModes ) {
+		return NULL;
+	}
+
+	return cl_vidModes[mode].description;
+}
+
 
 /*
 ** CL_ModeList_f
@@ -4581,6 +4888,7 @@ void CL_Init( void ) {
 	Con_Init();
 
 	CL_ClearState();
+	clc.httpHandle = -1;
 	cls.state = CA_DISCONNECTED;	// no longer CA_UNINITIALIZED
 
 	CL_ResetOldGame();
@@ -4588,6 +4896,8 @@ void CL_Init( void ) {
 	cls.realtime = 0;
 
 	CL_InitInput();
+
+	CL_Nuklear_Register();
 
 	//
 	// register client variables
@@ -4749,6 +5059,23 @@ void CL_Init( void ) {
 		" 0 - current game directory\n"
 		" 1 - basegame (%s) directory", FS_GetBaseGameDir() );
 	Cvar_SetDescription( cl_dlDirectory, s );
+
+	cl_downloadName = Cvar_Get( "cl_downloadName", "", CVAR_NOTABCOMPLETE );
+	cl_downloadPrompt = Cvar_Get( "cl_downloadPrompt", "1", CVAR_ARCHIVE );
+	Cvar_CheckRange( cl_downloadPrompt, "0", "1", CV_INTEGER );
+	Cvar_SetDescription( cl_downloadPrompt,
+		"Prompt before downloading files requested by the server.\n"
+		"Uses the Nuklear prompt when available; auto-confirms when the renderer or Nuklear UI is unavailable." );
+	cl_downloadOverlay = Cvar_Get( "cl_downloadOverlay", "1", CVAR_ARCHIVE );
+	Cvar_CheckRange( cl_downloadOverlay, "0", "1", CV_INTEGER );
+	Cvar_SetDescription( cl_downloadOverlay,
+		"Draw the Nuklear progress panel while downloading server-requested files." );
+	cl_downloadProtocol = Cvar_Get("cl_downloadProtocol", "", CVAR_NOTABCOMPLETE);
+	Cvar_SetDescription( cl_downloadProtocol,
+		"Preferred pak download transport:\n"
+		" empty - prefer HTTP when offered by the server, otherwise Legacy\n"
+		" Legacy - use the server's UDP download stream\n"
+		" HTTP - try the server's HTTP webserver first, then fall back to Legacy" );
 
 	cl_reconnectArgs = Cvar_Get( "cl_reconnectArgs", "", CVAR_ARCHIVE_ND | CVAR_NOTABCOMPLETE );
 

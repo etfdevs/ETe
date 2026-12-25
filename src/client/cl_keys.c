@@ -26,6 +26,7 @@ If you have questions concerning this license or the applicable additional terms
 ===========================================================================
 */
 #include "client.h"
+#include "cl_nuklear.h"
 
 /*
 
@@ -827,6 +828,10 @@ void CL_KeyEvent( int key, qboolean down, unsigned time )
 		return;
 	}
 
+	if ( CL_Nuklear_HandleKey( key, down ) ) {
+		return;
+	}
+
 	if ( down )
 		CL_KeyDownEvent( key, time );
 	else
@@ -847,6 +852,10 @@ void CL_CharEvent( int key )
 	// otherwise handled by Field_KeyDownEvent
 	if ( key == 127 )
 		return;
+
+	if ( CL_Nuklear_HandleChar( key ) ) {
+		return;
+	}
 
 	// distribute the key down event to the appropriate handler
 	if ( Key_GetCatcher( ) & KEYCATCH_CONSOLE )

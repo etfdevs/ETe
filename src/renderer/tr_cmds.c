@@ -27,6 +27,10 @@ If you have questions concerning this license or the applicable additional terms
 */
 #include "tr_local.h"
 
+// Snapshot of the last completed backend frame, for the client-side debug UI.
+// backEnd.pc is cleared by R_PerformanceCounters() when r_speeds is 0.
+static backEndCounters_t s_uiStats;
+
 /*
 =====================
 R_PerformanceCounters
@@ -621,6 +625,8 @@ void RE_EndFrame( int *frontEndMsec, int *backEndMsec ) {
 
 	R_IssueRenderCommands();
 
+	Com_Memcpy( &s_uiStats, &backEnd.pc, sizeof( s_uiStats ) );
+
 	R_PerformanceCounters();
 
 	R_InitNextFrame();
@@ -697,6 +703,118 @@ void RE_TakeVideoFrame( int width, int height,
 	cmd->captureBuffer = captureBuffer;
 	cmd->encodeBuffer = encodeBuffer;
 	cmd->motionJpeg = motionJpeg;
+}
+
+
+/*
+=====================
+RE_DrawUI
+
+Copies a client-built, renderer-agnostic UI batch into the render command
+stream. The renderer must own the data until EndFrame because the client's
+Nuklear buffers are reused on the next frame.
+=====================
+*/
+#define UI_MAX_VERTICES		32768
+#define UI_MAX_INDICES		131072
+#define UI_MAX_COMMANDS		512
+
+void RE_DrawUI( const refUiDrawData_t *data ) {
+	drawUICommand_t *cmd;
+	byte *base;
+	int vertexBytes, indexBytes, commandBytes, total, offset;
+	int i;
+
+	if ( !tr.registered || !data ) {
+		return;
+	}
+
+	if ( !data->vertices || !data->indices || !data->commands ) {
+		return;
+	}
+
+	if ( data->numVertices <= 0 || data->numIndices <= 0 || data->numCommands <= 0 ) {
+		return;
+	}
+
+	if ( data->numVertices > UI_MAX_VERTICES ||
+		data->numIndices > UI_MAX_INDICES ||
+		data->numCommands > UI_MAX_COMMANDS ) {
+		ri.Printf( PRINT_DEVELOPER, "RE_DrawUI: UI batch too large (%i verts, %i indices, %i commands)\n",
+			data->numVertices, data->numIndices, data->numCommands );
+		return;
+	}
+
+	for ( i = 0; i < data->numCommands; i++ ) {
+		const refUiDrawCommand_t *src = &data->commands[i];
+
+		if ( src->firstIndex < 0 || src->numIndices < 0 ||
+			src->firstIndex + src->numIndices > data->numIndices ) {
+			ri.Printf( PRINT_DEVELOPER, "RE_DrawUI: invalid command %i\n", i );
+			return;
+		}
+	}
+
+	vertexBytes = PAD( data->numVertices * (int)sizeof( refUiVertex_t ), 4 );
+	indexBytes = PAD( data->numIndices * (int)sizeof( unsigned short ), 4 );
+	commandBytes = PAD( data->numCommands * (int)sizeof( refUiDrawCommand_t ), 4 );
+	total = PAD( (int)sizeof( *cmd ), 4 ) + vertexBytes + indexBytes + commandBytes;
+
+	cmd = R_GetCommandBuffer( total );
+	if ( !cmd ) {
+		return;
+	}
+
+	cmd->commandId = RC_DRAW_UI;
+	cmd->size = PAD( total, (int)sizeof( void * ) );
+	cmd->numVertices = data->numVertices;
+	cmd->numIndices = data->numIndices;
+	cmd->numCommands = data->numCommands;
+
+	offset = PAD( (int)sizeof( *cmd ), 4 );
+	cmd->vertexOffset = offset;
+	offset += vertexBytes;
+	cmd->indexOffset = offset;
+	offset += indexBytes;
+	cmd->commandOffset = offset;
+
+	base = (byte *)cmd;
+	Com_Memcpy( base + cmd->vertexOffset, data->vertices,
+		data->numVertices * sizeof( refUiVertex_t ) );
+	Com_Memcpy( base + cmd->indexOffset, data->indices,
+		data->numIndices * sizeof( unsigned short ) );
+	Com_Memcpy( base + cmd->commandOffset, data->commands,
+		data->numCommands * sizeof( refUiDrawCommand_t ) );
+}
+
+/*
+=====================
+RE_GetRenderStats
+
+Fills the small stats snapshot used by the debug UI. Counters are the ones
+from the previous completed frame; the UI is built before EndFrame.
+=====================
+*/
+void RE_GetRenderStats( refRenderStats_t *stats ) {
+	if ( !stats ) {
+		return;
+	}
+
+	Com_Memset( stats, 0, sizeof( *stats ) );
+
+	stats->frameCount = tr.frameCount;
+	stats->numShaders = tr.numShaders;
+	stats->numImages = tr.numImages;
+	stats->shaderBatches = s_uiStats.c_shaders;
+	stats->surfaces = s_uiStats.c_surfaces;
+	stats->vertices = s_uiStats.c_vertexes;
+	stats->indexes = s_uiStats.c_indexes;
+	stats->overdraw = ( glConfig.vidWidth > 0 && glConfig.vidHeight > 0 )
+		? s_uiStats.c_overDraw / (float)( glConfig.vidWidth * glConfig.vidHeight )
+		: 0.0f;
+	stats->vidWidth = glConfig.vidWidth;
+	stats->vidHeight = glConfig.vidHeight;
+	stats->backendMsec = s_uiStats.msec;
 }
 
 

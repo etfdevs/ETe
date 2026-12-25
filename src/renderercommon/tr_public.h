@@ -32,7 +32,7 @@ If you have questions concerning this license or the applicable additional terms
 #include "tr_types.h"
 #include "vulkan/vulkan.h"
 
-#define REF_API_VERSION     8
+#define REF_API_VERSION     9
 
 //
 // these are the functions exported by the refresh module
@@ -43,6 +43,53 @@ typedef enum {
 	REF_DESTROY_WINDOW,
 	REF_UNLOAD_DLL
 } refShutdownCode_t;
+
+/*
+ * Renderer-agnostic immediate-mode UI batch.
+ *
+ * The client builds the UI (Nuklear) and hands the renderer a plain indexed
+ * triangle list plus scissor rectangles.  Renderers only need to upload the
+ * RGBA font texture and draw these batches; no UI toolkit dependency leaks
+ * into the renderer modules.
+ */
+typedef struct {
+	float		x, y;
+	float		u, v;
+	byte		rgba[4];
+} refUiVertex_t;
+
+typedef struct {
+	int			firstIndex;
+	int			numIndices;
+	qhandle_t	texture;
+	int			scissorX;		// top-left origin, in pixels
+	int			scissorY;
+	int			scissorWidth;
+	int			scissorHeight;
+} refUiDrawCommand_t;
+
+typedef struct {
+	int							numVertices;
+	int							numIndices;
+	int							numCommands;
+	const refUiVertex_t			*vertices;
+	const unsigned short		*indices;
+	const refUiDrawCommand_t	*commands;
+} refUiDrawData_t;
+
+typedef struct {
+	int		frameCount;
+	int		numShaders;
+	int		numImages;
+	int		shaderBatches;
+	int		surfaces;
+	int		vertices;
+	int		indexes;
+	float	overdraw;
+	int		vidWidth;
+	int		vidHeight;
+	int		backendMsec;
+} refRenderStats_t;
 
 typedef struct {
 	// called before the library is unloaded
@@ -162,6 +209,12 @@ typedef struct {
 
 	void* (*GetImageBuffer)(int size, bufferMemType_t bufferType);
 
+	// client-side immediate-mode UI support (may be NULL in a renderer)
+	qhandle_t (*CreateUITexture)( const char *name, const byte *rgba, int width, int height );
+	void (*DestroyUITexture)( qhandle_t handle );
+	int (*GetUIGeneration)( void );
+	void (*DrawUI)( const refUiDrawData_t *data );
+	void (*GetRenderStats)( refRenderStats_t *stats );
 
 } refexport_t;
 

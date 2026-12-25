@@ -28,6 +28,7 @@ If you have questions concerning this license or the applicable additional terms
 // cl_scrn.c -- master for refresh, status bar, console, chat, notify, etc
 
 #include "client.h"
+#include "cl_nuklear.h"
 
 static qboolean	scr_initialized;		// ready to draw
 
@@ -599,6 +600,9 @@ static void SCR_DrawScreenField( stereoFrame_t stereoFrame ) {
 	if ( (Key_GetCatcher( ) & KEYCATCH_UI) && uivm ) {
 		VM_Call( uivm, UI_REFRESH, cls.realtime );
 	}
+
+	// debug UI draws under the console
+	CL_Nuklear_Draw();
 
 	// console draws next
 	Con_DrawConsole ();

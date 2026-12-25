@@ -2233,6 +2233,8 @@ void R_Init( void ) {
 
 	R_InitImages();
 
+	R_UI_Init();
+
 	VarInfo();
 
 	R_InitShaders();
@@ -2422,5 +2424,13 @@ refexport_t *GetRefAPI ( int apiVersion, refimport_t *rimp ) {
 	re.GetFrustum = RE_GetFrustum;
 	re.IsMainScene = RE_IsMainScene;
 	re.GetImageBuffer = R_GetImageBuffer;
+
+	// client-side immediate-mode UI support
+	re.CreateUITexture = RE_CreateUITexture;
+	re.DestroyUITexture = RE_DestroyUITexture;
+	re.GetUIGeneration = RE_GetUIGeneration;
+	re.DrawUI = RE_DrawUI;
+	re.GetRenderStats = RE_GetRenderStats;
+
 	return &re;
 }

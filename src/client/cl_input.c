@@ -28,6 +28,7 @@ If you have questions concerning this license or the applicable additional terms
 // cl.input.c  -- builds an intended movement command to send to the server
 
 #include "client.h"
+#include "cl_nuklear.h"
 
 static unsigned frame_msec;
 static int old_com_frameTime;
@@ -429,6 +430,10 @@ CL_MouseEvent
 =================
 */
 void CL_MouseEvent( int dx, int dy /*, int time*/ ) {
+	if ( CL_Nuklear_HandleMouse( dx, dy ) ) {
+		return;
+	}
+
 	if ( Key_GetCatcher() & KEYCATCH_UI ) {
 
 		// NERVE - SMF - if we just want to pass it along to game
