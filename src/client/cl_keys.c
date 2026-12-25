@@ -593,6 +593,10 @@ static void CL_KeyDownEvent( int key, unsigned time )
 		onlybinds = qtrue;
 	}
 
+	if ( keys[key].bindonly ) {
+		onlybinds = qtrue;
+	}
+
 #ifndef _WIN32
 	if ( keys[K_ALT].down && key == K_ENTER )
 	{

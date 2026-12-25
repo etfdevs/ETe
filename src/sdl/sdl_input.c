@@ -773,8 +773,15 @@ static void IN_GamepadMove( void )
 	int i;
 	int translatedAxes[MAX_JOYSTICK_AXIS];
 	qboolean translatedAxesSet[MAX_JOYSTICK_AXIS];
+	qboolean uiConvert = qfalse;
 
 	SDL_GameControllerUpdate();
+	
+	if ( Key_GetCatcher() & KEYCATCH_UI ) {
+		if ( uivm && !VM_Call( uivm, UI_WANTSBINDKEYS ) ) {
+			uiConvert = qtrue;
+		}
+	}
 
 	// check buttons
 	for (i = 0; i < SDL_CONTROLLER_BUTTON_MAX; i++)
@@ -782,7 +789,49 @@ static void IN_GamepadMove( void )
 		qboolean pressed = SDL_GameControllerGetButton(gamepad, SDL_CONTROLLER_BUTTON_A + i);
 		if (pressed != stick_state.buttons[i])
 		{
-			Com_QueueEvent(in_eventTime, SE_KEY, K_PAD0_A + i, pressed, 0, NULL);
+			if ( uiConvert ) {
+				switch( i ) {
+					case SDL_CONTROLLER_BUTTON_A:
+						Com_QueueEvent(in_eventTime, SE_KEY, K_MOUSE1, pressed, 0, NULL);
+						break;
+					case SDL_CONTROLLER_BUTTON_B:
+					case SDL_CONTROLLER_BUTTON_BACK:
+						Com_QueueEvent(in_eventTime, SE_KEY, K_ESCAPE, pressed, 0, NULL);
+						break;
+					case SDL_CONTROLLER_BUTTON_DPAD_UP:
+						Com_QueueEvent(in_eventTime, SE_KEY, K_UPARROW, pressed, 0, NULL);
+						break;
+					case SDL_CONTROLLER_BUTTON_DPAD_DOWN:
+						Com_QueueEvent(in_eventTime, SE_KEY, K_DOWNARROW, pressed, 0, NULL);
+						break;
+					case SDL_CONTROLLER_BUTTON_DPAD_LEFT:
+						Com_QueueEvent(in_eventTime, SE_KEY, K_LEFTARROW, pressed, 0, NULL);
+						break;
+					case SDL_CONTROLLER_BUTTON_DPAD_RIGHT:
+						Com_QueueEvent(in_eventTime, SE_KEY, K_RIGHTARROW, pressed, 0, NULL);
+						break;
+					default:
+#if SDL_VERSION_ATLEAST( 2, 0, 14 )
+						if ( i >= SDL_CONTROLLER_BUTTON_MISC1 ) {
+							Com_QueueEvent(in_eventTime, SE_KEY, K_PAD0_MISC1 + i - SDL_CONTROLLER_BUTTON_MISC1, pressed, 0, NULL);
+						} else
+#endif
+						{
+							Com_QueueEvent(in_eventTime, SE_KEY, K_PAD0_A + i, pressed, 0, NULL);
+						}
+						break;
+				}
+			}
+			else {
+#if SDL_VERSION_ATLEAST( 2, 0, 14 )
+				if ( i >= SDL_CONTROLLER_BUTTON_MISC1 ) {
+					Com_QueueEvent(in_eventTime, SE_KEY, K_PAD0_MISC1 + i - SDL_CONTROLLER_BUTTON_MISC1, pressed, 0, NULL);
+			} else
+#endif
+				{
+					Com_QueueEvent(in_eventTime, SE_KEY, K_PAD0_A + i, pressed, 0, NULL);
+				}
+			}
 			stick_state.buttons[i] = pressed;
 		}
 	}

@@ -129,7 +129,7 @@ cvar_t *cl_stencilbits;
 cvar_t *cl_depthbits;
 cvar_t *cl_drawBuffer;
 
-#if !defined(USE_SDL2) && !defined(USE_SDL3)
+#if !defined(USE_SDL2)
 // this is shared with the OS sys files
 cvar_t *in_forceCharset;
 #endif
@@ -4504,7 +4504,7 @@ void CL_Init( void ) {
 	cl_debugTranslation = Cvar_Get( "cl_debugTranslation", "0", 0 );
 	// -NERVE - SMF
 
-#if !defined(USE_SDL2) && !defined(USE_SDL3)
+#if !defined(USE_SDL2)
 	in_forceCharset = Cvar_Get( "in_forceCharset", "0", CVAR_ARCHIVE_ND );
 	Cvar_SetDescription( in_forceCharset, "Try to translate non-ASCII chars in keyboard input or force EN/US keyboard layout" );
 #endif
@@ -4538,7 +4538,7 @@ void CL_Init( void ) {
 	}
 #endif
 
-#if !defined(USE_SDL2) && !defined(USE_SDL3)
+#if !defined(USE_SDL2)
 	Cvar_SetGroup( cl_language, CVG_LANGUAGE );
 	Cvar_SetGroup( in_forceCharset, CVG_LANGUAGE );
 #endif
@@ -6115,7 +6115,7 @@ const char* CL_TranslateStringBuf( const char *string ) {
 
 
 void CL_TrackCvarChanges( qboolean force ) {
-#if !defined(USE_SDL2) && !defined(USE_SDL3)
+#if !defined(USE_SDL2)
 	if ( force || Cvar_CheckGroup( CVG_LANGUAGE ) ) {
 		if ( cl_language->integer > 0 && in_forceCharset->integer > 0 ) {
 			Com_Printf( "WARNING: in_forceCharset incompatible with non-English languages!\n"

@@ -538,7 +538,7 @@ extern	cvar_t	*r_colorbits;
 extern	cvar_t	*cl_stencilbits;
 extern	cvar_t	*cl_depthbits;
 extern	cvar_t	*cl_drawBuffer;
-#if !defined(USE_SDL2) && !defined(USE_SDL3)
+#if !defined(USE_SDL2)
 extern	cvar_t	*in_forceCharset;
 #endif
 //#define USE_JOYSTICK

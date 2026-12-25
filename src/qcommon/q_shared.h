@@ -1986,12 +1986,10 @@ typedef enum {
 
 // NERVE - SMF - localization
 typedef enum {
-#if !defined(__APPLE__) && !defined(__APPLE_CC__)   //DAJ USA
 	LANGUAGE_FRENCH = 0,
 	LANGUAGE_GERMAN,
 	LANGUAGE_ITALIAN,
 	LANGUAGE_SPANISH,
-#endif
 	MAX_LANGUAGES
 } languages_t;
 

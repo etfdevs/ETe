@@ -26,12 +26,13 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
 #include "sdl_glw.h"
 
 static cvar_t *in_keyboardDebug;
-static cvar_t *in_forceCharset;
 
 #ifdef USE_JOYSTICK
-static SDL_Gamepad *gamepad;
+static SDL_Gamepad *gamepad = NULL;
 static SDL_Joystick *stick = NULL;
-static SDL_JoystickID stickInstance;
+static SDL_JoystickID stickInstance = 0;
+static qboolean joystickSubsystemInitialized = qfalse;
+static qboolean gamepadSubsystemInitialized = qfalse;
 #endif
 
 static qboolean mouseAvailable = qfalse;
@@ -63,6 +64,8 @@ static cvar_t *cl_consoleKeys;
 
 static int in_eventTime = 0;
 static qboolean mouse_focus;
+static SDL_Scancode lastKeyScancode = SDL_SCANCODE_UNKNOWN;
+static SDL_Keymod lastKeyMod = SDL_KMOD_NONE;
 
 #define CTRL(a) ((a)-'a'+1)
 
@@ -190,6 +193,12 @@ static void IN_ParseConsoleKeys( void ) {
 	}
 }
 
+static qboolean IN_IsTextInputContext( void )
+{
+	return ( Key_GetCatcher() & ( KEYCATCH_CONSOLE | KEYCATCH_MESSAGE | KEYCATCH_UI | KEYCATCH_CGAME ) ) ? qtrue : qfalse;
+}
+
+
 /*
 ===============
 IN_IsConsoleKey
@@ -201,6 +210,7 @@ TODO: If the SDL_Scancode situation improves, use it instead of
 static qboolean IN_IsConsoleKey( keyNum_t key, int character )
 {
 	int i;
+	qboolean textInput = IN_IsTextInputContext();
 
 	/*if (key == K_GRAVE
 #ifdef __APPLE__
@@ -222,11 +232,20 @@ static qboolean IN_IsConsoleKey( keyNum_t key, int character )
 		switch ( c->type )
 		{
 			case QUAKE_KEY:
-				if( key && c->u.key == key )
-					return qtrue;
-				break;
+				if ( !key || c->u.key != key )
+					break;
+
+				// While UI/cgame/console/chat can be editing text, don't steal
+				// printable characters; non-character keys can still toggle.
+				if ( textInput && key >= ' ' && key < 127 )
+					break;
+
+				return qtrue;
 
 			case CHARACTER:
+				if ( textInput )
+					break;
+
 				if( c->u.character == character )
 					return qtrue;
 				break;
@@ -239,12 +258,209 @@ static qboolean IN_IsConsoleKey( keyNum_t key, int character )
 
 /*
 ===============
+IN_TranslateScancodeKey
+
+Map layout-dependent physical keys to engine keys. The language index
+matches cl_language: 0 = EN/US, 1 = French, 2 = German, 3 = Italian,
+4 = Spanish. Non-character keys are handled through SDL keycodes.
+===============
+*/
+typedef struct
+{
+	SDL_Scancode scancode;
+	int keys[ 5 ]; // US, FR, DE, IT, ES
+} languageKey_t;
+
+static const languageKey_t s_languageKeys[] =
+{
+	// letters
+	{ SDL_SCANCODE_A, { 'a', 'q', 'a', 'a', 'a' } },
+	{ SDL_SCANCODE_B, { 'b', 'b', 'b', 'b', 'b' } },
+	{ SDL_SCANCODE_C, { 'c', 'c', 'c', 'c', 'c' } },
+	{ SDL_SCANCODE_D, { 'd', 'd', 'd', 'd', 'd' } },
+	{ SDL_SCANCODE_E, { 'e', 'e', 'e', 'e', 'e' } },
+	{ SDL_SCANCODE_F, { 'f', 'f', 'f', 'f', 'f' } },
+	{ SDL_SCANCODE_G, { 'g', 'g', 'g', 'g', 'g' } },
+	{ SDL_SCANCODE_H, { 'h', 'h', 'h', 'h', 'h' } },
+	{ SDL_SCANCODE_I, { 'i', 'i', 'i', 'i', 'i' } },
+	{ SDL_SCANCODE_J, { 'j', 'j', 'j', 'j', 'j' } },
+	{ SDL_SCANCODE_K, { 'k', 'k', 'k', 'k', 'k' } },
+	{ SDL_SCANCODE_L, { 'l', 'l', 'l', 'l', 'l' } },
+	{ SDL_SCANCODE_M, { 'm', ',', 'm', 'm', 'm' } },
+	{ SDL_SCANCODE_N, { 'n', 'n', 'n', 'n', 'n' } },
+	{ SDL_SCANCODE_O, { 'o', 'o', 'o', 'o', 'o' } },
+	{ SDL_SCANCODE_P, { 'p', 'p', 'p', 'p', 'p' } },
+	{ SDL_SCANCODE_Q, { 'q', 'a', 'q', 'q', 'q' } },
+	{ SDL_SCANCODE_R, { 'r', 'r', 'r', 'r', 'r' } },
+	{ SDL_SCANCODE_S, { 's', 's', 's', 's', 's' } },
+	{ SDL_SCANCODE_T, { 't', 't', 't', 't', 't' } },
+	{ SDL_SCANCODE_U, { 'u', 'u', 'u', 'u', 'u' } },
+	{ SDL_SCANCODE_V, { 'v', 'v', 'v', 'v', 'v' } },
+	{ SDL_SCANCODE_W, { 'w', 'z', 'w', 'w', 'w' } },
+	{ SDL_SCANCODE_X, { 'x', 'x', 'x', 'x', 'x' } },
+	{ SDL_SCANCODE_Y, { 'y', 'y', 'z', 'y', 'y' } },
+	{ SDL_SCANCODE_Z, { 'z', 'w', 'y', 'z', 'z' } },
+
+	// punctuation
+	{ SDL_SCANCODE_MINUS,          { '-',  ')', '?', '\'', '\'' } },
+	{ SDL_SCANCODE_EQUALS,         { '=',  '=', '\'', '^',  '!' } },
+	{ SDL_SCANCODE_LEFTBRACKET,    { '[',  '^', '=',  '[',  '[' } },
+	{ SDL_SCANCODE_RIGHTBRACKET,   { ']',  '$', '+',  ']',  ']' } },
+	{ SDL_SCANCODE_BACKSLASH,      { '\\', '*', '#',  '=',  '}' } },
+	{ SDL_SCANCODE_SEMICOLON,      { ';',  'm', '[',  '@',  '=' } },
+	{ SDL_SCANCODE_APOSTROPHE,     { '\'', '%', ']',  '#',  '{' } },
+	{ SDL_SCANCODE_COMMA,          { ',',  ';', ',',  ',',  ',' } },
+	{ SDL_SCANCODE_PERIOD,         { '.',  ':', '.',  '.',  '.' } },
+	{ SDL_SCANCODE_SLASH,          { '/',  '!', '-',  '-',  '-' } },
+	{ SDL_SCANCODE_NONUSBACKSLASH, { '\\', '<', '<',  '<',  '<' } },
+};
+
+static int IN_TranslateScancodeKey( SDL_Scancode scancode, int language )
+{
+	int i;
+
+	if ( language < 0 || language >= (int)ARRAY_LEN( s_languageKeys[0].keys ) )
+		return 0;
+
+	if ( scancode == SDL_SCANCODE_NONUSHASH )
+		scancode = SDL_SCANCODE_BACKSLASH;
+
+	for ( i = 0; i < (int)ARRAY_LEN( s_languageKeys ); i++ )
+	{
+		if ( s_languageKeys[i].scancode == scancode )
+			return s_languageKeys[i].keys[language];
+	}
+
+	return 0;
+}
+
+
+/*
+===============
+IN_ScancodeToUSChar
+
+Translate a scancode to an EN/US character, applying Shift/CapsLock.
+===============
+*/
+static int IN_ScancodeToUSChar( SDL_Scancode scancode, SDL_Keymod mod )
+{
+	static const char digits[] = "1234567890";
+	static const char shiftedDigits[] = "!@#$%^&*()";
+	int shift = ( mod & SDL_KMOD_SHIFT ) ? 1 : 0;
+	int capital = ( mod & SDL_KMOD_CAPS ) ? 1 : 0;
+	int ch;
+
+	if ( scancode >= SDL_SCANCODE_A && scancode <= SDL_SCANCODE_Z )
+	{
+		ch = 'a' + ( scancode - SDL_SCANCODE_A );
+		if ( capital ^ shift )
+			ch -= 'a' - 'A';
+		return ch;
+	}
+
+	if ( scancode >= SDL_SCANCODE_1 && scancode <= SDL_SCANCODE_0 )
+	{
+		int index = scancode - SDL_SCANCODE_1;
+		return shift ? shiftedDigits[index] : digits[index];
+	}
+
+	switch ( scancode )
+	{
+		case SDL_SCANCODE_SPACE:           return ' ';
+		case SDL_SCANCODE_MINUS:           return shift ? '_' : '-';
+		case SDL_SCANCODE_EQUALS:          return shift ? '+' : '=';
+		case SDL_SCANCODE_LEFTBRACKET:     return shift ? '{' : '[';
+		case SDL_SCANCODE_RIGHTBRACKET:    return shift ? '}' : ']';
+		case SDL_SCANCODE_BACKSLASH:
+		case SDL_SCANCODE_NONUSHASH:       return shift ? '|' : '\\';
+		case SDL_SCANCODE_SEMICOLON:       return shift ? ':' : ';';
+		case SDL_SCANCODE_APOSTROPHE:      return shift ? '"' : '\'';
+		case SDL_SCANCODE_GRAVE:           return shift ? '~' : '`';
+		case SDL_SCANCODE_COMMA:           return shift ? '<' : ',';
+		case SDL_SCANCODE_PERIOD:          return shift ? '>' : '.';
+		case SDL_SCANCODE_SLASH:           return shift ? '?' : '/';
+		case SDL_SCANCODE_NONUSBACKSLASH:  return shift ? '|' : '\\';
+		default:                           return 0;
+	}
+}
+
+
+/*
+===============
+IN_TranslateTextChar
+
+Apply the in_forceCharset rules to a text input character using the
+current layout and the scancode that generated it.
+===============
+*/
+static int IN_TranslateTextChar( int utf32, SDL_Scancode scancode, SDL_Keymod mod )
+{
+	int ch;
+
+	if ( !in_forceCharset || !in_forceCharset->integer )
+		return utf32;
+
+	// let edit control sequences pass through
+	switch ( utf32 )
+	{
+		case 'c'-'a'+1:
+		case 'v'-'a'+1:
+		case 'h'-'a'+1:
+		case 'a'-'a'+1:
+		case 'e'-'a'+1:
+		case 'n'-'a'+1:
+		case 'p'-'a'+1:
+		case 'l'-'a'+1:
+			return utf32;
+		default:
+			break;
+	}
+
+	// Mode 1 only translates non-ASCII characters; mode 2 forces EN/US.
+	if ( in_forceCharset->integer <= 1 && utf32 >= ' ' && utf32 <= 127 )
+		return utf32;
+
+	ch = IN_ScancodeToUSChar( scancode, mod );
+	return ch ? ch : utf32;
+}
+
+
+/*
+===============
+IN_IsGraveConsoleKey
+===============
+*/
+static qboolean IN_IsGraveConsoleKey( const SDL_KeyboardEvent *event )
+{
+	qboolean textInput = IN_IsTextInputContext();
+
+	// Keep characters needed for typing/color codes available in console,
+	// chat, and UI/cgame text fields. Outside those contexts this physical key
+	// is still the plug-and-play console toggle.
+	if ( event->key == '\'' || event->key == '"' )
+		return textInput ? qfalse : qtrue;
+
+	if ( event->key == '^' )
+	{
+		if ( event->mod & SDL_KMOD_SHIFT )
+			return qtrue;
+
+		return textInput ? qfalse : qtrue;
+	}
+
+	return qtrue;
+}
+
+
+/*
+===============
 IN_TranslateSDLToETKey
 ===============
 */
 static int IN_TranslateSDLToETKey( const SDL_KeyboardEvent *event, qboolean down )
 {
 	int key = 0;
+	int language = cl_language ? cl_language->integer : 0;
 
 	if ( event->scancode >= SDL_SCANCODE_1 && event->scancode <= SDL_SCANCODE_0 )
 	{
@@ -257,32 +473,15 @@ static int IN_TranslateSDLToETKey( const SDL_KeyboardEvent *event, qboolean down
 		if ( event->scancode <= SDL_SCANCODE_9 )
 			key = '1' + (event->scancode - SDL_SCANCODE_1);
 	}
-	else if ( in_forceCharset->integer > 0 )
+	else if ( in_forceCharset && in_forceCharset->integer >= 2 )
 	{
-		if ( event->scancode >= SDL_SCANCODE_A && event->scancode <= SDL_SCANCODE_Z )
-		{
-			key = 'a' + (event->scancode - SDL_SCANCODE_A);
-		}
-		else
-		{
-			switch ( (int)event->scancode )
-			{
-				case SDL_SCANCODE_MINUS:        key = '-';  break;
-				case SDL_SCANCODE_EQUALS:       key = '=';  break;
-				case SDL_SCANCODE_LEFTBRACKET:  key = '[';  break;
-				case SDL_SCANCODE_RIGHTBRACKET: key = ']';  break;
-				case SDL_SCANCODE_NONUSBACKSLASH:
-				case SDL_SCANCODE_BACKSLASH:    key = '\\'; break;
-				case SDL_SCANCODE_SEMICOLON:    key = ';';  break;
-				case SDL_SCANCODE_APOSTROPHE:   key = '\''; break;
-				case SDL_SCANCODE_COMMA:        key = ',';  break;
-				case SDL_SCANCODE_PERIOD:       key = '.';  break;
-				case SDL_SCANCODE_SLASH:        key = '/';  break;
-				default:
-					/* key = 0 */
-					break;
-			}
-		}
+		// Force EN/US keyboard layout
+		key = IN_TranslateScancodeKey( event->scancode, 0 );
+	}
+	else if ( language >= 1 && language <= 4 )
+	{
+		// Match the selected game language layout used by the native backend
+		key = IN_TranslateScancodeKey( event->scancode, language );
 	}
 
 	if( !key && event->key >= SDLK_SPACE && event->key < SDLK_DELETE )
@@ -392,15 +591,20 @@ static int IN_TranslateSDLToETKey( const SDL_KeyboardEvent *event, qboolean down
 		}
 	}
 
+	if ( !key )
+	{
+		// Localized layouts may produce non-ASCII characters on keys that
+		// still need to be usable for binds; fall back to the EN/US layout.
+		key = IN_TranslateScancodeKey( event->scancode, 0 );
+	}
+
 	if( in_keyboardDebug->integer )
 		IN_PrintKey( event, key, down );
 
 	// Key under escape, left of 1, above Tab
-	// Except if we are on Brazilian keyboard layout because that matches quotes
-	// Which would make typing in console hard if you wanted to insert quotes
-	// Also layouts which have the ^ character require the shift key to be held
-
-	if ( event->scancode == SDL_SCANCODE_GRAVE && ((event->key != '\'' && event->key != '"' && event->key != '^') || (event->key == '^' && (event->mod & SDL_KMOD_SHIFT))) )
+	// Prefer this as the plug-and-play console key, except while typing when
+	// the layout needs it for text such as ^ color codes or quotes.
+	if ( event->scancode == SDL_SCANCODE_GRAVE && IN_IsGraveConsoleKey( event ) )
 	{
 		// Console keys can't be bound or generate characters
 
@@ -498,7 +702,7 @@ static void IN_DeactivateMouse( void )
 {
 	const char* drv = SDL_GetCurrentVideoDriver();
 
-	if ( !mouseAvailable )
+	if ( !mouseAvailable && !mouseActive )
 		return;
 
 	if ( mouseActive )
@@ -560,13 +764,350 @@ static const int hat_keys[16] = {
 };
 
 
+#define MAX_JOYSTICK_BUTTONS 32
+
+static const int gamepadNegKeys[SDL_GAMEPAD_AXIS_COUNT] = {
+	K_PAD0_LEFTSTICK_LEFT, K_PAD0_LEFTSTICK_UP, K_PAD0_RIGHTSTICK_LEFT,
+	K_PAD0_RIGHTSTICK_UP, 0, 0
+};
+static const int gamepadPosKeys[SDL_GAMEPAD_AXIS_COUNT] = {
+	K_PAD0_LEFTSTICK_RIGHT, K_PAD0_LEFTSTICK_DOWN, K_PAD0_RIGHTSTICK_RIGHT,
+	K_PAD0_RIGHTSTICK_DOWN, K_PAD0_LEFTTRIGGER, K_PAD0_RIGHTTRIGGER
+};
+
 struct
 {
-	qboolean buttons[SDL_GAMEPAD_BUTTON_COUNT + 1]; // +1 because old max was 16, current SDL_GAMEPAD_BUTTON_COUNT is 26
+	qboolean buttons[MAX_JOYSTICK_BUTTONS];
+	int buttonKeys[MAX_JOYSTICK_BUTTONS];
+	int axisKeys[MAX_JOYSTICK_AXIS][2];
+	int analogAxes[MAX_JOYSTICK_AXIS];
 	unsigned int oldaxes;
 	int oldaaxes[MAX_JOYSTICK_AXIS];
 	unsigned int oldhats;
 } stick_state;
+
+static qboolean joystickAnalogModeInitialized = qfalse;
+static qboolean joystickAnalogMode = qfalse;
+
+
+/*
+===============
+IN_QueueHatDirection
+===============
+*/
+static void IN_QueueHatDirection( int index, Uint8 hat, qboolean down )
+{
+	int base = index * 4;
+
+	switch ( hat )
+	{
+		case SDL_HAT_UP:
+			Com_QueueEvent( in_eventTime, SE_KEY, hat_keys[base + 0], down, 0, NULL );
+			break;
+		case SDL_HAT_RIGHT:
+			Com_QueueEvent( in_eventTime, SE_KEY, hat_keys[base + 1], down, 0, NULL );
+			break;
+		case SDL_HAT_DOWN:
+			Com_QueueEvent( in_eventTime, SE_KEY, hat_keys[base + 2], down, 0, NULL );
+			break;
+		case SDL_HAT_LEFT:
+			Com_QueueEvent( in_eventTime, SE_KEY, hat_keys[base + 3], down, 0, NULL );
+			break;
+		case SDL_HAT_RIGHTUP:
+			Com_QueueEvent( in_eventTime, SE_KEY, hat_keys[base + 0], down, 0, NULL );
+			Com_QueueEvent( in_eventTime, SE_KEY, hat_keys[base + 1], down, 0, NULL );
+			break;
+		case SDL_HAT_RIGHTDOWN:
+			Com_QueueEvent( in_eventTime, SE_KEY, hat_keys[base + 2], down, 0, NULL );
+			Com_QueueEvent( in_eventTime, SE_KEY, hat_keys[base + 1], down, 0, NULL );
+			break;
+		case SDL_HAT_LEFTUP:
+			Com_QueueEvent( in_eventTime, SE_KEY, hat_keys[base + 0], down, 0, NULL );
+			Com_QueueEvent( in_eventTime, SE_KEY, hat_keys[base + 3], down, 0, NULL );
+			break;
+		case SDL_HAT_LEFTDOWN:
+			Com_QueueEvent( in_eventTime, SE_KEY, hat_keys[base + 2], down, 0, NULL );
+			Com_QueueEvent( in_eventTime, SE_KEY, hat_keys[base + 3], down, 0, NULL );
+			break;
+		default:
+			break;
+	}
+}
+
+
+/*
+===============
+IN_ProcessJoystickHats
+===============
+*/
+static void IN_ProcessJoystickHats( unsigned int hats )
+{
+	int i;
+
+	if ( hats == stick_state.oldhats )
+		return;
+
+	for ( i = 0; i < 4; i++ )
+	{
+		Uint8 oldhat = ( (Uint8 *)&stick_state.oldhats )[i];
+		Uint8 newhat = ( (Uint8 *)&hats )[i];
+
+		if ( oldhat == newhat )
+			continue;
+
+		IN_QueueHatDirection( i, oldhat, qfalse );
+		IN_QueueHatDirection( i, newhat, qtrue );
+	}
+
+	stick_state.oldhats = hats;
+}
+
+
+/*
+===============
+IN_ReleaseJoystickState
+===============
+*/
+static void IN_ReleaseJoystickState( void )
+{
+	int i;
+
+	in_eventTime = Sys_Milliseconds();
+
+	for ( i = 0; i < MAX_JOYSTICK_BUTTONS; i++ )
+	{
+		if ( stick_state.buttons[i] && stick_state.buttonKeys[i] ) {
+			Com_QueueEvent( in_eventTime, SE_KEY, stick_state.buttonKeys[i], qfalse, 0, NULL );
+		}
+	}
+
+	for ( i = 0; i < MAX_JOYSTICK_AXIS; i++ )
+	{
+		if ( stick_state.axisKeys[i][0] ) {
+			Com_QueueEvent( in_eventTime, SE_KEY, stick_state.axisKeys[i][0], qfalse, 0, NULL );
+		}
+		if ( stick_state.axisKeys[i][1] ) {
+			Com_QueueEvent( in_eventTime, SE_KEY, stick_state.axisKeys[i][1], qfalse, 0, NULL );
+		}
+		if ( stick_state.analogAxes[i] ) {
+			Com_QueueEvent( in_eventTime, SE_JOYSTICK_AXIS, i, 0, 0, NULL );
+		}
+	}
+
+	for ( i = 0; i < 16; i++ )
+	{
+		if ( stick_state.oldaxes & ( 1u << i ) ) {
+			Com_QueueEvent( in_eventTime, SE_KEY, joy_keys[i], qfalse, 0, NULL );
+		}
+	}
+
+	IN_ProcessJoystickHats( 0 );
+	memset( &stick_state, 0, sizeof( stick_state ) );
+}
+
+
+/*
+===============
+IN_ResetJoystickState
+===============
+*/
+static void IN_ResetJoystickState( void )
+{
+	int i;
+
+	in_eventTime = Sys_Milliseconds();
+
+	for ( i = 0; i < MAX_JOYSTICK_AXIS; i++ )
+	{
+		if ( stick_state.analogAxes[i] ) {
+			Com_QueueEvent( in_eventTime, SE_JOYSTICK_AXIS, i, 0, 0, NULL );
+		}
+	}
+
+	memset( &stick_state, 0, sizeof( stick_state ) );
+}
+
+
+/*
+===============
+IN_InitJoystickSubsystem
+===============
+*/
+static qboolean IN_InitJoystickSubsystem( void )
+{
+	qboolean initialized = qfalse;
+
+	// SDL_INIT_GAMEPAD implies SDL_INIT_JOYSTICK, but initialize both
+	// explicitly so generic joysticks work even if gamepad setup fails.
+	if ( SDL_WasInit( SDL_INIT_JOYSTICK ) ) {
+		initialized = qtrue;
+	} else {
+		Com_DPrintf( "Calling SDL_InitSubSystem(SDL_INIT_JOYSTICK)...\n" );
+		if ( SDL_InitSubSystem( SDL_INIT_JOYSTICK ) ) {
+			joystickSubsystemInitialized = qtrue;
+			initialized = qtrue;
+			Com_DPrintf( "SDL_InitSubSystem(SDL_INIT_JOYSTICK) passed.\n" );
+		} else {
+			Com_DPrintf( "SDL_InitSubSystem(SDL_INIT_JOYSTICK) failed: %s\n", SDL_GetError() );
+		}
+	}
+
+	if ( SDL_WasInit( SDL_INIT_GAMEPAD ) ) {
+		initialized = qtrue;
+	} else {
+		Com_DPrintf( "Calling SDL_InitSubSystem(SDL_INIT_GAMEPAD)...\n" );
+		if ( SDL_InitSubSystem( SDL_INIT_GAMEPAD ) ) {
+			gamepadSubsystemInitialized = qtrue;
+			initialized = qtrue;
+			Com_DPrintf( "SDL_InitSubSystem(SDL_INIT_GAMEPAD) passed.\n" );
+		} else {
+			Com_DPrintf( "SDL_InitSubSystem(SDL_INIT_GAMEPAD) failed: %s\n", SDL_GetError() );
+		}
+	}
+
+	if ( initialized ) {
+		SDL_SetJoystickEventsEnabled( true );
+		SDL_SetGamepadEventsEnabled( true );
+	}
+
+	return initialized;
+}
+
+
+/*
+===============
+IN_ShutdownJoystickSubsystem
+===============
+*/
+static void IN_ShutdownJoystickSubsystem( void )
+{
+	if ( gamepadSubsystemInitialized ) {
+		SDL_QuitSubSystem( SDL_INIT_GAMEPAD );
+		gamepadSubsystemInitialized = qfalse;
+	}
+
+	if ( joystickSubsystemInitialized ) {
+		SDL_QuitSubSystem( SDL_INIT_JOYSTICK );
+		joystickSubsystemInitialized = qfalse;
+	}
+}
+
+
+/*
+===============
+IN_CloseJoystick
+===============
+*/
+static void IN_CloseJoystick( void )
+{
+	IN_ReleaseJoystickState();
+
+	if ( gamepad ) {
+		SDL_CloseGamepad( gamepad );
+		gamepad = NULL;
+	}
+
+	if ( stick ) {
+		SDL_CloseJoystick( stick );
+		stick = NULL;
+	}
+
+	stickInstance = 0;
+}
+
+
+/*
+===============
+IN_UpdateAvailableJoysticks
+===============
+*/
+static void IN_UpdateAvailableJoysticks( void )
+{
+	SDL_JoystickID *sticks;
+	int numJoysticks = 0;
+	int i;
+	char buf[16384] = "";
+
+	sticks = SDL_GetJoysticks( &numJoysticks );
+	if ( sticks ) {
+		Com_DPrintf( "%d possible joysticks\n", numJoysticks );
+		for ( i = 0; i < numJoysticks; i++ ) {
+			const char *name = SDL_GetJoystickNameForID( sticks[i] );
+			Q_strcat( buf, sizeof( buf ), name ? name : "[unknown joystick]" );
+			Q_strcat( buf, sizeof( buf ), "\n" );
+		}
+		SDL_free( sticks );
+	}
+
+	// Update cvar on in_restart or controller add/remove.
+	Cvar_Set( "in_availableJoysticks", buf );
+}
+
+
+/*
+===============
+IN_OpenSelectedJoystick
+===============
+*/
+static void IN_OpenSelectedJoystick( void )
+{
+	SDL_JoystickID *sticks;
+	int numJoysticks = 0;
+	SDL_JoystickID joyid;
+	int index;
+
+	if ( !in_joystick->integer )
+		return;
+
+	if ( !IN_InitJoystickSubsystem() )
+		return;
+
+	sticks = SDL_GetJoysticks( &numJoysticks );
+	if ( !sticks || numJoysticks <= 0 ) {
+		if ( sticks )
+			SDL_free( sticks );
+		Com_DPrintf( "No joysticks available.\n" );
+		return;
+	}
+
+	if ( in_joystickNo->integer < 0 || in_joystickNo->integer >= numJoysticks )
+		Cvar_Set( "in_joystickNo", "0" );
+
+	index = in_joystickNo->integer;
+	if ( index < 0 || index >= numJoysticks )
+		index = 0;
+
+	joyid = sticks[index];
+	SDL_free( sticks );
+
+	stick = SDL_OpenJoystick( joyid );
+	if ( stick == NULL ) {
+		Com_DPrintf( "No joystick opened: %s\n", SDL_GetError() );
+		return;
+	}
+
+	stickInstance = joyid;
+
+	if ( SDL_IsGamepad( joyid ) ) {
+		gamepad = SDL_OpenGamepad( joyid );
+		if ( gamepad == NULL ) {
+			Com_DPrintf( "Gamepad open failed: %s\n", SDL_GetError() );
+		}
+	}
+
+	Com_DPrintf( "Joystick %d (ID:%u) opened\n", index, (unsigned int)joyid );
+	Com_DPrintf( "Name:         %s\n", SDL_GetJoystickName( stick ) ? SDL_GetJoystickName( stick ) : "[unknown joystick]" );
+	Com_DPrintf( "Axes:         %d\n", SDL_GetNumJoystickAxes( stick ) );
+	Com_DPrintf( "Hats:         %d\n", SDL_GetNumJoystickHats( stick ) );
+	Com_DPrintf( "Buttons:      %d\n", SDL_GetNumJoystickButtons( stick ) );
+	Com_DPrintf( "Balls:        %d\n", SDL_GetNumJoystickBalls( stick ) );
+	Com_DPrintf( "Use Analog:   %s\n", in_joystickUseAnalog->integer ? "Yes" : "No" );
+	Com_DPrintf( "Threshold:    %f\n", in_joystickThreshold->value );
+	Com_DPrintf( "Is gamepad:   %s\n", gamepad ? "Yes" : "No" );
+	if ( gamepad ) {
+		Com_DPrintf( "Gamepad Type: %s\n", SDL_GetGamepadStringForType( SDL_GetGamepadType( gamepad ) ) );
+	}
+}
 
 
 /*
@@ -576,113 +1117,20 @@ IN_InitJoystick
 */
 static void IN_InitJoystick( void )
 {
-	int i = 0;
-	int numJoysticks = 0;
-	SDL_JoystickID *sticks = NULL, joyid = 0;
-	char buf[16384] = "";
-	cvar_t *cv;
+	IN_CloseJoystick();
 
-	if (gamepad)
-		SDL_CloseGamepad(gamepad);
+	if ( !IN_InitJoystickSubsystem() )
+		return;
 
-	if (stick != NULL)
-		SDL_CloseJoystick(stick);
+	IN_UpdateAvailableJoysticks();
 
-	stick = NULL;
-	gamepad = NULL;
-	stickInstance = 0;
-	memset(&stick_state, 0, sizeof(stick_state));
-
-	// SDL 2.0.4 requires SDL_INIT_JOYSTICK to be initialized separately from
-	// SDL_INIT_GAMEPAD for SDL_JoystickOpen() to work correctly,
-	// despite https://wiki.libsdl.org/SDL_Init (retrieved 2016-08-16)
-	// indicating SDL_INIT_JOYSTICK should be initialized automatically.
-	if (!SDL_WasInit(SDL_INIT_JOYSTICK))
-	{
-		Com_DPrintf("Calling SDL_Init(SDL_INIT_JOYSTICK)...\n");
-		if (!SDL_Init(SDL_INIT_JOYSTICK))
-		{
-			Com_DPrintf("SDL_Init(SDL_INIT_JOYSTICK) failed: %s\n", SDL_GetError());
-			return;
-		}
-		Com_DPrintf("SDL_Init(SDL_INIT_JOYSTICK) passed.\n");
-	}
-
-	if (!SDL_WasInit(SDL_INIT_GAMEPAD))
-	{
-		Com_DPrintf("Calling SDL_Init(SDL_INIT_GAMEPAD)...\n");
-		if (!SDL_Init(SDL_INIT_GAMEPAD))
-		{
-			Com_DPrintf("SDL_Init(SDL_INIT_GAMEPAD) failed: %s\n", SDL_GetError());
-			return;
-		}
-		Com_DPrintf("SDL_Init(SDL_INIT_GAMEPAD) passed.\n");
-	}
-
-	sticks = SDL_GetJoysticks(&numJoysticks);
-	if( sticks != NULL ) {
-		Com_DPrintf("%d possible joysticks\n", numJoysticks);
-	}
-
-	// Print list and build cvar to allow ui to select joystick.
-	for (i = 0; i < numJoysticks; i++)
-	{
-		const char *name = SDL_GetJoystickNameForID(sticks[i]);
-		Q_strcat(buf, sizeof(buf), name ? name : "[unknown joystick]");
-		Q_strcat(buf, sizeof(buf), "\n");
-	}
-
-	cv = Cvar_Get( "in_availableJoysticks", "", CVAR_ROM );
-	Cvar_SetDescription( cv, "List of available Joysticks" );
-
-	// Update cvar on in_restart or controller add/remove.
-	Cvar_Set( "in_availableJoysticks", buf );
-
-	if( !in_joystick->integer ) {
+	if ( !in_joystick->integer ) {
 		Com_DPrintf( "Joystick is not active.\n" );
-		SDL_free(sticks);
-		SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
-		SDL_QuitSubSystem(SDL_INIT_JOYSTICK);
+		IN_ShutdownJoystickSubsystem();
 		return;
 	}
 
-	in_joystickNo = Cvar_Get( "in_joystickNo", "0", CVAR_ARCHIVE );
-	Cvar_SetDescription( in_joystickNo, "Select which joystick to use" );
-	if( in_joystickNo->integer < 0 || in_joystickNo->integer >= numJoysticks )
-		Cvar_Set( "in_joystickNo", "0" );
-
-	in_joystickUseAnalog = Cvar_Get( "in_joystickUseAnalog", "0", CVAR_ARCHIVE );
-	Cvar_SetDescription( in_joystickUseAnalog, "Do not translate joystick axis events to keyboard commands" );
-	in_joystickThreshold = Cvar_Get( "joy_threshold", "0.15", CVAR_ARCHIVE );
-
-	joyid = sticks[in_joystickNo->integer];
-	SDL_free(sticks);
-
-	stick = SDL_OpenJoystick( joyid );
-
-	if (stick == NULL) {
-		Com_DPrintf( "No joystick opened: %s\n", SDL_GetError() );
-		return;
-	}
-
-	if (SDL_IsGamepad(joyid))
-		gamepad = SDL_OpenGamepad(joyid);
-
-	Com_DPrintf( "Joystick %d (ID:%d) opened\n", in_joystickNo->integer, joyid );
-	Com_DPrintf( "Name:         %s\n", SDL_GetJoystickName(stick) );
-	Com_DPrintf( "Axes:         %d\n", SDL_GetNumJoystickAxes(stick) );
-	Com_DPrintf( "Hats:         %d\n", SDL_GetNumJoystickHats(stick) );
-	Com_DPrintf( "Buttons:      %d\n", SDL_GetNumJoystickButtons(stick) );
-	Com_DPrintf( "Balls:        %d\n", SDL_GetNumJoystickBalls(stick) );
-	Com_DPrintf( "Use Analog:   %s\n", in_joystickUseAnalog->integer ? "Yes" : "No" );
-	Com_DPrintf( "Threshold:    %f\n", in_joystickThreshold->value );
-	Com_DPrintf( "Is gamepad:   %s\n", gamepad ? "Yes" : "No" );
-	if( gamepad ) {
-		Com_DPrintf( "Gamepad Type: %s\n", SDL_GetGamepadStringForType(SDL_GetGamepadType(gamepad)) );
-	}
-
-	SDL_SetJoystickEventsEnabled(true); //SDL_JoystickEventState(SDL_QUERY);
-	SDL_SetGamepadEventsEnabled(true); //SDL_GamepadEventState(SDL_QUERY);
+	IN_OpenSelectedJoystick();
 }
 
 
@@ -693,26 +1141,42 @@ IN_ShutdownJoystick
 */
 static void IN_ShutdownJoystick( void )
 {
-	if ( !SDL_WasInit( SDL_INIT_GAMEPAD ) )
+	IN_CloseJoystick();
+	IN_ShutdownJoystickSubsystem();
+}
+
+
+/*
+===============
+IN_HandleJoystickDeviceEvent
+===============
+*/
+static void IN_HandleJoystickDeviceEvent( SDL_JoystickID which, qboolean removed )
+{
+	if ( !in_joystick->integer )
 		return;
 
-	if ( !SDL_WasInit( SDL_INIT_JOYSTICK ) )
+	if ( removed ) {
+		if ( which == stickInstance ) {
+			IN_CloseJoystick();
+			IN_UpdateAvailableJoysticks();
+			IN_OpenSelectedJoystick();
+		} else {
+			IN_UpdateAvailableJoysticks();
+		}
 		return;
-
-	if (gamepad)
-	{
-		SDL_CloseGamepad(gamepad);
-		gamepad = NULL;
 	}
 
-	if (stick)
-	{
-		SDL_CloseJoystick(stick);
-		stick = NULL;
-	}
+	IN_UpdateAvailableJoysticks();
 
-	SDL_QuitSubSystem(SDL_INIT_GAMEPAD);
-	SDL_QuitSubSystem(SDL_INIT_JOYSTICK);
+	if ( !stick ) {
+		IN_OpenSelectedJoystick();
+	} else if ( !gamepad && which == stickInstance && SDL_IsGamepad( which ) ) {
+		gamepad = SDL_OpenGamepad( which );
+		if ( !gamepad ) {
+			Com_DPrintf( "Gamepad open failed: %s\n", SDL_GetError() );
+		}
+	}
 }
 
 
@@ -790,7 +1254,7 @@ static qboolean KeyToAxisAndSign(int keynum, int *outAxis, int *outSign)
 IN_GamepadButtonToKey
 
 Map an SDL gamepad button to an engine key; return 0 for buttons without
-a corresponding engine key (GUIDE, MISC2..MISC6).
+a corresponding engine key (MISC2..MISC6).
 ===============
 */
 static int IN_GamepadButtonToKey( int button )
@@ -801,6 +1265,7 @@ static int IN_GamepadButtonToKey( int button )
 		case SDL_GAMEPAD_BUTTON_WEST:           return K_PAD0_X;
 		case SDL_GAMEPAD_BUTTON_NORTH:          return K_PAD0_Y;
 		case SDL_GAMEPAD_BUTTON_BACK:           return K_PAD0_BACK;
+		case SDL_GAMEPAD_BUTTON_GUIDE:          return K_PAD0_GUIDE;
 		case SDL_GAMEPAD_BUTTON_START:          return K_PAD0_START;
 		case SDL_GAMEPAD_BUTTON_LEFT_STICK:     return K_PAD0_LEFTSTICK_CLICK;
 		case SDL_GAMEPAD_BUTTON_RIGHT_STICK:    return K_PAD0_RIGHTSTICK_CLICK;
@@ -820,6 +1285,26 @@ static int IN_GamepadButtonToKey( int button )
 	}
 }
 
+
+/*
+===============
+IN_GamepadButtonToUIKey
+===============
+*/
+static int IN_GamepadButtonToUIKey( SDL_GamepadButton button )
+{
+	switch ( button ) {
+		case SDL_GAMEPAD_BUTTON_SOUTH:       return K_MOUSE1;
+		case SDL_GAMEPAD_BUTTON_EAST:
+		case SDL_GAMEPAD_BUTTON_BACK:        return K_ESCAPE;
+		case SDL_GAMEPAD_BUTTON_DPAD_UP:     return K_UPARROW;
+		case SDL_GAMEPAD_BUTTON_DPAD_DOWN:   return K_DOWNARROW;
+		case SDL_GAMEPAD_BUTTON_DPAD_LEFT:   return K_LEFTARROW;
+		case SDL_GAMEPAD_BUTTON_DPAD_RIGHT:  return K_RIGHTARROW;
+		default:                             return IN_GamepadButtonToKey( button );
+	}
+}
+
 /*
 ===============
 IN_GamepadMove
@@ -831,9 +1316,16 @@ static void IN_GamepadMove( void )
 	int translatedAxes[MAX_JOYSTICK_AXIS];
 	qboolean translatedAxesSet[MAX_JOYSTICK_AXIS];
 	qboolean uiConvert = qfalse;
+	float threshold = in_joystickThreshold->value;
 
 	SDL_UpdateGamepads();
-	
+
+	// ignore out-of-range values so the dead zone scaling below cannot divide by zero
+	if ( threshold < 0.0f )
+		threshold = 0.0f;
+	else if ( threshold > 1.0f )
+		threshold = 1.0f;
+
 	if ( Key_GetCatcher() & KEYCATCH_UI ) {
 		if ( uivm && !VM_Call( uivm, UI_WANTSBINDKEYS ) ) {
 			uiConvert = qtrue;
@@ -841,43 +1333,27 @@ static void IN_GamepadMove( void )
 	}
 
 	// check buttons
-	for (i = 0; i < SDL_GAMEPAD_BUTTON_COUNT; i++)
+	for ( i = 0; i < SDL_GAMEPAD_BUTTON_COUNT; i++ )
 	{
-		SDL_GamepadButton button = (SDL_GamepadButton)(SDL_GAMEPAD_BUTTON_SOUTH + i);
-		qboolean pressed = SDL_GetGamepadButton(gamepad, button);
-		if (pressed != stick_state.buttons[i])
+		SDL_GamepadButton button = (SDL_GamepadButton)( SDL_GAMEPAD_BUTTON_SOUTH + i );
+		qboolean pressed = SDL_GetGamepadButton( gamepad, button );
+
+		if ( pressed != stick_state.buttons[i] )
 		{
-			int key = IN_GamepadButtonToKey( button );
-			if ( uiConvert ) {
-				switch( button ) {
-					case SDL_GAMEPAD_BUTTON_SOUTH:
-						Com_QueueEvent(in_eventTime, SE_KEY, K_MOUSE1, pressed, 0, NULL);
-						break;
-					case SDL_GAMEPAD_BUTTON_EAST:
-					case SDL_GAMEPAD_BUTTON_BACK:
-						Com_QueueEvent(in_eventTime, SE_KEY, K_ESCAPE, pressed, 0, NULL);
-						break;
-					case SDL_GAMEPAD_BUTTON_DPAD_UP:
-						Com_QueueEvent(in_eventTime, SE_KEY, K_UPARROW, pressed, 0, NULL);
-						break;
-					case SDL_GAMEPAD_BUTTON_DPAD_DOWN:
-						Com_QueueEvent(in_eventTime, SE_KEY, K_DOWNARROW, pressed, 0, NULL);
-						break;
-					case SDL_GAMEPAD_BUTTON_DPAD_LEFT:
-						Com_QueueEvent(in_eventTime, SE_KEY, K_LEFTARROW, pressed, 0, NULL);
-						break;
-					case SDL_GAMEPAD_BUTTON_DPAD_RIGHT:
-						Com_QueueEvent(in_eventTime, SE_KEY, K_RIGHTARROW, pressed, 0, NULL);
-						break;
-					default:
-						if ( key ) {
-							Com_QueueEvent(in_eventTime, SE_KEY, key, pressed, 0, NULL);
-						}
-						break;
+			if ( pressed ) {
+				int key = uiConvert ? IN_GamepadButtonToUIKey( button ) : IN_GamepadButtonToKey( button );
+				stick_state.buttonKeys[i] = key;
+				if ( key ) {
+					Com_QueueEvent( in_eventTime, SE_KEY, key, qtrue, 0, NULL );
 				}
-			}
-			else if ( key ) {
-				Com_QueueEvent(in_eventTime, SE_KEY, key, pressed, 0, NULL);
+			} else {
+				// release the key that was generated when the button was pressed,
+				// even if the UI catcher state changed while it was held
+				int key = stick_state.buttonKeys[i];
+				stick_state.buttonKeys[i] = 0;
+				if ( key ) {
+					Com_QueueEvent( in_eventTime, SE_KEY, key, qfalse, 0, NULL );
+				}
 			}
 			stick_state.buttons[i] = pressed;
 		}
@@ -885,9 +1361,9 @@ static void IN_GamepadMove( void )
 
 	// must defer translated axes until all real axes are processed
 	// must be done this way to prevent a later mapped axis from zeroing out a previous one
-	if (in_joystickUseAnalog->integer)
+	if ( in_joystickUseAnalog->integer )
 	{
-		for (i = 0; i < MAX_JOYSTICK_AXIS; i++)
+		for ( i = 0; i < MAX_JOYSTICK_AXIS; i++ )
 		{
 			translatedAxes[i] = 0;
 			translatedAxesSet[i] = qfalse;
@@ -895,59 +1371,60 @@ static void IN_GamepadMove( void )
 	}
 
 	// check axes
-	for (i = 0; i < SDL_GAMEPAD_AXIS_COUNT; i++)
+	for ( i = 0; i < SDL_GAMEPAD_AXIS_COUNT; i++ )
 	{
-		int axis = SDL_GetGamepadAxis(gamepad, SDL_GAMEPAD_AXIS_LEFTX + i);
+		int axis = SDL_GetGamepadAxis( gamepad, SDL_GAMEPAD_AXIS_LEFTX + i );
 		int oldAxis = stick_state.oldaaxes[i];
+		float f = 0.0f;
 
 		// Smoothly ramp from dead zone to maximum value
-		float f = ((float)abs(axis) / 32767.0f - in_joystickThreshold->value) / (1.0f - in_joystickThreshold->value);
+		if ( threshold < 1.0f ) {
+			f = ((float)abs(axis) / 32767.0f - threshold) / (1.0f - threshold);
+			if ( f < 0.0f )
+				f = 0.0f;
+			else if ( f > 1.0f )
+				f = 1.0f;
+		}
 
-		if (f < 0.0f)
-			f = 0.0f;
+		axis = (int)( 32767 * ( ( axis < 0 ) ? -f : f ) );
 
-		axis = (int)(32767 * ((axis < 0) ? -f : f));
-
-		if (axis != oldAxis)
+		if ( axis != oldAxis )
 		{
-			const int negMap[SDL_GAMEPAD_AXIS_COUNT] = { K_PAD0_LEFTSTICK_LEFT,  K_PAD0_LEFTSTICK_UP,   K_PAD0_RIGHTSTICK_LEFT,  K_PAD0_RIGHTSTICK_UP, 0, 0 };
-			const int posMap[SDL_GAMEPAD_AXIS_COUNT] = { K_PAD0_LEFTSTICK_RIGHT, K_PAD0_LEFTSTICK_DOWN, K_PAD0_RIGHTSTICK_RIGHT, K_PAD0_RIGHTSTICK_DOWN, K_PAD0_LEFTTRIGGER, K_PAD0_RIGHTTRIGGER };
-
 			qboolean posAnalog = qfalse, negAnalog = qfalse;
-			int negKey = negMap[i];
-			int posKey = posMap[i];
+			int negKey = gamepadNegKeys[i];
+			int posKey = gamepadPosKeys[i];
 
-			if (in_joystickUseAnalog->integer)
+			if ( in_joystickUseAnalog->integer )
 			{
 				int posAxis = 0, posSign = 0, negAxis = 0, negSign = 0;
 
 				// get axes and axes signs for keys if available
-				posAnalog = KeyToAxisAndSign(posKey, &posAxis, &posSign);
-				negAnalog = KeyToAxisAndSign(negKey, &negAxis, &negSign);
+				posAnalog = KeyToAxisAndSign( posKey, &posAxis, &posSign );
+				negAnalog = KeyToAxisAndSign( negKey, &negAxis, &negSign );
 
 				// positive to negative/neutral -> keyup if axis hasn't yet been set
-				if (posAnalog && !translatedAxesSet[posAxis] && oldAxis > 0 && axis <= 0)
+				if ( posAnalog && !translatedAxesSet[posAxis] && oldAxis > 0 && axis <= 0 )
 				{
 					translatedAxes[posAxis] = 0;
 					translatedAxesSet[posAxis] = qtrue;
 				}
 
 				// negative to positive/neutral -> keyup if axis hasn't yet been set
-				if (negAnalog && !translatedAxesSet[negAxis] && oldAxis < 0 && axis >= 0)
+				if ( negAnalog && !translatedAxesSet[negAxis] && oldAxis < 0 && axis >= 0 )
 				{
 					translatedAxes[negAxis] = 0;
 					translatedAxesSet[negAxis] = qtrue;
 				}
 
 				// negative/neutral to positive -> keydown
-				if (posAnalog && axis > 0)
+				if ( posAnalog && axis > 0 )
 				{
 					translatedAxes[posAxis] = axis * posSign;
 					translatedAxesSet[posAxis] = qtrue;
 				}
 
 				// positive/neutral to negative -> keydown
-				if (negAnalog && axis < 0)
+				if ( negAnalog && axis < 0 )
 				{
 					translatedAxes[negAxis] = -axis * negSign;
 					translatedAxesSet[negAxis] = qtrue;
@@ -957,32 +1434,42 @@ static void IN_GamepadMove( void )
 			// keyups first so they get overridden by keydowns later
 
 			// positive to negative/neutral -> keyup
-			if (!posAnalog && posKey && oldAxis > 0 && axis <= 0)
-				Com_QueueEvent(in_eventTime, SE_KEY, posKey, qfalse, 0, NULL);
+			if ( !posAnalog && posKey && oldAxis > 0 && axis <= 0 ) {
+				Com_QueueEvent( in_eventTime, SE_KEY, posKey, qfalse, 0, NULL );
+				stick_state.axisKeys[i][1] = 0;
+			}
 
 			// negative to positive/neutral -> keyup
-			if (!negAnalog && negKey && oldAxis < 0 && axis >= 0)
-				Com_QueueEvent(in_eventTime, SE_KEY, negKey, qfalse, 0, NULL);
+			if ( !negAnalog && negKey && oldAxis < 0 && axis >= 0 ) {
+				Com_QueueEvent( in_eventTime, SE_KEY, negKey, qfalse, 0, NULL );
+				stick_state.axisKeys[i][0] = 0;
+			}
 
 			// negative/neutral to positive -> keydown
-			if (!posAnalog && posKey && oldAxis <= 0 && axis > 0)
-				Com_QueueEvent(in_eventTime, SE_KEY, posKey, qtrue, 0, NULL);
+			if ( !posAnalog && posKey && oldAxis <= 0 && axis > 0 ) {
+				Com_QueueEvent( in_eventTime, SE_KEY, posKey, qtrue, 0, NULL );
+				stick_state.axisKeys[i][1] = posKey;
+			}
 
 			// positive/neutral to negative -> keydown
-			if (!negAnalog && negKey && oldAxis >= 0 && axis < 0)
-				Com_QueueEvent(in_eventTime, SE_KEY, negKey, qtrue, 0, NULL);
+			if ( !negAnalog && negKey && oldAxis >= 0 && axis < 0 ) {
+				Com_QueueEvent( in_eventTime, SE_KEY, negKey, qtrue, 0, NULL );
+				stick_state.axisKeys[i][0] = negKey;
+			}
 
 			stick_state.oldaaxes[i] = axis;
 		}
 	}
 
 	// set translated axes
-	if (in_joystickUseAnalog->integer)
+	if ( in_joystickUseAnalog->integer )
 	{
-		for (i = 0; i < MAX_JOYSTICK_AXIS; i++)
+		for ( i = 0; i < MAX_JOYSTICK_AXIS; i++ )
 		{
-			if (translatedAxesSet[i])
-				Com_QueueEvent(in_eventTime, SE_JOYSTICK_AXIS, i, translatedAxes[i], 0, NULL);
+			if ( translatedAxesSet[i] ) {
+				Com_QueueEvent( in_eventTime, SE_JOYSTICK_AXIS, i, translatedAxes[i], 0, NULL );
+				stick_state.analogAxes[i] = translatedAxes[i];
+			}
 		}
 	}
 }
@@ -1001,6 +1488,14 @@ static void IN_JoyMove( void )
 	int i = 0;
 
 	in_eventTime = Sys_Milliseconds();
+
+	// switching analog mode at runtime must not leave keys or axes stuck
+	if ( !joystickAnalogModeInitialized || joystickAnalogMode != ( in_joystickUseAnalog->integer != 0 ) ) {
+		joystickAnalogMode = ( in_joystickUseAnalog->integer != 0 );
+		joystickAnalogModeInitialized = qtrue;
+		IN_ReleaseJoystickState();
+		in_eventTime = Sys_Milliseconds();
+	}
 
 	if (gamepad)
 	{
@@ -1043,15 +1538,18 @@ static void IN_JoyMove( void )
 	total = SDL_GetNumJoystickButtons(stick);
 	if (total > 0)
 	{
-		if (total > ARRAY_LEN(stick_state.buttons))
-			total = ARRAY_LEN(stick_state.buttons);
+		if (total > MAX_JOYSTICK_BUTTONS)
+			total = MAX_JOYSTICK_BUTTONS;
 		for (i = 0; i < total; i++)
 		{
 			qboolean pressed = (SDL_GetJoystickButton(stick, i) != 0);
 			if (pressed != stick_state.buttons[i])
 			{
-				Com_QueueEvent( in_eventTime, SE_KEY, K_JOY1 + i, pressed, 0, NULL );
+				int key = pressed ? (K_JOY1 + i) : stick_state.buttonKeys[i];
+				if ( key )
+					Com_QueueEvent( in_eventTime, SE_KEY, key, pressed, 0, NULL );
 				stick_state.buttons[i] = pressed;
+				stick_state.buttonKeys[i] = pressed ? (K_JOY1 + i) : 0;
 			}
 		}
 	}
@@ -1068,82 +1566,7 @@ static void IN_JoyMove( void )
 	}
 
 	// update hat state
-	if (hats != stick_state.oldhats)
-	{
-		for( i = 0; i < 4; i++ ) {
-			if( ((Uint8 *)&hats)[i] != ((Uint8 *)&stick_state.oldhats)[i] ) {
-				// release event
-				switch( ((Uint8 *)&stick_state.oldhats)[i] ) {
-					case SDL_HAT_UP:
-						Com_QueueEvent( in_eventTime, SE_KEY, hat_keys[4*i + 0], qfalse, 0, NULL );
-						break;
-					case SDL_HAT_RIGHT:
-						Com_QueueEvent( in_eventTime, SE_KEY, hat_keys[4*i + 1], qfalse, 0, NULL );
-						break;
-					case SDL_HAT_DOWN:
-						Com_QueueEvent( in_eventTime, SE_KEY, hat_keys[4*i + 2], qfalse, 0, NULL );
-						break;
-					case SDL_HAT_LEFT:
-						Com_QueueEvent( in_eventTime, SE_KEY, hat_keys[4*i + 3], qfalse, 0, NULL );
-						break;
-					case SDL_HAT_RIGHTUP:
-						Com_QueueEvent( in_eventTime, SE_KEY, hat_keys[4*i + 0], qfalse, 0, NULL );
-						Com_QueueEvent( in_eventTime, SE_KEY, hat_keys[4*i + 1], qfalse, 0, NULL );
-						break;
-					case SDL_HAT_RIGHTDOWN:
-						Com_QueueEvent( in_eventTime, SE_KEY, hat_keys[4*i + 2], qfalse, 0, NULL );
-						Com_QueueEvent( in_eventTime, SE_KEY, hat_keys[4*i + 1], qfalse, 0, NULL );
-						break;
-					case SDL_HAT_LEFTUP:
-						Com_QueueEvent( in_eventTime, SE_KEY, hat_keys[4*i + 0], qfalse, 0, NULL );
-						Com_QueueEvent( in_eventTime, SE_KEY, hat_keys[4*i + 3], qfalse, 0, NULL );
-						break;
-					case SDL_HAT_LEFTDOWN:
-						Com_QueueEvent( in_eventTime, SE_KEY, hat_keys[4*i + 2], qfalse, 0, NULL );
-						Com_QueueEvent( in_eventTime, SE_KEY, hat_keys[4*i + 3], qfalse, 0, NULL );
-						break;
-					default:
-						break;
-				}
-				// press event
-				switch( ((Uint8 *)&hats)[i] ) {
-					case SDL_HAT_UP:
-						Com_QueueEvent( in_eventTime, SE_KEY, hat_keys[4*i + 0], qtrue, 0, NULL );
-						break;
-					case SDL_HAT_RIGHT:
-						Com_QueueEvent( in_eventTime, SE_KEY, hat_keys[4*i + 1], qtrue, 0, NULL );
-						break;
-					case SDL_HAT_DOWN:
-						Com_QueueEvent( in_eventTime, SE_KEY, hat_keys[4*i + 2], qtrue, 0, NULL );
-						break;
-					case SDL_HAT_LEFT:
-						Com_QueueEvent( in_eventTime, SE_KEY, hat_keys[4*i + 3], qtrue, 0, NULL );
-						break;
-					case SDL_HAT_RIGHTUP:
-						Com_QueueEvent( in_eventTime, SE_KEY, hat_keys[4*i + 0], qtrue, 0, NULL );
-						Com_QueueEvent( in_eventTime, SE_KEY, hat_keys[4*i + 1], qtrue, 0, NULL );
-						break;
-					case SDL_HAT_RIGHTDOWN:
-						Com_QueueEvent( in_eventTime, SE_KEY, hat_keys[4*i + 2], qtrue, 0, NULL );
-						Com_QueueEvent( in_eventTime, SE_KEY, hat_keys[4*i + 1], qtrue, 0, NULL );
-						break;
-					case SDL_HAT_LEFTUP:
-						Com_QueueEvent( in_eventTime, SE_KEY, hat_keys[4*i + 0], qtrue, 0, NULL );
-						Com_QueueEvent( in_eventTime, SE_KEY, hat_keys[4*i + 3], qtrue, 0, NULL );
-						break;
-					case SDL_HAT_LEFTDOWN:
-						Com_QueueEvent( in_eventTime, SE_KEY, hat_keys[4*i + 2], qtrue, 0, NULL );
-						Com_QueueEvent( in_eventTime, SE_KEY, hat_keys[4*i + 3], qtrue, 0, NULL );
-						break;
-					default:
-						break;
-				}
-			}
-		}
-	}
-
-	// save hat state
-	stick_state.oldhats = hats;
+	IN_ProcessJoystickHats( hats );
 
 	// finally, look at the axes...
 	total = SDL_GetNumJoystickAxes(stick);
@@ -1151,32 +1574,47 @@ static void IN_JoyMove( void )
 	{
 		if (in_joystickUseAnalog->integer)
 		{
-			if (total > MAX_JOYSTICK_AXIS) total = MAX_JOYSTICK_AXIS;
+			float threshold = in_joystickThreshold->value;
+
+			if ( total > MAX_JOYSTICK_AXIS )
+				total = MAX_JOYSTICK_AXIS;
+			if ( threshold < 0.0f )
+				threshold = 0.0f;
+
 			for (i = 0; i < total; i++)
 			{
 				Sint16 axis = SDL_GetJoystickAxis(stick, i);
 				float f = ( (float) abs(axis) ) / 32767.0f;
-				
-				if( f < in_joystickThreshold->value ) axis = 0;
+
+				if( f < threshold ) axis = 0;
 
 				if ( axis != stick_state.oldaaxes[i] )
 				{
 					Com_QueueEvent( in_eventTime, SE_JOYSTICK_AXIS, i, axis, 0, NULL );
 					stick_state.oldaaxes[i] = axis;
+					stick_state.analogAxes[i] = axis;
 				}
 			}
 		}
 		else
 		{
-			if (total > 16) total = 16;
+			float threshold = in_joystickThreshold->value;
+
+			if ( threshold < 0.0f )
+				threshold = 0.0f;
+
+			// joy_keys has 16 entries: 8 axes, two keys per axis
+			if ( total > 8 )
+				total = 8;
+
 			for (i = 0; i < total; i++)
 			{
 				Sint16 axis = SDL_GetJoystickAxis(stick, i);
 				float f = ( (float) axis ) / 32767.0f;
-				if( f < -in_joystickThreshold->value ) {
-					axes |= ( 1 << ( i * 2 ) );
-				} else if( f > in_joystickThreshold->value ) {
-					axes |= ( 1 << ( ( i * 2 ) + 1 ) );
+				if( f < -threshold ) {
+					axes |= ( 1u << ( i * 2 ) );
+				} else if( f > threshold ) {
+					axes |= ( 1u << ( ( i * 2 ) + 1 ) );
 				}
 			}
 		}
@@ -1186,11 +1624,11 @@ static void IN_JoyMove( void )
 	if (axes != stick_state.oldaxes)
 	{
 		for( i = 0; i < 16; i++ ) {
-			if( ( axes & ( 1 << i ) ) && !( stick_state.oldaxes & ( 1 << i ) ) ) {
+			if( ( axes & ( 1u << i ) ) && !( stick_state.oldaxes & ( 1u << i ) ) ) {
 				Com_QueueEvent( in_eventTime, SE_KEY, joy_keys[i], qtrue, 0, NULL );
 			}
 
-			if( !( axes & ( 1 << i ) ) && ( stick_state.oldaxes & ( 1 << i ) ) ) {
+			if( !( axes & ( 1u << i ) ) && ( stick_state.oldaxes & ( 1u << i ) ) ) {
 				Com_QueueEvent( in_eventTime, SE_KEY, joy_keys[i], qfalse, 0, NULL );
 			}
 		}
@@ -1276,12 +1714,18 @@ static void IN_HandleWindowEvent( Uint32 type, const SDL_WindowEvent *window, ke
 			gw_active = qfalse;
 			gw_minimized = qtrue;
 			mouse_focus = qfalse;
+#ifdef USE_JOYSTICK
+			IN_ReleaseJoystickState();
+#endif
 			break;
 
 		case SDL_EVENT_WINDOW_OCCLUDED:
 			if ( glw_state.isFullscreen ) {
 				gw_minimized = qtrue;
 				mouse_focus = qfalse;
+#ifdef USE_JOYSTICK
+				IN_ReleaseJoystickState();
+#endif
 			}
 			break;
 
@@ -1297,7 +1741,12 @@ static void IN_HandleWindowEvent( Uint32 type, const SDL_WindowEvent *window, ke
 
 		case SDL_EVENT_WINDOW_FOCUS_LOST:
 			*lastKeyDown = 0;
+			lastKeyScancode = SDL_SCANCODE_UNKNOWN;
+			lastKeyMod = SDL_KMOD_NONE;
 			Key_ClearStates();
+#ifdef USE_JOYSTICK
+			IN_ResetJoystickState();
+#endif
 			IN_SyncModifiers();
 			gw_active = qfalse;
 			if ( glw_state.isFullscreen ) {
@@ -1308,7 +1757,12 @@ static void IN_HandleWindowEvent( Uint32 type, const SDL_WindowEvent *window, ke
 
 		case SDL_EVENT_WINDOW_FOCUS_GAINED:
 			*lastKeyDown = 0;
+			lastKeyScancode = SDL_SCANCODE_UNKNOWN;
+			lastKeyMod = SDL_KMOD_NONE;
 			Key_ClearStates();
+#ifdef USE_JOYSTICK
+			IN_ResetJoystickState();
+#endif
 			IN_SyncModifiers();
 			gw_active = qtrue;
 			gw_minimized = qfalse;
@@ -1363,6 +1817,10 @@ void HandleEvents( void )
 				qboolean down = (e.type == SDL_EVENT_KEY_DOWN) ? qtrue : qfalse;
 				if ( down && e.key.repeat && Key_GetCatcher() == 0 )
 					break;
+				if ( down ) {
+					lastKeyScancode = e.key.scancode;
+					lastKeyMod = e.key.mod;
+				}
 				key = IN_TranslateSDLToETKey( &e.key, down );
 
 				if ( key == K_ENTER && down && ( e.key.mod & SDL_KMOD_ALT ) ) {
@@ -1379,10 +1837,10 @@ void HandleEvents( void )
 							Com_QueueEvent( in_eventTime, SE_CHAR, CTRL('h'), 0, 0, NULL );
 						else if ( key == K_ESCAPE )
 							Com_QueueEvent( in_eventTime, SE_CHAR, key, 0, 0, NULL );
-						else if( keys[K_CTRL].down && key >= 'a' && key <= 'z' )
+						else if( ( e.key.mod & SDL_KMOD_CTRL ) && key >= 'a' && key <= 'z' )
 							Com_QueueEvent( in_eventTime, SE_CHAR, CTRL(key), 0, 0, NULL );
 #ifdef SDL_PLATFORM_MACOS
-						else if( keys[K_COMMAND].down && key == 'v' )
+						else if( ( e.key.mod & SDL_KMOD_GUI ) && key == 'v' )
 							Com_QueueEvent( in_eventTime, SE_CHAR, CTRL(key), 0, 0, NULL );
 #endif
 					}
@@ -1400,47 +1858,23 @@ void HandleEvents( void )
 				{
 					const char *c = e.text.text;
 
-					// Quick and dirty UTF-8 to UTF-32 conversion
 					while ( *c )
 					{
-						int utf32 = 0;
+						Uint32 utf32 = SDL_StepUTF8( &c, NULL );
+						if ( utf32 == 0 )
+							break;
+						if ( utf32 == SDL_INVALID_UNICODE_CODEPOINT )
+							continue;
 
-						if( ( *c & 0x80 ) == 0 )
-							utf32 = *c++;
-						else if( ( *c & 0xE0 ) == 0xC0 ) // 110x xxxx
+						utf32 = (Uint32)IN_TranslateTextChar( (int)utf32, lastKeyScancode, lastKeyMod );
+
+						if ( IN_IsConsoleKey( 0, (int)utf32 ) )
 						{
-							utf32 |= ( *c++ & 0x1F ) << 6;
-							utf32 |= ( *c++ & 0x3F );
-						}
-						else if( ( *c & 0xF0 ) == 0xE0 ) // 1110 xxxx
-						{
-							utf32 |= ( *c++ & 0x0F ) << 12;
-							utf32 |= ( *c++ & 0x3F ) << 6;
-							utf32 |= ( *c++ & 0x3F );
-						}
-						else if( ( *c & 0xF8 ) == 0xF0 ) // 1111 0xxx
-						{
-							utf32 |= ( *c++ & 0x07 ) << 18;
-							utf32 |= ( *c++ & 0x3F ) << 12;
-							utf32 |= ( *c++ & 0x3F ) << 6;
-							utf32 |= ( *c++ & 0x3F );
+							Com_QueueEvent( in_eventTime, SE_KEY, K_CONSOLE, qtrue, 0, NULL );
+							Com_QueueEvent( in_eventTime, SE_KEY, K_CONSOLE, qfalse, 0, NULL );
 						}
 						else
-						{
-							Com_DPrintf( "Unrecognised UTF-8 lead byte: 0x%x\n", (unsigned int)*c );
-							c++;
-						}
-
-						if( utf32 != 0 )
-						{
-							if ( IN_IsConsoleKey( 0, utf32 ) )
-							{
-								Com_QueueEvent( in_eventTime, SE_KEY, K_CONSOLE, qtrue, 0, NULL );
-								Com_QueueEvent( in_eventTime, SE_KEY, K_CONSOLE, qfalse, 0, NULL );
-							}
-							else
-								Com_QueueEvent( in_eventTime, SE_CHAR, utf32, 0, 0, NULL );
-						}
+							Com_QueueEvent( in_eventTime, SE_CHAR, (int)utf32, 0, 0, NULL );
 					}
 				}
 				break;
@@ -1457,7 +1891,7 @@ void HandleEvents( void )
 			case SDL_EVENT_MOUSE_BUTTON_DOWN:
 			case SDL_EVENT_MOUSE_BUTTON_UP:
 				{
-					int b;
+					int b = 0;
 					switch( e.button.button )
 					{
 						case SDL_BUTTON_LEFT:   b = K_MOUSE1;     break;
@@ -1465,10 +1899,16 @@ void HandleEvents( void )
 						case SDL_BUTTON_RIGHT:  b = K_MOUSE2;     break;
 						case SDL_BUTTON_X1:     b = K_MOUSE4;     break;
 						case SDL_BUTTON_X2:     b = K_MOUSE5;     break;
-						default:                b = K_AUX1 + ( e.button.button - SDL_BUTTON_X2 + 1 ) % 16; break;
+						default:
+							if ( e.button.button > SDL_BUTTON_X2 ) {
+								b = K_AUX1 + ( e.button.button - ( SDL_BUTTON_X2 + 1 ) ) % 16;
+							}
+							break;
 					}
-					Com_QueueEvent( in_eventTime, SE_KEY, b,
-						( e.type == SDL_EVENT_MOUSE_BUTTON_DOWN ? qtrue : qfalse ), 0, NULL );
+					if ( b ) {
+						Com_QueueEvent( in_eventTime, SE_KEY, b,
+							( e.type == SDL_EVENT_MOUSE_BUTTON_DOWN ? qtrue : qfalse ), 0, NULL );
+					}
 				}
 				break;
 
@@ -1487,11 +1927,16 @@ void HandleEvents( void )
 
 #ifdef USE_JOYSTICK
 			case SDL_EVENT_JOYSTICK_ADDED:
+				IN_HandleJoystickDeviceEvent( e.jdevice.which, qfalse );
+				break;
 			case SDL_EVENT_JOYSTICK_REMOVED:
+				IN_HandleJoystickDeviceEvent( e.jdevice.which, qtrue );
+				break;
 			case SDL_EVENT_GAMEPAD_ADDED:
+				IN_HandleJoystickDeviceEvent( e.gdevice.which, qfalse );
+				break;
 			case SDL_EVENT_GAMEPAD_REMOVED:
-				if ( in_joystick->integer )
-					IN_InitJoystick();
+				IN_HandleJoystickDeviceEvent( e.gdevice.which, qtrue );
 				break;
 #endif
 
@@ -1552,8 +1997,22 @@ IN_Frame
 void IN_Frame( void )
 {
 #ifdef USE_JOYSTICK
-	IN_JoyMove();
+	if ( gw_active && !gw_minimized ) {
+		IN_JoyMove();
+	}
 #endif
+
+	// Only parse the variable when it changes
+	if ( cl_consoleKeys->modified )
+	{
+		IN_ParseConsoleKeys();
+	}
+
+	if ( in_mouse->modified )
+	{
+		mouseAvailable = ( in_mouse->value != 0 ) ? qtrue : qfalse;
+		in_mouse->modified = qfalse;
+	}
 
 	if ( Key_GetCatcher() & KEYCATCH_CONSOLE ) {
 		// temporarily deactivate if not in the game and
@@ -1564,24 +2023,12 @@ void IN_Frame( void )
 		}
 	}
 
-	if ( !gw_active || !mouse_focus || in_nograb->integer ) {
+	if ( !gw_active || gw_minimized || !mouse_focus || in_nograb->integer || !in_mouse->integer ) {
 		IN_DeactivateMouse();
 		return;
 	}
 
 	IN_ActivateMouse();
-
-	// Only parse the variable when it changes
-	if ( cl_consoleKeys->modified )
-	{
-		IN_ParseConsoleKeys();
-	}
-
-	//IN_ProcessEvents();
-	//HandleEvents();
-
-	// Set event time for next frame to earliest possible time an event could happen
-	//in_eventTime = Sys_Milliseconds();
 }
 
 
@@ -1592,9 +2039,6 @@ IN_Restart
 */
 static void IN_Restart( void )
 {
-#ifdef USE_JOYSTICK
-	IN_ShutdownJoystick();
-#endif
 	IN_Shutdown();
 	IN_Init();
 }
@@ -1617,8 +2061,6 @@ void IN_Init( void )
 
 	in_keyboardDebug = Cvar_Get( "in_keyboardDebug", "0", CVAR_ARCHIVE );
 	Cvar_SetDescription( in_keyboardDebug, "Print keyboard debug info" );
-	in_forceCharset = Cvar_Get( "in_forceCharset", "0", CVAR_ARCHIVE_ND );
-	Cvar_SetDescription( in_forceCharset, "Try to translate non-ASCII chars in keyboard input or force EN/US keyboard layout" );
 
 	// mouse variables
 	in_mouse = Cvar_Get( "in_mouse", "1", CVAR_ARCHIVE );
@@ -1632,8 +2074,17 @@ void IN_Init( void )
 #ifdef USE_JOYSTICK
 	in_joystick = Cvar_Get( "in_joystick", "0", CVAR_ARCHIVE|CVAR_LATCH );
 	Cvar_SetDescription( in_joystick, "Whether or not joystick support is on" );
+	in_joystickNo = Cvar_Get( "in_joystickNo", "0", CVAR_ARCHIVE );
+	Cvar_SetDescription( in_joystickNo, "Select which joystick to use" );
+	in_joystickUseAnalog = Cvar_Get( "in_joystickUseAnalog", "0", CVAR_ARCHIVE );
+	Cvar_SetDescription( in_joystickUseAnalog, "Do not translate joystick axis events to keyboard commands" );
 	in_joystickThreshold = Cvar_Get( "joy_threshold", "0.15", CVAR_ARCHIVE );
-	Cvar_SetDescription( in_joystickThreshold, "Threshold of joystick moving dictance" );
+	Cvar_CheckRange( in_joystickThreshold, "0", "1", CV_FLOAT );
+	Cvar_SetDescription( in_joystickThreshold, "Threshold of joystick moving distance" );
+	{
+		cvar_t *cv = Cvar_Get( "in_availableJoysticks", "", CVAR_ROM );
+		Cvar_SetDescription( cv, "List of available Joysticks" );
+	}
 
 	j_pitch =        Cvar_Get( "j_pitch",        "0.022", CVAR_ARCHIVE_ND );
 	Cvar_SetDescription( j_pitch, "Joystick pitch rotation speed/direction" );
@@ -1670,6 +2121,9 @@ void IN_Init( void )
 	// Parse the console keys at least once
 	IN_ParseConsoleKeys();
 
+	lastKeyScancode = SDL_SCANCODE_UNKNOWN;
+	lastKeyMod = SDL_KMOD_NONE;
+
 	mouseAvailable = ( in_mouse->value != 0 ) ? qtrue : qfalse;
 	mouse_focus = ( SDL_GetMouseFocus() == SDL_window ) ? qtrue : ( glw_state.isFullscreen ? qtrue : qfalse );
 
@@ -1705,6 +2159,8 @@ void IN_Shutdown( void )
 
 	mouseAvailable = qfalse;
 	mouse_focus = qfalse;
+	lastKeyScancode = SDL_SCANCODE_UNKNOWN;
+	lastKeyMod = SDL_KMOD_NONE;
 
 #ifdef USE_JOYSTICK
 	IN_ShutdownJoystick();
