@@ -11,7 +11,8 @@
 #define MIN_SWAPCHAIN_IMAGES_MAILBOX 3
 
 #define MAX_VK_SAMPLERS 32
-#define MAX_VK_PIPELINES ((1024 + 128)*2)
+#define VK_PIPELINE_KEYS_MAX 1024
+#define MAX_VK_PIPELINES (((1024 + 128) * 2) + VK_PIPELINE_KEYS_MAX)
 
 #define VERTEX_BUFFER_SIZE     (4 * 1024 * 1024)  /* by default */
 #define VERTEX_BUFFER_SIZE_HI  (8 * 1024 * 1024)
@@ -197,6 +198,23 @@ typedef struct VK_Pipeline {
 	Vk_Pipeline_Def def;
 	VkPipeline handle[ RENDER_PASS_COUNT ];
 } VK_Pipeline_t;
+
+// serializable pipeline key used for startup prewarming
+typedef struct {
+	uint32_t shader_type;
+	uint32_t state_bits;
+	int32_t face_culling;
+	int32_t polygon_offset;
+	int32_t mirror;
+	int32_t shadow_phase;
+	int32_t primitives;
+	int32_t line_width;
+	int32_t fog_stage;
+	int32_t abs_light;
+	int32_t allow_discard;
+	int32_t acff;
+	uint32_t color;
+} Vk_Pipeline_Key;
 
 // this structure must be in sync with shader uniforms!
 typedef struct vkUniform_s {
@@ -563,13 +581,19 @@ typedef struct {
 	} modules;
 
 	VkPipelineCache pipelineCache;
+	size_t pipelineCacheSavedSize;
 
 	VK_Pipeline_t pipelines[ MAX_VK_PIPELINES ];
 	uint32_t pipelines_count;
 	uint32_t pipelines_world_base;
 
+	Vk_Pipeline_Key pipelineKeys[ VK_PIPELINE_KEYS_MAX ];
+	uint32_t numPipelineKeys;
+	qboolean pipelineKeysChanged;
+
 	// pipeline statistics
 	int32_t pipeline_create_count;
+	double pipeline_create_msec;
 
 	//
 	// Standard pipelines.

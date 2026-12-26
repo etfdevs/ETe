@@ -2133,84 +2133,367 @@ static void vk_destroy_instance( void ) {
 }
 
 
+#define VK_PIPELINE_CACHE_MAGIC 0x50434b56u // "VKCP"
+#define VK_PIPELINE_CACHE_VERSION 1u
+#define VK_PIPELINE_CACHE_MAX_SIZE (128u * 1024u * 1024u)
+
+typedef struct {
+	uint32_t magic;
+	uint32_t version;
+	uint32_t dataSize;
+	uint32_t checksum;
+	uint32_t vendorID;
+	uint32_t deviceID;
+	uint32_t driverVersion;
+	uint8_t pipelineCacheUUID[VK_UUID_SIZE];
+} vkPipelineCacheFile_t;
+
+#define VK_PIPELINE_KEYS_FILE "et_vk_pipeline_keys.bin"
+#define VK_PIPELINE_KEYS_MAGIC 0x44504b56u // "VKPD"
+#define VK_PIPELINE_KEYS_VERSION 1u
+
+typedef struct {
+	uint32_t magic;
+	uint32_t version;
+	uint32_t count;
+	uint32_t checksum;
+} vkPipelineKeysFile_t;
+
+static uint32_t vk_cache_checksum( const byte *data, size_t size ) {
+	uint32_t hash = 2166136261u;
+
+	while ( size-- ) {
+		hash ^= *data++;
+		hash *= 16777619u;
+	}
+	return hash;
+}
+
+
+static void vk_pipeline_def_to_key( const Vk_Pipeline_Def *def, Vk_Pipeline_Key *key ) {
+	Com_Memset( key, 0, sizeof( *key ) );
+	key->shader_type = (uint32_t)def->shader_type;
+	key->state_bits = def->state_bits;
+	key->face_culling = (int32_t)def->face_culling;
+	key->polygon_offset = def->polygon_offset ? 1 : 0;
+	key->mirror = def->mirror ? 1 : 0;
+	key->shadow_phase = (int32_t)def->shadow_phase;
+	key->primitives = (int32_t)def->primitives;
+	key->line_width = def->line_width;
+	key->fog_stage = def->fog_stage;
+	key->abs_light = def->abs_light;
+	key->allow_discard = def->allow_discard;
+	key->acff = def->acff;
+	key->color = (uint32_t)def->color.rgb | ( (uint32_t)def->color.alpha << 8 );
+}
+
+
+static qboolean vk_key_to_pipeline_def( const Vk_Pipeline_Key *key, Vk_Pipeline_Def *def ) {
+	if ( key->shader_type > (uint32_t)TYPE_BLEND3_DST_COLOR_SRC_ALPHA_ENV )
+		return qfalse;
+	if ( key->face_culling < CT_FRONT_SIDED || key->face_culling > CT_TWO_SIDED )
+		return qfalse;
+	if ( key->polygon_offset < 0 || key->polygon_offset > 1 )
+		return qfalse;
+	if ( key->mirror < 0 || key->mirror > 1 )
+		return qfalse;
+	if ( key->shadow_phase < SHADOW_DISABLED || key->shadow_phase > SHADOW_FS_QUAD )
+		return qfalse;
+	if ( key->primitives < TRIANGLE_LIST || key->primitives > POINT_LIST )
+		return qfalse;
+	if ( key->line_width < 0 || key->line_width > 128 )
+		return qfalse;
+	if ( key->fog_stage < 0 || key->fog_stage > 1 )
+		return qfalse;
+	if ( key->abs_light < 0 || key->abs_light > 1 )
+		return qfalse;
+	if ( key->allow_discard < 0 || key->allow_discard > 1 )
+		return qfalse;
+	if ( key->acff < ACFF_NONE || key->acff > ACFF_MODULATE_ALPHA )
+		return qfalse;
+	if ( key->color & 0xFFFF0000u )
+		return qfalse;
+
+	Com_Memset( def, 0, sizeof( *def ) );
+	def->shader_type = (Vk_Shader_Type)key->shader_type;
+	def->state_bits = key->state_bits;
+	def->face_culling = (cullType_t)key->face_culling;
+	def->polygon_offset = key->polygon_offset ? qtrue : qfalse;
+	def->mirror = key->mirror ? qtrue : qfalse;
+	def->shadow_phase = (Vk_Shadow_Phase)key->shadow_phase;
+	def->primitives = (Vk_Primitive_Topology)key->primitives;
+	def->line_width = key->line_width;
+	def->fog_stage = key->fog_stage;
+	def->abs_light = key->abs_light;
+	def->allow_discard = key->allow_discard;
+	def->acff = key->acff;
+	def->color.rgb = (byte)( key->color & 0xFF );
+	def->color.alpha = (byte)( ( key->color >> 8 ) & 0xFF );
+	return qtrue;
+}
+
+
+static void vk_record_pipeline_def( const Vk_Pipeline_Def *def ) {
+	Vk_Pipeline_Key key;
+	uint32_t i;
+
+	if ( !r_vkPipelineCache->integer || vk.pipelineCache == VK_NULL_HANDLE )
+		return;
+
+	vk_pipeline_def_to_key( def, &key );
+
+	for ( i = 0; i < vk.numPipelineKeys; i++ ) {
+		if ( memcmp( &vk.pipelineKeys[i], &key, sizeof( key ) ) == 0 )
+			return;
+	}
+
+	if ( vk.numPipelineKeys >= VK_PIPELINE_KEYS_MAX )
+		return;
+
+	vk.pipelineKeys[vk.numPipelineKeys++] = key;
+	vk.pipelineKeysChanged = qtrue;
+}
+
+
 /*
 ** vk_load_pipeline_cache
 **
-** Reads the persisted pipeline cache and checks its header against the
-** selected physical device, so a cache from another GPU/driver revision is
-** ignored instead of being handed to the driver.
+** Reads the persisted pipeline cache and checks our own header and the
+** driver's header against the selected physical device, so damaged or
+** foreign cache data is ignored instead of being handed to the driver.
+** Returns the file allocation for FS_FreeFile(), with *driver_data pointing
+** at the driver cache data inside it.
 */
-static void *vk_load_pipeline_cache( size_t *size ) {
+static void *vk_load_pipeline_cache( const void **driver_data, size_t *driver_size ) {
 	VkPhysicalDeviceProperties props;
+	const vkPipelineCacheFile_t *wrapper;
 	const VkPipelineCacheHeaderVersionOne *header;
-	void *data;
+	const byte *data;
+	const char *reason = NULL;
+	void *file = NULL;
 	int len;
 
-	*size = 0;
+	*driver_data = NULL;
+	*driver_size = 0;
 
 	if ( !r_vkPipelineCache->integer )
 		return NULL;
 
-	len = ri.FS_ReadFile( VK_PIPELINE_CACHE_FILE, &data );
-	if ( len <= 0 || data == NULL ) {
+	// Only accept a cache file that exists in fs_homepath. FS_ReadFile() can
+	// still be shadowed by a pk3 with the same name when both exist; strict
+	// homepath-only reading can be added later without changing the format.
+	if ( !ri.FS_FileExists( VK_PIPELINE_CACHE_FILE ) )
+		return NULL;
+
+	len = ri.FS_ReadFile( VK_PIPELINE_CACHE_FILE, &file );
+	if ( len <= 0 || file == NULL ) {
+		if ( file != NULL )
+			ri.FS_FreeFile( file );
 		return NULL;
 	}
 
-	if ( (size_t)len < sizeof( VkPipelineCacheHeaderVersionOne ) ) {
-		ri.FS_FreeFile( data );
+	if ( (size_t)len < sizeof( vkPipelineCacheFile_t ) ) {
+		reason = "of an unknown format";
+	} else {
+		wrapper = (const vkPipelineCacheFile_t *)file;
+		data = (const byte *)file + sizeof( vkPipelineCacheFile_t );
+
+		if ( wrapper->magic != VK_PIPELINE_CACHE_MAGIC || wrapper->version != VK_PIPELINE_CACHE_VERSION ) {
+			reason = "of an unknown format";
+		} else if ( wrapper->dataSize != (size_t)len - sizeof( vkPipelineCacheFile_t ) ||
+			wrapper->dataSize < sizeof( VkPipelineCacheHeaderVersionOne ) ||
+			wrapper->dataSize > VK_PIPELINE_CACHE_MAX_SIZE ) {
+			reason = "truncated";
+		} else if ( wrapper->checksum != vk_cache_checksum( data, wrapper->dataSize ) ) {
+			reason = "damaged";
+		} else {
+			qvkGetPhysicalDeviceProperties( vk.physical_device, &props );
+			header = (const VkPipelineCacheHeaderVersionOne *)data;
+
+			if ( wrapper->vendorID != props.vendorID || wrapper->deviceID != props.deviceID ||
+				wrapper->driverVersion != props.driverVersion ||
+				memcmp( wrapper->pipelineCacheUUID, props.pipelineCacheUUID, VK_UUID_SIZE ) != 0 ||
+				header->headerVersion != VK_PIPELINE_CACHE_HEADER_VERSION_ONE ||
+				header->headerSize < sizeof( VkPipelineCacheHeaderVersionOne ) ||
+				header->headerSize > wrapper->dataSize ||
+				header->vendorID != props.vendorID || header->deviceID != props.deviceID ||
+				memcmp( header->pipelineCacheUUID, props.pipelineCacheUUID, VK_UUID_SIZE ) != 0 ) {
+				reason = "from another GPU or driver version";
+			} else {
+				*driver_data = data;
+				*driver_size = wrapper->dataSize;
+				ri.Printf( PRINT_DEVELOPER, "...pipeline cache loaded: %u bytes\n", (unsigned)wrapper->dataSize );
+			}
+		}
+	}
+
+	if ( reason != NULL ) {
+		ri.Printf( PRINT_DEVELOPER, "...pipeline cache file %s ignored: %s\n",
+			VK_PIPELINE_CACHE_FILE, reason );
+		ri.FS_FreeFile( file );
 		return NULL;
 	}
 
-	qvkGetPhysicalDeviceProperties( vk.physical_device, &props );
-	header = (const VkPipelineCacheHeaderVersionOne *)data;
-
-	if ( header->headerVersion != VK_PIPELINE_CACHE_HEADER_VERSION_ONE ||
-		header->headerSize < sizeof( VkPipelineCacheHeaderVersionOne ) ||
-		header->vendorID != props.vendorID ||
-		header->deviceID != props.deviceID ||
-		memcmp( header->pipelineCacheUUID, props.pipelineCacheUUID, VK_UUID_SIZE ) != 0 ) {
-		ri.Printf( PRINT_DEVELOPER, "...pipeline cache ignored: header mismatch\n" );
-		ri.FS_FreeFile( data );
-		return NULL;
-	}
-
-	*size = (size_t)len;
-	ri.Printf( PRINT_DEVELOPER, "...pipeline cache loaded: %i bytes\n", len );
-
-	return data;
+	return file;
 }
 
 
 /*
 ** vk_save_pipeline_cache
 **
-** Writes the pipeline cache to fs_homepath. Called on shutdown, when all
-** lazily created pipeline variants have been recorded.
+** Writes the pipeline cache to fs_homepath when it grew since it was loaded
+** or last written. Called on shutdown, when all lazily created pipeline
+** variants have been recorded.
 */
 static void vk_save_pipeline_cache( void ) {
-	void *data;
-	size_t size;
+	VkPhysicalDeviceProperties props;
+	vkPipelineCacheFile_t *wrapper;
+	byte *buffer;
+	size_t size = 0;
 	VkResult res;
 
 	if ( !r_vkPipelineCache->integer || vk.pipelineCache == VK_NULL_HANDLE )
 		return;
 
-	size = 0;
 	res = qvkGetPipelineCacheData( vk.device, vk.pipelineCache, &size, NULL );
-	if ( res != VK_SUCCESS || size == 0 )
+	if ( res != VK_SUCCESS || size == 0 || size <= vk.pipelineCacheSavedSize ||
+		size > VK_PIPELINE_CACHE_MAX_SIZE ) {
 		return;
-
-	data = ri.Malloc( size );
-	if ( data == NULL )
-		return;
-
-	res = qvkGetPipelineCacheData( vk.device, vk.pipelineCache, &size, data );
-	if ( res == VK_SUCCESS && size > 0 ) {
-		ri.FS_WriteFile( VK_PIPELINE_CACHE_FILE, data, (int)size );
-		ri.Printf( PRINT_DEVELOPER, "...pipeline cache saved: %i bytes\n", (int)size );
 	}
 
-	ri.Free( data );
+	buffer = ri.Malloc( sizeof( vkPipelineCacheFile_t ) + size );
+	if ( buffer == NULL )
+		return;
+
+	res = qvkGetPipelineCacheData( vk.device, vk.pipelineCache, &size, buffer + sizeof( vkPipelineCacheFile_t ) );
+	if ( res != VK_SUCCESS || size == 0 ) {
+		ri.Free( buffer );
+		return;
+	}
+
+	qvkGetPhysicalDeviceProperties( vk.physical_device, &props );
+	wrapper = (vkPipelineCacheFile_t *)buffer;
+	Com_Memset( wrapper, 0, sizeof( *wrapper ) );
+	wrapper->magic = VK_PIPELINE_CACHE_MAGIC;
+	wrapper->version = VK_PIPELINE_CACHE_VERSION;
+	wrapper->dataSize = (uint32_t)size;
+	wrapper->checksum = vk_cache_checksum( buffer + sizeof( vkPipelineCacheFile_t ), size );
+	wrapper->vendorID = props.vendorID;
+	wrapper->deviceID = props.deviceID;
+	wrapper->driverVersion = props.driverVersion;
+	Com_Memcpy( wrapper->pipelineCacheUUID, props.pipelineCacheUUID, VK_UUID_SIZE );
+
+	ri.FS_WriteFile( VK_PIPELINE_CACHE_FILE, buffer, (int)( sizeof( vkPipelineCacheFile_t ) + size ) );
+	ri.Printf( PRINT_DEVELOPER, "...pipeline cache saved: %u bytes\n", (unsigned)size );
+
+	vk.pipelineCacheSavedSize = size;
+	ri.Free( buffer );
+}
+
+
+/*
+** vk_load_pipeline_keys
+**
+** Loads the list of pipeline definitions that earlier runs actually
+** compiled, so they can be pre-created at startup instead of mid-frame.
+*/
+static void vk_load_pipeline_keys( void ) {
+	const vkPipelineKeysFile_t *header;
+	const Vk_Pipeline_Key *keys;
+	void *file = NULL;
+	int len;
+	uint32_t i, count;
+	qboolean skipped = qfalse;
+
+	if ( !r_vkPipelineCache->integer || vk.pipelineCache == VK_NULL_HANDLE )
+		return;
+
+	if ( !ri.FS_FileExists( VK_PIPELINE_KEYS_FILE ) )
+		return;
+
+	len = ri.FS_ReadFile( VK_PIPELINE_KEYS_FILE, &file );
+	if ( len <= 0 || file == NULL ) {
+		if ( file != NULL )
+			ri.FS_FreeFile( file );
+		return;
+	}
+
+	if ( (size_t)len < sizeof( vkPipelineKeysFile_t ) ) {
+		ri.Printf( PRINT_DEVELOPER, "...pipeline key list %s damaged, ignored\n", VK_PIPELINE_KEYS_FILE );
+		ri.FS_FreeFile( file );
+		return;
+	}
+
+	header = (const vkPipelineKeysFile_t *)file;
+	keys = (const Vk_Pipeline_Key *)( (const byte *)file + sizeof( vkPipelineKeysFile_t ) );
+	if ( header->magic != VK_PIPELINE_KEYS_MAGIC || header->version != VK_PIPELINE_KEYS_VERSION ||
+		header->count > VK_PIPELINE_KEYS_MAX ||
+		(size_t)len != sizeof( vkPipelineKeysFile_t ) + (size_t)header->count * sizeof( Vk_Pipeline_Key ) ||
+		header->checksum != vk_cache_checksum( (const byte *)keys, header->count * sizeof( Vk_Pipeline_Key ) ) ) {
+		ri.Printf( PRINT_DEVELOPER, "...pipeline key list %s damaged, ignored\n", VK_PIPELINE_KEYS_FILE );
+		ri.FS_FreeFile( file );
+		return;
+	}
+
+	count = header->count;
+	vk.numPipelineKeys = 0;
+	for ( i = 0; i < count; i++ ) {
+		Vk_Pipeline_Def def;
+		if ( !vk_key_to_pipeline_def( &keys[i], &def ) ) {
+			skipped = qtrue;
+			continue;
+		}
+		vk.pipelineKeys[vk.numPipelineKeys++] = keys[i];
+	}
+
+	vk.pipelineKeysChanged = skipped;
+	ri.Printf( PRINT_DEVELOPER, "...pipeline key list loaded: %u keys\n", vk.numPipelineKeys );
+	ri.FS_FreeFile( file );
+}
+
+
+static void vk_preload_pipeline_defs( void ) {
+	uint32_t i;
+
+	if ( !r_vkPipelineCache->integer || vk.pipelineCache == VK_NULL_HANDLE || vk.numPipelineKeys == 0 )
+		return;
+
+	for ( i = 0; i < vk.numPipelineKeys; i++ ) {
+		Vk_Pipeline_Def def;
+		if ( !vk_key_to_pipeline_def( &vk.pipelineKeys[i], &def ) )
+			continue;
+		vk_find_pipeline_ext( 0, &def, qtrue );
+	}
+
+	ri.Printf( PRINT_DEVELOPER, "...pipeline prewarm: %u keys\n", vk.numPipelineKeys );
+}
+
+
+static void vk_save_pipeline_keys( void ) {
+	vkPipelineKeysFile_t *header;
+	byte *buffer;
+	size_t keysSize;
+
+	if ( !r_vkPipelineCache->integer || vk.pipelineCache == VK_NULL_HANDLE || !vk.pipelineKeysChanged || vk.numPipelineKeys == 0 )
+		return;
+
+	keysSize = (size_t)vk.numPipelineKeys * sizeof( Vk_Pipeline_Key );
+	buffer = ri.Malloc( sizeof( vkPipelineKeysFile_t ) + keysSize );
+	if ( buffer == NULL )
+		return;
+
+	header = (vkPipelineKeysFile_t *)buffer;
+	header->magic = VK_PIPELINE_KEYS_MAGIC;
+	header->version = VK_PIPELINE_KEYS_VERSION;
+	header->count = vk.numPipelineKeys;
+	Com_Memcpy( buffer + sizeof( vkPipelineKeysFile_t ), vk.pipelineKeys, keysSize );
+	header->checksum = vk_cache_checksum( buffer + sizeof( vkPipelineKeysFile_t ), keysSize );
+
+	ri.FS_WriteFile( VK_PIPELINE_KEYS_FILE, buffer, (int)( sizeof( vkPipelineKeysFile_t ) + keysSize ) );
+	ri.Printf( PRINT_DEVELOPER, "...pipeline key list saved: %u keys\n", vk.numPipelineKeys );
+	ri.Free( buffer );
+
+	vk.pipelineKeysChanged = qfalse;
 }
 
 
@@ -4771,11 +5054,12 @@ void vk_initialize( void )
 
 	{
 		VkPipelineCacheCreateInfo ci;
-		void *cache_data;
+		const void *cache_data;
+		void *cache_file;
 		size_t cache_size;
 		VkResult res;
 
-		cache_data = vk_load_pipeline_cache( &cache_size );
+		cache_file = vk_load_pipeline_cache( &cache_data, &cache_size );
 
 		Com_Memset( &ci, 0, sizeof( ci ) );
 		ci.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
@@ -4785,16 +5069,22 @@ void vk_initialize( void )
 		res = qvkCreatePipelineCache( vk.device, &ci, NULL, &vk.pipelineCache );
 		if ( res != VK_SUCCESS && cache_data != NULL ) {
 			// stale/incompatible cache data, retry with an empty cache
+			ri.Printf( PRINT_DEVELOPER, "...pipeline cache data refused by the driver, starting empty\n" );
 			ci.initialDataSize = 0;
 			ci.pInitialData = NULL;
 			res = qvkCreatePipelineCache( vk.device, &ci, NULL, &vk.pipelineCache );
+			cache_size = 0;
 		}
 		VK_CHECK( res );
 
-		if ( cache_data != NULL ) {
-			ri.FS_FreeFile( cache_data );
+		if ( cache_file != NULL ) {
+			ri.FS_FreeFile( cache_file );
 		}
+
+		vk.pipelineCacheSavedSize = cache_size;
 	}
+
+	vk_load_pipeline_keys();
 
 	vk.renderPassIndex = RENDER_PASS_MAIN; // default render pass
 
@@ -4808,6 +5098,9 @@ void vk_initialize( void )
 
 	// renderpasses
 	vk_create_render_passes();
+
+	// pre-create the pipelines earlier runs compiled so they don't compile mid-frame
+	vk_preload_pipeline_defs();
 
 	// framebuffers for each swapchain image
 	vk_create_framebuffers();
@@ -5001,7 +5294,11 @@ void vk_shutdown( refShutdownCode_t code )
 		goto __cleanup;
 	}
 
+	ri.Printf( PRINT_DEVELOPER, "...pipelines created: %i, total %.1f ms\n",
+		vk.pipeline_create_count, vk.pipeline_create_msec );
+
 	vk_save_pipeline_cache();
+	vk_save_pipeline_keys();
 
 	vk_destroy_framebuffers();
 
@@ -7056,11 +7353,16 @@ VkPipeline create_pipeline( const Vk_Pipeline_Def *def, renderPass_t renderPassI
 	create_info.basePipelineHandle = VK_NULL_HANDLE;
 	create_info.basePipelineIndex = -1;
 
-	VK_CHECK( qvkCreateGraphicsPipelines( vk.device, vk.pipelineCache, 1, &create_info, NULL, &pipeline ) );
+	{
+		int start = ri.Milliseconds();
+		VK_CHECK( qvkCreateGraphicsPipelines( vk.device, vk.pipelineCache, 1, &create_info, NULL, &pipeline ) );
+		vk.pipeline_create_msec += ri.Milliseconds() - start;
+	}
 
 	SET_OBJECT_NAME( pipeline, va( "pipeline def#%i, pass#%i", def_index, renderPassIndex ), VK_DEBUG_REPORT_OBJECT_TYPE_PIPELINE_EXT );
 
 	vk.pipeline_create_count++;
+	vk_record_pipeline_def( def );
 
 	return pipeline;
 }

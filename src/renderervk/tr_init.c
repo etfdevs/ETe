@@ -1674,6 +1674,8 @@ static void VkInfo_f( void )
 		vk.stats.upload_batches, (int)((vk.stats.upload_bytes + 1023) / 1024), vk.stats.upload_waits );
 
 	ri.Printf(PRINT_ALL, "pipeline handles: %i\n", vk.pipeline_create_count );
+	ri.Printf(PRINT_ALL, "pipeline creation time: %.1f ms\n", vk.pipeline_create_msec );
+	ri.Printf(PRINT_ALL, "pipeline keys: %i\n", vk.numPipelineKeys );
 	ri.Printf(PRINT_ALL, "pipeline descriptors: %i, base: %i\n", vk.pipelines_count, vk.pipelines_world_base );
 	ri.Printf(PRINT_ALL, "image chunks: %i\n", vk_world.num_image_chunks );
 }
