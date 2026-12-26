@@ -1263,7 +1263,7 @@ static qboolean RB_MDS_SurfaceAnimGPU( mdsSurface_t *surface, const mdsHeader_t 
 	int p0, p1, p2;
 
 	if ( !r_vkGpuSkin->integer || !vk.gpuSkinEnabled || !tess.shader->vkSkinnable ||
-		tess.fogNum != 0 || backEnd.projection2D || r_bonesDebug->integer ||
+		!RB_VkModelFogOk() || backEnd.projection2D || r_bonesDebug->integer ||
 		r_showtris->integer || r_shownormals->integer || r_lightmap->integer )
 	{
 		return qfalse;
@@ -1281,7 +1281,7 @@ static qboolean RB_MDS_SurfaceAnimGPU( mdsSurface_t *surface, const mdsHeader_t 
 	if ( !ent || tess.numVertexes != 0 || tess.numMd3Draws != 0 || tess.numMd3GpuDraws != 0 ) {
 		return qfalse;
 	}
-	if ( !tess.xstages || !tess.xstages[0] || !tess.xstages[0]->vk_skin_pipeline ) {
+	if ( !tess.xstages || !tess.xstages[0] || !tess.xstages[0]->vk_skin_pipeline[0] ) {
 		return qfalse;
 	}
 
@@ -1318,6 +1318,7 @@ static qboolean RB_MDS_SurfaceAnimGPU( mdsSurface_t *surface, const mdsHeader_t 
 			rows[r][3] = b->translation[r];
 		}
 	}
+	RB_VkGetEnvParams( skinBlock->env );
 
 	// triangle list with LOD collapse, using local skin-buffer vertex indices
 	baseIndex = tess.numIndexes;

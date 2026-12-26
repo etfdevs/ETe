@@ -1064,10 +1064,10 @@ static void R_MDC_DecodeStaticVertex( const mdcSurface_t *surf, int baseFrame, i
 R_LoadMD3StaticCache
 
 Uploads MD3 surface geometry to the static model buffer.  Single-frame
-models get decoded frame-0 positions, texture coordinates and triangle
-indices so they can use the existing static stage pipelines.  Multi-frame
-models get their raw frame data so md3_vert can interpolate frames without
-CPU tessellation or per-frame geometry uploads.
+models get decoded frame-0 positions, normals, texture coordinates and
+triangle indices so they can use the existing static stage pipelines.
+Multi-frame models get their raw frame data so md3_vert can interpolate
+frames without CPU tessellation or per-frame geometry uploads.
 =================
 */
 static void R_LoadMD3StaticCache( model_t *mod, int lod, md3Header_t *hdr ) {
@@ -1120,6 +1120,9 @@ static void R_LoadMD3StaticCache( model_t *mod, int lod, md3Header_t *hdr ) {
 		if ( staticMode ) {
 			cache[i].vertex_offset = (uint32_t)size;
 			size += surf->numVerts * (int)sizeof( vec4_t );
+			size = PAD( size, 16 );
+			cache[i].normal_offset = (uint32_t)size;
+			size += surf->numVerts * (int)sizeof( vec4_t );
 			cache[i].st0_offset = (uint32_t)size;
 			size += surf->numVerts * (int)sizeof( vec2_t );
 			size = PAD( size, 4 );
@@ -1167,13 +1170,20 @@ static void R_LoadMD3StaticCache( model_t *mod, int lod, md3Header_t *hdr ) {
 
 		if ( cache[i].static_valid ) {
 			vec4_t *xyzs = (vec4_t *)( block + cache[i].vertex_offset );
+			vec4_t *normals = (vec4_t *)( block + cache[i].normal_offset );
 			const md3XyzNormal_t *srcXyz = (const md3XyzNormal_t *)( (const byte *)surf + surf->ofsXyzNormals );
+			vec3_t n;
 
 			for ( j = 0; j < surf->numVerts; j++ ) {
 				xyzs[j][0] = (float)srcXyz[j].xyz[0] * MD3_XYZ_SCALE;
 				xyzs[j][1] = (float)srcXyz[j].xyz[1] * MD3_XYZ_SCALE;
 				xyzs[j][2] = (float)srcXyz[j].xyz[2] * MD3_XYZ_SCALE;
 				xyzs[j][3] = 0.0f;
+				R_LatLongToNormal( n, srcXyz[j].normal );
+				normals[j][0] = n[0];
+				normals[j][1] = n[1];
+				normals[j][2] = n[2];
+				normals[j][3] = 0.0f;
 			}
 		} else {
 			const byte *srcXyz = (const byte *)surf + surf->ofsXyzNormals;
@@ -1196,6 +1206,7 @@ static void R_LoadMD3StaticCache( model_t *mod, int lod, md3Header_t *hdr ) {
 		for ( i = 0, s = (md3Surface_t *)( (byte *)hdr + hdr->ofsSurfaces ); i < hdr->numSurfaces; i++, s = (md3Surface_t *)( (byte *)s + s->ofsEnd ) ) {
 			if ( cache[i].static_valid ) {
 				cache[i].vertex_offset += uploadBase;
+				cache[i].normal_offset += uploadBase;
 				cache[i].st0_offset += uploadBase;
 				cache[i].index_offset += uploadBase;
 
@@ -1274,6 +1285,9 @@ static void R_LoadMDCStaticCache( model_t *mod, int lod, mdcHeader_t *hdr ) {
 		if ( R_MDC_StaticPose( surf, hdr, &baseFrame, &compFrame ) ) {
 			cache[i].vertex_offset = (uint32_t)size;
 			size += surf->numVerts * (int)sizeof( vec4_t );
+			size = PAD( size, 16 );
+			cache[i].normal_offset = (uint32_t)size;
+			size += surf->numVerts * (int)sizeof( vec4_t );
 			cache[i].st0_offset = (uint32_t)size;
 			size += surf->numVerts * (int)sizeof( vec2_t );
 			size = PAD( size, 4 );
@@ -1329,12 +1343,17 @@ static void R_LoadMDCStaticCache( model_t *mod, int lod, mdcHeader_t *hdr ) {
 
 		if ( cache[i].static_valid ) {
 			vec4_t *xyzs = (vec4_t *)( block + cache[i].vertex_offset );
+			vec4_t *normals = (vec4_t *)( block + cache[i].normal_offset );
 			vec3_t tmpNormal;
 			int baseFrame, compFrame;
 
 			R_MDC_StaticPose( surf, hdr, &baseFrame, &compFrame );
 			for ( j = 0; j < surf->numVerts; j++ ) {
 				R_MDC_DecodeStaticVertex( surf, baseFrame, compFrame, j, xyzs[j], tmpNormal );
+				normals[j][0] = tmpNormal[0];
+				normals[j][1] = tmpNormal[1];
+				normals[j][2] = tmpNormal[2];
+				normals[j][3] = 0.0f;
 			}
 		} else {
 			Com_Memcpy( block + cache[i].xyz_offset, (const byte *)surf + surf->ofsXyzNormals,
@@ -1364,6 +1383,7 @@ static void R_LoadMDCStaticCache( model_t *mod, int lod, mdcHeader_t *hdr ) {
 				int baseFrame, compFrame;
 
 				cache[i].vertex_offset += uploadBase;
+				cache[i].normal_offset += uploadBase;
 				cache[i].st0_offset += uploadBase;
 				cache[i].index_offset += uploadBase;
 

@@ -11,7 +11,7 @@ layout(push_constant) uniform Transform {
 	vec4 debug_color; // reserved for the shared debug-color range
 	vec4 stageColor;
 	vec4 md3Params; // x: 0 = solid stageColor, 1 = diffuse light table
-	                // y: MD3/MDC flags, z: backlerp
+	                // y: MD3/MDC flags, z: backlerp, w: 1 = tcGen environment
 };
 
 layout(set = 0, binding = 0) uniform UBO {
@@ -33,6 +33,7 @@ layout(set = 5, binding = 0) uniform Md3Block {
 	uvec4 lightTable[16];
 	vec4 sinTable[128];
 	vec4 anormals[256];
+	vec4 env[3];
 } md3;
 
 layout(location = 0) in ivec4 inNew;    // frame (MDC: base frame): xyz, packed normal
@@ -43,6 +44,7 @@ layout(location = 4) in uint inOldComp;
 
 layout(location = 0) out vec4 frag_color0;
 layout(location = 1) out vec2 frag_tex_coord0;
+layout(location = 4) out vec2 fog_tex_coord;
 layout(location = 7) out float fog_eye_depth;
 
 #define MD3_FLAG_MDC      1
@@ -162,8 +164,31 @@ void main() {
 		color = stageColor;
 	}
 
+	vec2 uv = inUV;
+	if ( md3Params.w > 0.5 ) {
+		vec3 viewer = md3.env[0].xyz - pos;
+		float len2 = dot( viewer, viewer );
+		if ( len2 > 0.0 ) {
+			viewer *= inversesqrt( len2 );
+		}
+		float d2 = 2.0 * dot( normal, viewer );
+		vec3 reflected = normal * d2 - viewer;
+		uv = vec2(
+			md3.env[0].w + dot( reflected, md3.env[1].xyz ),
+			md3.env[1].w - dot( reflected, md3.env[2].xyz ) );
+	}
+
 	frag_color0 = color;
-	frag_tex_coord0 = inUV;
+	frag_tex_coord0 = uv;
 	gl_Position = mvp * vec4( pos, 1.0 );
 	fog_eye_depth = abs( dot( pos - eyePos.xyz, glFogView.xyz ) );
+
+	float fogS = dot( pos, fogDistanceVector.xyz ) + fogDistanceVector.w;
+	float fogT = dot( pos, fogDepthVector.xyz ) + fogDepthVector.w;
+	if ( fogEyeT.y == 1.0 ) {
+		fogT = ( fogT < 0.0 ) ? ( 1.0 / 32.0 ) : ( 31.0 / 32.0 );
+	} else {
+		fogT = ( fogT < 1.0 ) ? ( 1.0 / 32.0 ) : ( 1.0 / 32.0 + ( 30.0 / 32.0 * fogT ) / ( fogT - fogEyeT.x ) );
+	}
+	fog_tex_coord = vec2( fogS, fogT );
 }

@@ -400,10 +400,10 @@ typedef struct {
 	uint32_t		vk_mirror_pipeline[2];
 	uint32_t		vk_foliage_pipeline[2]; // instanced foliage, normal,fogged
 	uint32_t		vk_foliage_mirror_pipeline[2];
-	uint32_t		vk_skin_pipeline; // GPU-skinned MDM, unfogged
-	uint32_t		vk_skin_mirror_pipeline;
-	uint32_t		vk_md3_pipeline; // GPU-interpolated MD3/MDC, unfogged
-	uint32_t		vk_md3_mirror_pipeline;
+	uint32_t		vk_skin_pipeline[2]; // GPU-skinned MDM, [0] stage, [1] fog-collapsed
+	uint32_t		vk_skin_mirror_pipeline[2];
+	uint32_t		vk_md3_pipeline[2]; // GPU-interpolated MD3/MDC, [0] stage, [1] fog-collapsed
+	uint32_t		vk_md3_mirror_pipeline[2];
 	uint32_t		vkMd3TessFlags; // unoptimized vertex attributes for static MD3/MDC path
 
 	uint32_t		vk_pipeline_df; // depthFragment
@@ -1211,10 +1211,11 @@ typedef union {
 
 #ifdef USE_VULKAN
 // Per MD3/MDC surface geometry cached in the static model buffer.  Static
-// poses store decoded frame-0 xyz data for fixed-function-style stage
-// pipelines; animated surfaces store raw MD3/MDC frames for md3_vert.
+// poses store decoded frame-0 xyz and normal data for fixed-function-style
+// stage pipelines; animated surfaces store raw MD3/MDC frames for md3_vert.
 typedef struct {
 	uint32_t	vertex_offset; // static: start of the vec4 xyz array
+	uint32_t	normal_offset; // static: start of the vec4 normal array
 	uint32_t	st0_offset;    // start of the vec2 texture coord array
 	uint32_t	index_offset;  // start of the uint32 index array
 	uint32_t	xyz_offset;    // animated: start of raw md3XyzNormal_t frames
@@ -1928,6 +1929,7 @@ typedef struct {
 typedef struct {
 	const vec3_t	*normals; // decoded static-pose normals for diffuse lighting
 	uint32_t	vertex_offset;
+	uint32_t	normal_offset;
 	uint32_t	st0_offset;
 	uint32_t	index_offset;
 	int			num_vertices;
@@ -2021,6 +2023,10 @@ void RB_CheckOverflow( int verts, int indexes );
 
 void RB_StageIteratorGeneric( void );
 void RB_StageIteratorSky( void );
+#ifdef USE_VULKAN
+void RB_VkGetEnvParams( vec4_t env[3] );
+qboolean RB_VkModelFogOk( void );
+#endif
 
 void RB_AddQuadStamp( const vec3_t origin, const vec3_t left, const vec3_t up, color4ub_t color );
 void RB_AddQuadStampExt( const vec3_t origin, const vec3_t left, const vec3_t up, color4ub_t color, float s1, float t1, float s2, float t2 );

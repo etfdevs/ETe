@@ -258,6 +258,7 @@ typedef struct vkUniform_s {
 	vec4_t glFogColor;			// fragment: runtime glFog color
 	vec4_t glFogParams;			// fragment: x=start, y=end, z=density, w=mode (-1 disabled)
 	vec4_t glFogView;			// vertex: view forward in geometry space
+	vec4_t env[3];				// vertex: RB_CalcEnvironmentTexCoords() parameters
 } vkUniform_t;
 
 #define TESS_XYZ   (1)
@@ -303,12 +304,14 @@ typedef struct {
 } vkSkinVertex_t;
 
 // Per-draw block bound at descriptor set 5 (dynamic uniform buffer):
-// std140-compatible layout, must match skin_vert.tmpl.  md3_vert.tmpl reuses
-// the boneRows storage for the sin lookup and compressed normal tables.
+// std140-compatible layout, must match skin_vert.tmpl / md3_vert.tmpl.
+// md3_vert.tmpl reuses the boneRows storage for the sin lookup and compressed
+// normal tables.  env holds the RB_CalcEnvironmentTexCoords() parameters.
 typedef struct {
 	vec4_t lightDir;
 	uint32_t lightTable[VK_SKIN_LIGHT_TABLE_SIZE];
 	vec4_t boneRows[3 * VK_SKIN_MAX_BONES];
+	vec4_t env[3];
 } vkSkinUniform_t;
 
 //
@@ -385,15 +388,15 @@ void VK_ResetSkinBuffer( void );
 int VK_WriteSkinVertices( const vkSkinVertex_t *verts, int count );
 vkSkinUniform_t *VK_AllocSkinUniform( uint32_t *offset );
 void vk_bind_skin_uniform( uint32_t offset );
-void vk_skin_set_stage_params( const vec4_t color, int mode );
+void vk_skin_set_stage_params( const vec4_t color, int mode, int env );
 void vk_draw_skin_geometry( uint32_t numIndexes, uint32_t firstIndex, int firstVertex, Vk_Depth_Range depth_range );
 
 // Static MD3/MDC geometry cache and GPU frame interpolation
 void VK_ResetMd3Cache( void );
 qboolean VK_UploadMd3Cache( const void *data, int size, uint32_t *base_offset );
 vkSkinUniform_t *VK_AllocMd3Uniform( uint32_t *offset );
-void vk_md3_set_stage_params( const vec4_t color, int mode, uint32_t flags, float backlerp );
-qboolean vk_bind_md3_geometry( uint32_t flags, uint32_t vertex_offset, uint32_t st0_offset,
+void vk_md3_set_stage_params( const vec4_t color, int mode, uint32_t flags, float backlerp, int env );
+qboolean vk_bind_md3_geometry( uint32_t flags, uint32_t vertex_offset, uint32_t st0_offset, uint32_t normal_offset,
 	const color4ub_t *colors[3], int num_vertices );
 void vk_draw_md3_geometry( uint32_t numIndexes, uint32_t indexOffset, Vk_Depth_Range depth_range );
 qboolean vk_bind_md3_gpu_geometry( uint32_t new_offset, uint32_t old_offset, uint32_t st0_offset,
@@ -738,6 +741,8 @@ typedef struct {
 	// dim 2 is a polygon offset value (0 - off, 1 - on).
 	uint32_t fog_pipelines[2][3][2];
 	uint32_t fog_foliage_pipelines[2][3][2];
+	uint32_t fog_skin_pipelines[2][3][2];
+	uint32_t fog_md3_pipelines[2][3][2];
 
 	// dim 0 is based on dlight additive flag: 0 - not additive, 1 - additive
 	// dim 1 is directly a cullType_t enum value.

@@ -1081,7 +1081,7 @@ static qboolean RB_Md3StaticAllowed( void ) {
 	if ( !r_vkStaticMd3->integer || !vk.md3StaticEnabled || !tess.shader->vkMd3Static ) {
 		return qfalse;
 	}
-	if ( tess.fogNum != 0 || backEnd.projection2D || r_showtris->integer ||
+	if ( !RB_VkModelFogOk() || backEnd.projection2D || r_showtris->integer ||
 		r_shownormals->integer || r_lightmap->integer ) {
 		return qfalse;
 	}
@@ -1108,7 +1108,7 @@ static qboolean RB_Md3GpuAllowed( void ) {
 	if ( !r_vkGpuMd3->integer || !vk.md3GpuEnabled || !tess.shader->vkMd3Gpu ) {
 		return qfalse;
 	}
-	if ( tess.fogNum != 0 || backEnd.projection2D || r_showtris->integer ||
+	if ( !RB_VkModelFogOk() || backEnd.projection2D || r_showtris->integer ||
 		r_shownormals->integer || r_lightmap->integer ) {
 		return qfalse;
 	}
@@ -1122,7 +1122,7 @@ static qboolean RB_Md3GpuAllowed( void ) {
 		return qfalse;
 	}
 #endif
-	if ( ent == NULL || !tess.xstages || !tess.xstages[0] || !tess.xstages[0]->vk_md3_pipeline ) {
+	if ( ent == NULL || !tess.xstages || !tess.xstages[0] || !tess.xstages[0]->vk_md3_pipeline[0] ) {
 		return qfalse;
 	}
 
@@ -1152,6 +1152,7 @@ static qboolean RB_Md3GpuPrepare( void ) {
 		VectorCopy( ent->lightDir, block->lightDir );
 		block->lightDir[3] = 0.0f;
 		Com_Memcpy( block->lightTable, ent->entityLightInt, sizeof( block->lightTable ) );
+		RB_VkGetEnvParams( block->env );
 		tess.md3GpuLightOffset = offset;
 		tess.md3GpuLightValid = qtrue;
 	}
@@ -1186,6 +1187,7 @@ static qboolean RB_SurfaceMeshStatic( md3Surface_t *surface ) {
 
 	tess.md3Draws[tess.numMd3Draws].normals = cache->static_normals;
 	tess.md3Draws[tess.numMd3Draws].vertex_offset = cache->vertex_offset;
+	tess.md3Draws[tess.numMd3Draws].normal_offset = cache->normal_offset;
 	tess.md3Draws[tess.numMd3Draws].st0_offset = cache->st0_offset;
 	tess.md3Draws[tess.numMd3Draws].index_offset = cache->index_offset;
 	tess.md3Draws[tess.numMd3Draws].num_vertices = cache->num_vertices;
@@ -1217,6 +1219,7 @@ static qboolean RB_SurfaceCMeshStatic( mdcSurface_t *surface ) {
 
 	tess.md3Draws[tess.numMd3Draws].normals = cache->static_normals;
 	tess.md3Draws[tess.numMd3Draws].vertex_offset = cache->vertex_offset;
+	tess.md3Draws[tess.numMd3Draws].normal_offset = cache->normal_offset;
 	tess.md3Draws[tess.numMd3Draws].st0_offset = cache->st0_offset;
 	tess.md3Draws[tess.numMd3Draws].index_offset = cache->index_offset;
 	tess.md3Draws[tess.numMd3Draws].num_vertices = cache->num_vertices;

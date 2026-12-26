@@ -3961,7 +3961,7 @@ void vk_bind_skin_uniform( uint32_t offset )
 }
 
 
-void vk_skin_set_stage_params( const vec4_t color, int mode )
+void vk_skin_set_stage_params( const vec4_t color, int mode, int env )
 {
 	float data[8];
 
@@ -3970,7 +3970,7 @@ void vk_skin_set_stage_params( const vec4_t color, int mode )
 	data[2] = color[2];
 	data[3] = color[3];
 	data[4] = (float)mode;
-	data[5] = 0.0f;
+	data[5] = (float)env;
 	data[6] = 0.0f;
 	data[7] = 0.0f;
 
@@ -3980,7 +3980,7 @@ void vk_skin_set_stage_params( const vec4_t color, int mode )
 }
 
 
-void vk_md3_set_stage_params( const vec4_t color, int mode, uint32_t flags, float backlerp )
+void vk_md3_set_stage_params( const vec4_t color, int mode, uint32_t flags, float backlerp, int env )
 {
 	float data[8];
 
@@ -3991,7 +3991,7 @@ void vk_md3_set_stage_params( const vec4_t color, int mode, uint32_t flags, floa
 	data[4] = (float)mode;
 	data[5] = (float)flags;
 	data[6] = backlerp;
-	data[7] = 0.0f;
+	data[7] = (float)env;
 
 	// offsets match md3_vert.tmpl: mvp at 0, debug color at 64, stage at 80
 	qvkCmdPushConstants( vk.cmd->command_buffer, vk.pipeline_layout, VK_SHADER_STAGE_VERTEX_BIT, 80, sizeof( data ), data );
@@ -4147,13 +4147,14 @@ static qboolean vk_upload_attr_stream( int binding, const void *src, uint32_t it
 }
 
 
-qboolean vk_bind_md3_geometry( uint32_t flags, uint32_t vertex_offset, uint32_t st0_offset,
+qboolean vk_bind_md3_geometry( uint32_t flags, uint32_t vertex_offset, uint32_t st0_offset, uint32_t normal_offset,
 	const color4ub_t *colors[3], int num_vertices )
 {
 	VkBuffer bufs[MAX_VK_VERTEX_BINDINGS];
 	VkDeviceSize offsets[MAX_VK_VERTEX_BINDINGS];
 	const uint32_t allowed = TESS_XYZ | TESS_RGBA0 | TESS_RGBA1 | TESS_RGBA2 |
-		TESS_ST0 | TESS_ST1 | TESS_ST2 | TESS_ENT0 | TESS_ENT1 | TESS_ENT2;
+		TESS_ST0 | TESS_ST1 | TESS_ST2 | TESS_NNN | TESS_VPOS | TESS_ENV |
+		TESS_ENT0 | TESS_ENT1 | TESS_ENT2;
 	const int color_binding[3] = { 1, 6, 7 };
 	int first = -1, last = -1, i;
 
@@ -4185,6 +4186,12 @@ qboolean vk_bind_md3_geometry( uint32_t flags, uint32_t vertex_offset, uint32_t 
 	}
 	if ( flags & TESS_ST2 ) {
 		VK_MD3_SET_BINDING( 4, vk.md3.buffer, st0_offset );
+	}
+	if ( flags & TESS_NNN ) {
+		if ( normal_offset >= vk.md3.size ) {
+			return qfalse;
+		}
+		VK_MD3_SET_BINDING( 5, vk.md3.buffer, normal_offset );
 	}
 
 	for ( i = 0; i < 3; i++ ) {
@@ -4763,6 +4770,14 @@ static void vk_alloc_persistent_pipelines( void )
 					def.foliage = qtrue;
 					vk.fog_foliage_pipelines[ i ][ j ][ k ] = vk_find_pipeline_ext( 0, &def, qfalse );
 					def.foliage = qfalse;
+					if ( vk.maxBoundDescriptorSets >= VK_DESC_COUNT ) {
+						def.skin = qtrue;
+						vk.fog_skin_pipelines[ i ][ j ][ k ] = vk_find_pipeline_ext( 0, &def, qtrue );
+						def.skin = qfalse;
+						def.md3 = qtrue;
+						vk.fog_md3_pipelines[ i ][ j ][ k ] = vk_find_pipeline_ext( 0, &def, qtrue );
+						def.md3 = qfalse;
+					}
 
 					def.shader_type = TYPE_SIGNLE_TEXTURE;
 					def.state_bits = dlight_state;
@@ -8058,41 +8073,52 @@ VkPipeline create_pipeline( const Vk_Pipeline_Def *def, renderPass_t renderPassI
 	}
 
 	if ( def->skin ) {
-		if ( def->fog_stage || ( def->shader_type != TYPE_SIGNLE_TEXTURE &&
+		if ( def->shader_type != TYPE_FOG_ONLY &&
+			def->shader_type != TYPE_SIGNLE_TEXTURE &&
 			def->shader_type != TYPE_SIGNLE_TEXTURE_IDENTITY &&
 			def->shader_type != TYPE_SIGNLE_TEXTURE_FIXED_COLOR &&
-			def->shader_type != TYPE_SIGNLE_TEXTURE_ENT_COLOR ) ) {
+			def->shader_type != TYPE_SIGNLE_TEXTURE_ENT_COLOR ) {
 			return VK_NULL_HANDLE;
 		}
 		vs_module = &vk.modules.skin_vs;
 	}
 
 	if ( def->md3 ) {
-		if ( def->fog_stage || ( def->shader_type != TYPE_SIGNLE_TEXTURE &&
+		if ( def->shader_type != TYPE_FOG_ONLY &&
+			def->shader_type != TYPE_SIGNLE_TEXTURE &&
 			def->shader_type != TYPE_SIGNLE_TEXTURE_IDENTITY &&
 			def->shader_type != TYPE_SIGNLE_TEXTURE_FIXED_COLOR &&
-			def->shader_type != TYPE_SIGNLE_TEXTURE_ENT_COLOR ) ) {
+			def->shader_type != TYPE_SIGNLE_TEXTURE_ENT_COLOR ) {
 			return VK_NULL_HANDLE;
 		}
 		vs_module = &vk.modules.md3_vs;
 	}
 
 	if ( def->fog_stage ) {
-		switch ( def->shader_type ) {
-			case TYPE_FOG_ONLY:
-			case TYPE_DOT:
-			case TYPE_SIGNLE_TEXTURE_DF:
-			case TYPE_COLOR_BLACK:
-			case TYPE_COLOR_WHITE:
-			case TYPE_COLOR_GREEN:
-			case TYPE_COLOR_RED:
-			case TYPE_COLOR_DEBUG:
-				break;
-			default:
-				// switch to fogged modules
-				vs_module++;
-				fs_module++;
-				break;
+		if ( def->skin || def->md3 ) {
+			// model vertex shaders have no fog variant: only the fragment
+			// stage switches to its fogged (global/volume fog) module
+			if ( def->shader_type == TYPE_FOG_ONLY ) {
+				return VK_NULL_HANDLE;
+			}
+			fs_module++;
+		} else {
+			switch ( def->shader_type ) {
+				case TYPE_FOG_ONLY:
+				case TYPE_DOT:
+				case TYPE_SIGNLE_TEXTURE_DF:
+				case TYPE_COLOR_BLACK:
+				case TYPE_COLOR_WHITE:
+				case TYPE_COLOR_GREEN:
+				case TYPE_COLOR_RED:
+				case TYPE_COLOR_DEBUG:
+					break;
+				default:
+					// switch to fogged modules
+					vs_module++;
+					fs_module++;
+					break;
+			}
 		}
 	}
 

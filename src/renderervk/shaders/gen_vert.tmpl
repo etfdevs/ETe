@@ -34,6 +34,9 @@ layout(set = 0, binding = 0) uniform UBO {
 	vec4 glFogColor;			// fragment
 	vec4 glFogParams;			// fragment: start, end, density, mode
 	vec4 glFogView;				// vertex: view forward in geometry space
+#ifdef USE_ENV
+	vec4 env[3];				// vertex: RB_CalcEnvironmentTexCoords() parameters
+#endif
 };
 
 layout(location = 0) in vec3 in_position;
@@ -117,12 +120,17 @@ void main() {
 #endif
 
 #ifdef USE_ENV
-	vec3 viewer = normalize(eyePos.xyz - FOLIAGE_WORLD_POS);
-	float d = dot(in_normal, viewer); 
-	vec2 reflected = in_normal.yz * 2 * d - viewer.yz;
+	vec3 viewer = env[0].xyz - FOLIAGE_WORLD_POS;
+	float len2 = dot(viewer, viewer);
+	if (len2 > 0.0) {
+		viewer *= inversesqrt(len2);
+	}
+	float d2 = 2.0 * dot(in_normal, viewer);
+	vec3 reflected = in_normal * d2 - viewer;
 
-	frag_tex_coord0.s = 0.5 + reflected.x * 0.5;
-	frag_tex_coord0.t = 0.5 - reflected.y * 0.5;
+	frag_tex_coord0 = vec2(
+		env[0].w + dot(reflected, env[1].xyz),
+		env[1].w - dot(reflected, env[2].xyz));
 #else
 	frag_tex_coord0 = in_tex_coord0;
 #endif

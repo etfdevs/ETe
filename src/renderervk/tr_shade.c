@@ -768,9 +768,13 @@ Blends a fog texture on top of everything else
 */
 #ifdef USE_VULKAN
 static void RB_FogPass( qboolean rebindIndex ) {
-	uint32_t pipeline = vk.fog_pipelines[tess.shader->fogPass - 1][tess.shader->cullType][tess.shader->polygonOffset];
 #ifdef USE_FOG_ONLY
+	uint32_t pipeline;
+	uint32_t fogPass;
+	int cull;
+	int poly;
 	int fog_stage;
+	int i;
 
 	// no fog pass in snooper
 	if ( (tr.refdef.rdflags & RDF_SNOOPERVIEW) || tess.shader->noFog || !r_wolffog->integer ) {
@@ -782,9 +786,81 @@ static void RB_FogPass( qboolean rebindIndex ) {
 		return;
 	}
 
+	fogPass = (uint32_t)( tess.shader->fogPass - 1 );
+	cull = (int)tess.shader->cullType;
+	poly = tess.shader->polygonOffset ? 1 : 0;
+
+	// GPU-skinned model batch
+	if ( tess.numSkinDraws > 0 ) {
+		pipeline = vk.fog_skin_pipelines[fogPass][cull][poly];
+		vk_bind_pipeline( pipeline );
+		VK_SetFogParams( &uniform, &fog_stage );
+		VK_PushUniform( &uniform );
+		vk_update_descriptor( VK_DESC_FOG_ONLY, tr.fogImage->descriptor );
+		if ( rebindIndex ) {
+			vk_bind_index();
+		}
+		for ( i = 0; i < tess.numSkinDraws; i++ ) {
+			const vkSkinDraw_t *draw = &tess.skinDraws[i];
+
+			vk_bind_skin_uniform( draw->bone_offset );
+			vk_draw_skin_geometry( draw->num_indexes, draw->first_index, draw->first_vertex, DEPTH_RANGE_NORMAL );
+		}
+		return;
+	}
+
+	// GPU-interpolated MD3/MDC model batch
+	if ( tess.numMd3GpuDraws > 0 ) {
+		vec4_t color;
+
+		color[0] = color[1] = color[2] = color[3] = 1.0f;
+		pipeline = vk.fog_md3_pipelines[fogPass][cull][poly];
+		vk_bind_pipeline( pipeline );
+		VK_SetFogParams( &uniform, &fog_stage );
+		VK_PushUniform( &uniform );
+		vk_update_descriptor( VK_DESC_FOG_ONLY, tr.fogImage->descriptor );
+		vk_bind_skin_uniform( tess.md3GpuLightOffset );
+		for ( i = 0; i < tess.numMd3GpuDraws; i++ ) {
+			const vkMd3GpuDraw_t *draw = &tess.md3GpuDraws[i];
+
+			vk_md3_set_stage_params( color, 0, draw->flags, draw->backlerp, 0 );
+			if ( !vk_bind_md3_gpu_geometry( draw->new_offset, draw->old_offset, draw->st0_offset,
+				draw->new_comp_offset, draw->old_comp_offset ) ) {
+				continue;
+			}
+			vk_draw_md3_gpu_geometry( draw->num_indexes, draw->index_offset, DEPTH_RANGE_NORMAL );
+		}
+		return;
+	}
+
+	// static cached MD3/MDC model batch: the fog-only vertex shader reads the
+	// cached vec4 xyz stream directly
+	if ( tess.numMd3Draws > 0 ) {
+		pipeline = vk.fog_pipelines[fogPass][cull][poly];
+		vk_bind_pipeline( pipeline );
+		VK_SetFogParams( &uniform, &fog_stage );
+		VK_PushUniform( &uniform );
+		vk_update_descriptor( VK_DESC_FOG_ONLY, tr.fogImage->descriptor );
+		for ( i = 0; i < tess.numMd3Draws; i++ ) {
+			const vkMd3Draw_t *draw = &tess.md3Draws[i];
+
+			if ( !vk_bind_md3_geometry( TESS_XYZ, draw->vertex_offset, 0, 0, NULL, draw->num_vertices ) ) {
+				continue;
+			}
+			vk_draw_md3_geometry( draw->num_indexes, draw->index_offset, DEPTH_RANGE_NORMAL );
+		}
+		if ( tess.numVertexes > 0 && tess.numIndexes > 0 ) {
+			vk_bind_index();
+			vk_bind_geometry( TESS_XYZ );
+			vk_draw_geometry( DEPTH_RANGE_NORMAL, qtrue );
+		}
+		return;
+	}
+
+	pipeline = vk.fog_pipelines[fogPass][cull][poly];
 #ifdef USE_VBO
 	if ( tess.vboIndex && VBO_IsInstancedItem( tess.vboIndex ) ) {
-		pipeline = vk.fog_foliage_pipelines[tess.shader->fogPass - 1][tess.shader->cullType][tess.shader->polygonOffset];
+		pipeline = vk.fog_foliage_pipelines[fogPass][cull][poly];
 	}
 #endif
 
@@ -798,6 +874,7 @@ static void RB_FogPass( qboolean rebindIndex ) {
 	vk_update_descriptor( VK_DESC_FOG_ONLY, tr.fogImage->descriptor );
 	vk_draw_geometry( DEPTH_RANGE_NORMAL, qtrue );
 #else
+	uint32_t pipeline = vk.fog_pipelines[tess.shader->fogPass - 1][tess.shader->cullType][tess.shader->polygonOffset];
 	const fog_t	*fog = tr.world->fogs + tess.fogNum;
 	int	i;
 
@@ -1236,6 +1313,66 @@ static qboolean VK_SetGLFogParams( vkUniform_t *u ) {
 
 	return qtrue;
 }
+
+
+/*
+** RB_VkGetEnvParams
+**
+** The RB_CalcEnvironmentTexCoords() parameters of the current entity (view
+** origin in model space, s/t adjust from its origin, the two axis rows the
+** reflection is projected on), shared by the generic vertex shader and the
+** GPU model shaders.
+*/
+void RB_VkGetEnvParams( vec4_t env[3] ) {
+	float sAdjust, tAdjust;
+	int i;
+
+	sAdjust = VectorLength( backEnd.orientation.origin ) * 0.00390625f;
+	sAdjust = 0.5f - ( sAdjust - floor( sAdjust ) );
+
+	tAdjust = backEnd.orientation.origin[2] * 0.00390625f;
+	tAdjust = 0.5f - ( tAdjust - floor( tAdjust ) );
+
+	env[0][0] = backEnd.orientation.viewOrigin[0];
+	env[0][1] = backEnd.orientation.viewOrigin[1];
+	env[0][2] = backEnd.orientation.viewOrigin[2];
+	env[0][3] = sAdjust;
+
+	for ( i = 0; i < 3; i++ ) {
+		env[1][i] = backEnd.orientation.axis[i][1] * 0.5f;
+		env[2][i] = backEnd.orientation.axis[i][2] * 0.5f;
+	}
+	env[1][3] = tAdjust;
+	env[2][3] = 0.0f;
+}
+
+
+/*
+** RB_VkModelFogOk
+**
+** True if a GPU model surface can take this batch's fog volume: its fog pass
+** is drawn by the model shaders, but stages that modulate their colors by the
+** fog (adjustColorsForFog) need the CPU vertices.
+*/
+qboolean RB_VkModelFogOk( void ) {
+	int i;
+
+	if ( !tess.fogNum || tess.shader->noFog ) {
+		return qtrue;
+	}
+
+	for ( i = 0; i < MAX_SHADER_STAGES && tess.xstages[i]; i++ ) {
+		int b;
+
+		for ( b = 0; b < tess.xstages[i]->numTexBundles; b++ ) {
+			if ( tess.xstages[i]->bundle[b].adjustColorsForFog != ACFF_NONE ) {
+				return qfalse;
+			}
+		}
+	}
+
+	return qtrue;
+}
 #endif
 
 
@@ -1455,6 +1592,7 @@ static void RB_IterateStagesGeneric( const shaderCommands_t *input )
 	float glFogMode;
 	vec4_t skinColor;
 	int skinMode;
+	int stageEnv;
 	VkBuffer saved_index_buffer = VK_NULL_HANDLE;
 	uint32_t saved_index_offset = 0;
 
@@ -1499,6 +1637,10 @@ static void RB_IterateStagesGeneric( const shaderCommands_t *input )
 	if ( fogCollapse ) {
 		VK_SetFogParams( &uniform, &fog_stage );
 		VectorCopy( backEnd.orientation.viewOrigin, uniform.eyePos );
+		if ( tess_flags & TESS_VPOS ) {
+			RB_VkGetEnvParams( uniform.env );
+			tess_flags &= ~TESS_VPOS;
+		}
 		vk_update_descriptor( VK_DESC_FOG_COLLAPSE, tr.fogImage->descriptor );
 		pushUniform = qtrue;
 	} else
@@ -1507,6 +1649,7 @@ static void RB_IterateStagesGeneric( const shaderCommands_t *input )
 		fog_stage = 0;
 		if ( tess_flags & TESS_VPOS ) {
 			VectorCopy( backEnd.orientation.viewOrigin, uniform.eyePos );
+			RB_VkGetEnvParams( uniform.env );
 			tess_flags &= ~TESS_VPOS;
 			pushUniform = qtrue;
 		}
@@ -1570,27 +1713,29 @@ static void RB_IterateStagesGeneric( const shaderCommands_t *input )
 			GL_Bind( tr.whiteImage ); // replace diffuse texture with a white one thus effectively render only lightmap
 		}
 
-		if ( skin && fog_stage == 0 ) {
+		stageEnv = ( pStage->tessFlags & TESS_ENV ) ? 1 : 0;
+
+		if ( skin ) {
 			if ( backEnd.viewParms.portalView == PV_MIRROR ) {
-				pipeline = pStage->vk_skin_mirror_pipeline;
+				pipeline = pStage->vk_skin_mirror_pipeline[fog_stage];
 			} else {
-				pipeline = pStage->vk_skin_pipeline;
+				pipeline = pStage->vk_skin_pipeline[fog_stage];
 			}
 
 			VK_SkinStageColor( pStage, skinColor, &skinMode );
 			vk_bind_pipeline( pipeline );
-			vk_skin_set_stage_params( skinColor, skinMode );
+			vk_skin_set_stage_params( skinColor, skinMode, stageEnv );
 			for ( i = 0; i < tess.numSkinDraws; i++ ) {
 				const vkSkinDraw_t *draw = &tess.skinDraws[i];
 
 				vk_bind_skin_uniform( draw->bone_offset );
 				vk_draw_skin_geometry( draw->num_indexes, draw->first_index, draw->first_vertex, tess.depthRange );
 			}
-		} else if ( md3 && fog_stage == 0 ) {
+		} else if ( md3 ) {
 			if ( backEnd.viewParms.portalView == PV_MIRROR ) {
-				pipeline = pStage->vk_mirror_pipeline[0];
+				pipeline = pStage->vk_mirror_pipeline[fog_stage];
 			} else {
-				pipeline = pStage->vk_pipeline[0];
+				pipeline = pStage->vk_pipeline[fog_stage];
 			}
 
 			vk_bind_pipeline( pipeline );
@@ -1610,7 +1755,7 @@ static void RB_IterateStagesGeneric( const shaderCommands_t *input )
 					}
 				}
 
-				if ( !md3_flags || !vk_bind_md3_geometry( md3_flags, draw->vertex_offset, draw->st0_offset, colors, draw->num_vertices ) ) {
+				if ( !md3_flags || !vk_bind_md3_geometry( md3_flags, draw->vertex_offset, draw->st0_offset, draw->normal_offset, colors, draw->num_vertices ) ) {
 					continue;
 				}
 				vk_draw_md3_geometry( draw->num_indexes, draw->index_offset, tess.depthRange );
@@ -1623,11 +1768,11 @@ static void RB_IterateStagesGeneric( const shaderCommands_t *input )
 				vk_bind_geometry( pStage->vkMd3TessFlags );
 				vk_draw_geometry( tess.depthRange, qtrue );
 			}
-		} else if ( md3Gpu && fog_stage == 0 ) {
+		} else if ( md3Gpu ) {
 			if ( backEnd.viewParms.portalView == PV_MIRROR ) {
-				pipeline = pStage->vk_md3_mirror_pipeline;
+				pipeline = pStage->vk_md3_mirror_pipeline[fog_stage];
 			} else {
-				pipeline = pStage->vk_md3_pipeline;
+				pipeline = pStage->vk_md3_pipeline[fog_stage];
 			}
 
 			VK_SkinStageColor( pStage, skinColor, &skinMode );
@@ -1636,7 +1781,7 @@ static void RB_IterateStagesGeneric( const shaderCommands_t *input )
 			for ( i = 0; i < tess.numMd3GpuDraws; i++ ) {
 				const vkMd3GpuDraw_t *draw = &tess.md3GpuDraws[i];
 
-				vk_md3_set_stage_params( skinColor, skinMode, draw->flags, draw->backlerp );
+				vk_md3_set_stage_params( skinColor, skinMode, draw->flags, draw->backlerp, stageEnv );
 				if ( !vk_bind_md3_gpu_geometry( draw->new_offset, draw->old_offset, draw->st0_offset,
 					draw->new_comp_offset, draw->old_comp_offset ) ) {
 					continue;

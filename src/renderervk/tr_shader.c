@@ -3396,9 +3396,9 @@ ComputeVkSkinnable
 Marks shaders whose MDM surfaces can be skinned in the vertex shader.
 The skinned vertices exist only on the GPU, so every active stage must be
 representable by the skin vertex shader: one texture bundle, no texMods or
-deforms, texture-coordinate generation from the stored UVs, and constant or
-entity/diffuse color generation. Fog-volume passes and multi-texture stages
-fall back to CPU tessellation at draw time.
+deforms, stored texture coordinates or tcGen environment mapping, and
+constant or entity/diffuse color generation. Multi-texture stages fall back
+to CPU tessellation at draw time; fog passes are drawn by the model shaders.
 ====================
 */
 static void ComputeVkSkinnable( void )
@@ -3418,22 +3418,19 @@ static void ComputeVkSkinnable( void )
 
 		if ( !pStage->active || pStage->depthFragment || pStage->mtEnv || pStage->mtEnv3 ||
 			pStage->numTexBundles != 1 || pStage->bundle[1].image[0] != NULL ||
-			pStage->bundle[0].numTexMods != 0 || pStage->bundle[0].tcGen != TCGEN_TEXTURE ) {
+			pStage->bundle[0].numTexMods != 0 ||
+			( pStage->bundle[0].tcGen != TCGEN_TEXTURE && pStage->bundle[0].tcGen != TCGEN_ENVIRONMENT_MAPPED ) ) {
 			return;
 		}
 
 		switch ( pStage->bundle[0].rgbGen ) {
+			case CGEN_BAD:
 			case CGEN_LIGHTING_DIFFUSE:
 			case CGEN_IDENTITY:
 			case CGEN_IDENTITY_LIGHTING:
 			case CGEN_CONST:
-				break;
 			case CGEN_ENTITY:
-				if ( pStage->bundle[0].alphaGen != AGEN_SKIP &&
-					pStage->bundle[0].alphaGen != AGEN_IDENTITY &&
-					pStage->bundle[0].alphaGen != AGEN_ENTITY ) {
-					return;
-				}
+			case CGEN_ONE_MINUS_ENTITY:
 				break;
 			default:
 				return;
@@ -3444,6 +3441,7 @@ static void ComputeVkSkinnable( void )
 			case AGEN_IDENTITY:
 			case AGEN_CONST:
 			case AGEN_ENTITY:
+			case AGEN_ONE_MINUS_ENTITY:
 				break;
 			default:
 				return;
@@ -3496,7 +3494,8 @@ ComputeVkMd3Gpu
 
 Marks shaders whose animated MD3/MDC surfaces can be interpolated in the
 vertex shader. Like the skin path, only single-texture stages with simple
-vertex color generation are supported; other shaders stay on the CPU path.
+vertex color generation and stored UVs or tcGen environment mapping are
+supported; other shaders stay on the CPU path.
 ====================
 */
 static void ComputeVkMd3Gpu( void )
@@ -3516,7 +3515,8 @@ static void ComputeVkMd3Gpu( void )
 
 		if ( !pStage->active || pStage->depthFragment || pStage->mtEnv || pStage->mtEnv3 ||
 			pStage->numTexBundles != 1 || pStage->bundle[1].image[0] != NULL ||
-			pStage->bundle[0].numTexMods != 0 || pStage->bundle[0].tcGen != TCGEN_TEXTURE ||
+			pStage->bundle[0].numTexMods != 0 ||
+			( pStage->bundle[0].tcGen != TCGEN_TEXTURE && pStage->bundle[0].tcGen != TCGEN_ENVIRONMENT_MAPPED ) ||
 			!VkMd3ColorGenSupported( &pStage->bundle[0] ) ) {
 			return;
 		}
@@ -3531,14 +3531,16 @@ ComputeVkStaticMd3
 
 Marks shaders whose MD3/MDC stages can be rendered from the cached static
 pose geometry. The static path keeps the normal stage pipelines and only
-requires entity-independent geometry/texture coordinates; per-entity vertex
-colors are generated from the cached static-pose normals.
+requires cached geometry/texture coordinates (plus cached normals for tcGen
+environment mapping); per-entity vertex colors are generated from the cached
+static-pose normals.
 ====================
 */
 static void ComputeVkStaticMd3( void )
 {
 	const int allowed = TESS_XYZ | TESS_RGBA0 | TESS_RGBA1 | TESS_RGBA2 |
-		TESS_ST0 | TESS_ST1 | TESS_ST2 | TESS_ENT0 | TESS_ENT1 | TESS_ENT2;
+		TESS_ST0 | TESS_ST1 | TESS_ST2 | TESS_NNN | TESS_VPOS | TESS_ENV |
+		TESS_ENT0 | TESS_ENT1 | TESS_ENT2;
 	int i, b;
 
 	shader.vkMd3Static = qfalse;
@@ -3546,7 +3548,7 @@ static void ComputeVkStaticMd3( void )
 	if ( !vk.md3StaticEnabled || !stages[0].active || shader.isSky || shader.numDeforms ||
 		shader.entityMergable || shader.lightmapIndex >= 0 || shader.sort == SS_PORTAL ||
 		shader.sort == SS_ENVIRONMENT || shader.sort == SS_FOG || shader.sort == SS_STENCIL_SHADOW ||
-		( shader.tessFlags & ~TESS_XYZ ) != 0 ) {
+		( shader.tessFlags & ~( TESS_XYZ | TESS_NNN | TESS_VPOS ) ) != 0 ) {
 		return;
 	}
 
@@ -3561,9 +3563,12 @@ static void ComputeVkStaticMd3( void )
 
 		for ( b = 0; b < pStage->numTexBundles; b++ ) {
 			const textureBundle_t *bundle = &pStage->bundle[b];
+			const qboolean envBundle = ( b == 0 && ( pStage->tessFlags & TESS_ENV ) != 0 ) ? qtrue : qfalse;
 
-			if ( bundle->tcGen != TCGEN_TEXTURE || bundle->numTexMods != 0 || bundle->isLightmap ||
-				!VkMd3ColorGenSupported( bundle ) ) {
+			if ( bundle->numTexMods != 0 || bundle->isLightmap || !VkMd3ColorGenSupported( bundle ) ) {
+				return;
+			}
+			if ( !envBundle && bundle->tcGen != TCGEN_TEXTURE ) {
 				return;
 			}
 		}
@@ -3572,6 +3577,9 @@ static void ComputeVkStaticMd3( void )
 		// rely on persisted vertex-buffer bindings; the static MD3 path binds
 		// attributes per draw, so preserve the full pipeline requirements
 		pStage->vkMd3TessFlags = pStage->tessFlags | TESS_XYZ;
+		if ( pStage->tessFlags & TESS_ENV ) {
+			pStage->vkMd3TessFlags |= TESS_NNN;
+		}
 	}
 
 	shader.vkMd3Static = qtrue;
@@ -3879,6 +3887,8 @@ static shader_t *FinishShader( void ) {
 		for ( i = 0; i < stage; i++ ) {
 			int env_mask;
 			shaderStage_t *pStage = &stages[i];
+			Vk_Shader_Type stageBaseType;
+			qboolean stageEnv = qfalse;
 			def.state_bits = pStage->stateBits;
 
 			if ( pStage->mtEnv3 ) {
@@ -4050,6 +4060,8 @@ static shader_t *FinishShader( void ) {
 				}
 			} // switch mtEnv3 / mtEnv
 
+			stageBaseType = def.shader_type;
+
 			for ( env_mask = 0, n = 0; n < pStage->numTexBundles; n++ ) {
 				if ( pStage->bundle[n].numTexMods ) {
 					continue;
@@ -4062,6 +4074,7 @@ static shader_t *FinishShader( void ) {
 			if ( env_mask == 1 && !pStage->depthFragment ) {
 				if ( def.shader_type >= TYPE_GENERIC_BEGIN && def.shader_type <= TYPE_GENERIC_END ) {
 					def.shader_type++; // switch to *_ENV version
+					stageEnv = qtrue;
 					shader.tessFlags |= TESS_NNN | TESS_VPOS;
 					pStage->tessFlags &= ~TESS_ST0;
 					pStage->tessFlags |= TESS_ENV;
@@ -4075,23 +4088,36 @@ static shader_t *FinishShader( void ) {
 			pStage->vk_mirror_pipeline[0] = vk_find_pipeline_ext( 0, &def, qfalse );
 
 			if ( shader.vkSkinnable && !pStage->depthFragment ) {
-				def.skin = qtrue;
-				def.mirror = qfalse;
-				pStage->vk_skin_pipeline = vk_find_pipeline_ext( 0, &def, qtrue );
-				def.mirror = qtrue;
-				pStage->vk_skin_mirror_pipeline = vk_find_pipeline_ext( 0, &def, qfalse );
-				def.skin = qfalse;
-				def.mirror = qfalse;
+				Vk_Pipeline_Def model_def = def;
+
+				// model vertex shaders evaluate tcGen environment themselves
+				if ( stageEnv ) {
+					model_def.shader_type = stageBaseType;
+				}
+				model_def.skin = qtrue;
+				model_def.md3 = qfalse;
+				model_def.fog_stage = 0;
+				model_def.acff = 0;
+				model_def.mirror = qfalse;
+				pStage->vk_skin_pipeline[0] = vk_find_pipeline_ext( 0, &model_def, qtrue );
+				model_def.mirror = qtrue;
+				pStage->vk_skin_mirror_pipeline[0] = vk_find_pipeline_ext( 0, &model_def, qfalse );
 			}
 
 			if ( shader.vkMd3Gpu && !pStage->depthFragment ) {
-				def.md3 = qtrue;
-				def.mirror = qfalse;
-				pStage->vk_md3_pipeline = vk_find_pipeline_ext( 0, &def, qtrue );
-				def.mirror = qtrue;
-				pStage->vk_md3_mirror_pipeline = vk_find_pipeline_ext( 0, &def, qfalse );
-				def.md3 = qfalse;
-				def.mirror = qfalse;
+				Vk_Pipeline_Def model_def = def;
+
+				if ( stageEnv ) {
+					model_def.shader_type = stageBaseType;
+				}
+				model_def.skin = qfalse;
+				model_def.md3 = qtrue;
+				model_def.fog_stage = 0;
+				model_def.acff = 0;
+				model_def.mirror = qfalse;
+				pStage->vk_md3_pipeline[0] = vk_find_pipeline_ext( 0, &model_def, qtrue );
+				model_def.mirror = qtrue;
+				pStage->vk_md3_mirror_pipeline[0] = vk_find_pipeline_ext( 0, &model_def, qfalse );
 			}
 
 			if ( pStage->depthFragment ) {
@@ -4119,6 +4145,33 @@ static shader_t *FinishShader( void ) {
 				pStage->vk_pipeline[1] = vk_find_pipeline_ext( 0, &def_fog, qfalse );
 				pStage->vk_mirror_pipeline[1] = vk_find_pipeline_ext( 0, &def_mirror, qfalse );
 
+				if ( shader.vkSkinnable || shader.vkMd3Gpu ) {
+					Vk_Pipeline_Def model_fog = def_fog;
+
+					if ( stageEnv ) {
+						model_fog.shader_type = stageBaseType;
+					}
+					model_fog.skin = qfalse;
+					model_fog.md3 = qfalse;
+					model_fog.fog_stage = 1;
+					model_fog.acff = pStage->bundle[0].adjustColorsForFog;
+					model_fog.mirror = qfalse;
+					if ( shader.vkSkinnable ) {
+						model_fog.skin = qtrue;
+						pStage->vk_skin_pipeline[1] = vk_find_pipeline_ext( 0, &model_fog, qfalse );
+						model_fog.mirror = qtrue;
+						pStage->vk_skin_mirror_pipeline[1] = vk_find_pipeline_ext( 0, &model_fog, qfalse );
+						model_fog.skin = qfalse;
+					}
+					if ( shader.vkMd3Gpu ) {
+						model_fog.md3 = qtrue;
+						model_fog.mirror = qfalse;
+						pStage->vk_md3_pipeline[1] = vk_find_pipeline_ext( 0, &model_fog, qfalse );
+						model_fog.mirror = qtrue;
+						pStage->vk_md3_mirror_pipeline[1] = vk_find_pipeline_ext( 0, &model_fog, qfalse );
+					}
+				}
+
 				pStage->bundle[0].adjustColorsForFog = ACFF_NONE; // will be handled in shader from now
 
 				shader.fogCollapse = qtrue;
@@ -4129,7 +4182,7 @@ static shader_t *FinishShader( void ) {
 
 	if ( shader.vkSkinnable ) {
 		for ( i = 0; i < shader.numUnfoggedPasses; i++ ) {
-			if ( !stages[i].active || !stages[i].vk_skin_pipeline ) {
+			if ( !stages[i].active || !stages[i].vk_skin_pipeline[0] ) {
 				shader.vkSkinnable = qfalse;
 				break;
 			}
@@ -4138,7 +4191,7 @@ static shader_t *FinishShader( void ) {
 
 	if ( shader.vkMd3Gpu ) {
 		for ( i = 0; i < shader.numUnfoggedPasses; i++ ) {
-			if ( !stages[i].active || !stages[i].vk_md3_pipeline ) {
+			if ( !stages[i].active || !stages[i].vk_md3_pipeline[0] ) {
 				shader.vkMd3Gpu = qfalse;
 				break;
 			}
