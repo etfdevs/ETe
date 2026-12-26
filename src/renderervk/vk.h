@@ -290,6 +290,7 @@ void vk_queue_wait_idle( void );
 //
 void vk_create_image( image_t *image, int width, int height, int mip_levels );
 void vk_flush_pending_frees( qboolean force );
+qboolean vk_prepare_frame( void );
 void vk_upload_image_data( image_t *image, int x, int y, int width, int height, int miplevels, byte *pixels, int size, qboolean update );
 void vk_update_descriptor_set( image_t *image, qboolean mipmap );
 void vk_destroy_image_resources( VkImage *image, VkImageView *imageView );
@@ -426,6 +427,11 @@ typedef struct {
 	VkQueue queue;
 
 	VkSwapchainKHR swapchain;
+	VkExtent2D swapchain_extent;
+	qboolean swapchain_stale;
+	const char *swapchain_stale_reason;
+	int swapchain_fail_time;
+	uint32_t swapchain_rebuilds;
 	uint32_t swapchain_image_count;
 	VkImage swapchain_images[MAX_SWAPCHAIN_IMAGES];
 	qboolean swapchain_images_inited[MAX_SWAPCHAIN_IMAGES];
@@ -675,6 +681,11 @@ typedef struct {
 	uint64_t frame_serial;
 	uint64_t completed_frame_serial;
 	qboolean frame_recording;
+	qboolean skip_render_frame;
+	qboolean restartPending;
+#ifdef VK_EXT_device_fault
+	PFN_vkGetDeviceFaultInfoEXT getDeviceFaultInfo;
+#endif
 	Vk_Pending_Free pendingFree[ VK_PENDING_FREE_MAX ];
 	uint32_t numPendingFree;
 	qboolean active;

@@ -1680,6 +1680,7 @@ static void VkInfo_f( void )
 	ri.Printf(PRINT_ALL, "pipeline keys: %i\n", vk.numPipelineKeys );
 	ri.Printf(PRINT_ALL, "pipeline descriptors: %i, base: %i\n", vk.pipelines_count, vk.pipelines_world_base );
 	ri.Printf(PRINT_ALL, "image chunks: %i\n", vk_world.num_image_chunks );
+	ri.Printf(PRINT_ALL, "swapchain rebuilds: %u\n", vk.swapchain_rebuilds );
 }
 #endif
 

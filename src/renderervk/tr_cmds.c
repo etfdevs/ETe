@@ -112,8 +112,13 @@ static void R_IssueRenderCommands( void ) {
 #endif
 	}
 
-	// actually start the commands going
+	// actually start the commands going (not on a lost device, until the
+	// vid_restart; also rebuilds a stale swapchain before recording)
+#ifdef USE_VULKAN
+	if ( !r_skipBackEnd->integer && vk_prepare_frame() ) {
+#else
 	if ( !r_skipBackEnd->integer ) {
+#endif
 		// let it start on the new batch
 		RB_ExecuteRenderCommands( cmdList->cmds );
 	}

@@ -152,6 +152,9 @@ void GL_TextureMode( const char *string ) {
 		return;
 	}
 	vk_wait_idle();
+	if ( vk.restartPending ) {
+		return;
+	}
 	vk_flush_pending_frees( qtrue );
 	vk_destroy_samplers();
 

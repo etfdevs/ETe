@@ -35,6 +35,7 @@ static PFN_vkEnumerateDeviceExtensionProperties			qvkEnumerateDeviceExtensionPro
 static PFN_vkEnumeratePhysicalDevices					qvkEnumeratePhysicalDevices;
 static PFN_vkGetDeviceProcAddr							qvkGetDeviceProcAddr;
 static PFN_vkGetPhysicalDeviceFeatures					qvkGetPhysicalDeviceFeatures;
+static PFN_vkGetPhysicalDeviceFeatures2KHR				qvkGetPhysicalDeviceFeatures2KHR;
 static PFN_vkGetPhysicalDeviceFormatProperties			qvkGetPhysicalDeviceFormatProperties;
 static PFN_vkGetPhysicalDeviceMemoryProperties			qvkGetPhysicalDeviceMemoryProperties;
 static PFN_vkGetPhysicalDeviceProperties				qvkGetPhysicalDeviceProperties;
@@ -287,6 +288,174 @@ static const char *vk_result_string( VkResult code ) {
 }
 
 
+// losses closer together than this count as one series: after more than
+// VK_LOST_MAX_RESTARTS restarts in a series the game stops
+#define VK_LOST_SERIES_MSEC   60000
+#define VK_LOST_MAX_RESTARTS  2
+// fence waits are cut into steps of this length; a GPU hang usually ends in a
+// driver reset that turns it into VK_ERROR_DEVICE_LOST
+#define VK_FENCE_TIMEOUT_NS   (10ull * 1000000000ull)
+#define VK_FENCE_HANG_STEPS   3
+// a swapchain rebuild that keeps failing this long is fatal
+#define VK_SWAPCHAIN_RETRY_MSEC 10000
+
+
+/*
+** vk_log_device_fault
+**
+** Logs what the driver knows about the fault that lost the device
+** (VK_EXT_device_fault): description, faulting GPU addresses and vendor codes.
+*/
+static void vk_log_device_fault( void )
+{
+#ifdef VK_EXT_device_fault
+	static const char *address_types[] = {
+		"none", "invalid read", "invalid write", "invalid execute",
+		"instruction pointer (unknown)", "instruction pointer (invalid)", "instruction pointer (fault)"
+	};
+	VkDeviceFaultCountsEXT counts;
+	VkDeviceFaultInfoEXT info;
+	VkDeviceFaultAddressInfoEXT *addresses = NULL;
+	VkDeviceFaultVendorInfoEXT *vendors = NULL;
+	VkResult res;
+	uint32_t i;
+
+	if ( vk.getDeviceFaultInfo == NULL || vk.device == VK_NULL_HANDLE )
+		return;
+
+	Com_Memset( &counts, 0, sizeof( counts ) );
+	counts.sType = VK_STRUCTURE_TYPE_DEVICE_FAULT_COUNTS_EXT;
+	if ( vk.getDeviceFaultInfo( vk.device, &counts, NULL ) != VK_SUCCESS )
+		return;
+	counts.vendorBinarySize = 0; // the vendor crash dump isn't saved
+
+	if ( counts.addressInfoCount ) {
+		addresses = ri.Malloc( counts.addressInfoCount * sizeof( *addresses ) );
+	}
+	if ( counts.vendorInfoCount ) {
+		vendors = ri.Malloc( counts.vendorInfoCount * sizeof( *vendors ) );
+	}
+	if ( addresses == NULL ) {
+		counts.addressInfoCount = 0;
+	}
+	if ( vendors == NULL ) {
+		counts.vendorInfoCount = 0;
+	}
+
+	Com_Memset( &info, 0, sizeof( info ) );
+	info.sType = VK_STRUCTURE_TYPE_DEVICE_FAULT_INFO_EXT;
+	info.pAddressInfos = addresses;
+	info.pVendorInfos = vendors;
+	res = vk.getDeviceFaultInfo( vk.device, &counts, &info );
+	if ( res == VK_SUCCESS || res == VK_INCOMPLETE ) {
+		ri.Printf( PRINT_WARNING, "Vulkan: device fault: %s\n", info.description[0] ? info.description : "(no description)" );
+		for ( i = 0; i < counts.addressInfoCount; i++ ) {
+			ri.Printf( PRINT_WARNING, "Vulkan:   %s at 0x%llx (precision 0x%llx)\n",
+				(unsigned)addresses[i].addressType < ARRAY_LEN( address_types ) ? address_types[addresses[i].addressType] : "unknown",
+				(unsigned long long)addresses[i].reportedAddress, (unsigned long long)addresses[i].addressPrecision );
+		}
+		for ( i = 0; i < counts.vendorInfoCount; i++ ) {
+			ri.Printf( PRINT_WARNING, "Vulkan:   vendor fault: %s (code 0x%llx, data 0x%llx)\n",
+				vendors[i].description, (unsigned long long)vendors[i].vendorFaultCode,
+				(unsigned long long)vendors[i].vendorFaultData );
+		}
+	}
+
+	if ( addresses != NULL ) {
+		ri.Free( addresses );
+	}
+	if ( vendors != NULL ) {
+		ri.Free( vendors );
+	}
+#endif
+}
+
+
+/*
+** vk_request_restart
+**
+** A lost device or surface needs a full vid_restart. The series counters are
+** kept in engine cvars because vid_restart unloads the renderer library.
+*/
+static void vk_request_restart( const char *error, const char *what )
+{
+	cvar_t *lostTime, *lostRestarts;
+	int now, restarts;
+
+	if ( vk.restartPending )
+		return;
+	vk.restartPending = qtrue;
+
+	lostTime = ri.Cvar_Get( "r_vkLostTime", "0", CVAR_ROM | CVAR_TEMP );
+	lostRestarts = ri.Cvar_Get( "r_vkLostRestarts", "0", CVAR_ROM | CVAR_TEMP );
+	now = ri.Milliseconds();
+	restarts = ( now - lostTime->integer > VK_LOST_SERIES_MSEC ) ? 1 : lostRestarts->integer + 1;
+	ri.Cvar_Set( "r_vkLostTime", va( "%i", now ) );
+	ri.Cvar_Set( "r_vkLostRestarts", va( "%i", restarts ) );
+
+	if ( restarts > VK_LOST_MAX_RESTARTS ) {
+		ri.Error( ERR_FATAL, "Vulkan: %s in %s, again after restarting the renderer.\n"
+			"This is often a graphics driver problem - try updating your GPU driver.\n"
+			"Workaround: switch to the OpenGL renderer (set cl_renderer to opengl).\n", error, what );
+		return;
+	}
+
+	ri.Printf( PRINT_WARNING, "Vulkan: %s in %s, restarting the renderer\n", error, what );
+	ri.Cmd_ExecuteText( EXEC_INSERT, "vid_restart\n" );
+}
+
+
+static void vk_check_device_lost( VkResult result, const char *what )
+{
+	if ( result == VK_ERROR_DEVICE_LOST && vk.active ) {
+		if ( !vk.restartPending ) {
+			vk_log_device_fault();
+		}
+		vk_request_restart( "the GPU device was lost (VK_ERROR_DEVICE_LOST)", what );
+	}
+}
+
+
+static void vk_check_surface_lost( VkResult result, const char *what )
+{
+	if ( result == VK_ERROR_SURFACE_LOST_KHR && vk.active ) {
+		vk_request_restart( "the window surface was lost (VK_ERROR_SURFACE_LOST_KHR)", what );
+	}
+}
+
+
+/*
+** vk_wait_for_fence
+**
+** Fence wait with finite timeout steps so a hung GPU reports a message
+** instead of freezing in an endless wait; a driver reset ending in
+** VK_ERROR_DEVICE_LOST is handed to vk_check_device_lost().
+*/
+static VkResult vk_wait_for_fence( VkFence fence, const char *what )
+{
+	VkResult res;
+	int step;
+
+	for ( step = 1; ; step++ ) {
+		res = qvkWaitForFences( vk.device, 1, &fence, VK_TRUE, VK_FENCE_TIMEOUT_NS );
+		if ( res != VK_TIMEOUT )
+			break;
+		if ( step == VK_FENCE_HANG_STEPS ) {
+			ri.Error( ERR_FATAL, "Vulkan: the GPU stopped responding (%s timed out after %d s).\n"
+				"This is often a graphics driver problem - try updating your GPU driver.\n"
+				"Workaround: switch to the OpenGL renderer (set cl_renderer to opengl).\n",
+				what, (int)( step * ( VK_FENCE_TIMEOUT_NS / 1000000000ull ) ) );
+			return res;
+		}
+		ri.Printf( PRINT_WARNING, "Vulkan: the GPU hasn't finished a frame for %d s (%s), waiting for a driver reset\n",
+			(int)( step * ( VK_FENCE_TIMEOUT_NS / 1000000000ull ) ), what );
+	}
+
+	vk_check_device_lost( res, what );
+	return res;
+}
+
+
 /*
 static VkFlags get_composite_alpha( VkCompositeAlphaFlagsKHR flags )
 {
@@ -341,10 +510,19 @@ static void end_command_buffer( VkCommandBuffer command_buffer, const char *loca
 #endif
 	VkSubmitInfo submit_info;
 	VkCommandBuffer cmdbuf[1];
+	VkResult res;
 
 	cmdbuf[0] = command_buffer;
 
-	VK_CHECK( qvkEndCommandBuffer( command_buffer ) );
+	res = qvkEndCommandBuffer( command_buffer );
+	vk_check_device_lost( res, "vkEndCommandBuffer" );
+	if ( res != VK_SUCCESS ) {
+		if ( !vk.restartPending ) {
+			ri.Error( ERR_FATAL, "Vulkan: vkEndCommandBuffer returned %s", vk_result_string( res ) );
+		}
+		qvkFreeCommandBuffers( vk.device, vk.command_pool, 1, cmdbuf );
+		return;
+	}
 
 	submit_info.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
 	submit_info.pNext = NULL;
@@ -368,7 +546,15 @@ static void end_command_buffer( VkCommandBuffer command_buffer, const char *loca
 	submit_info.signalSemaphoreCount = 0;
 	submit_info.pSignalSemaphores = NULL;
 
-	VK_CHECK( qvkQueueSubmit( vk.queue, 1, &submit_info, VK_NULL_HANDLE ) );
+	res = qvkQueueSubmit( vk.queue, 1, &submit_info, VK_NULL_HANDLE );
+	vk_check_device_lost( res, "vkQueueSubmit" );
+	if ( res != VK_SUCCESS ) {
+		if ( !vk.restartPending ) {
+			ri.Error( ERR_FATAL, "Vulkan: vkQueueSubmit returned %s", vk_result_string( res ) );
+		}
+		qvkFreeCommandBuffers( vk.device, vk.command_pool, 1, cmdbuf );
+		return;
+	}
 
 	vk_queue_wait_idle();
 
@@ -482,7 +668,7 @@ static void vk_set_object_name( uint64_t obj, const char *objName, VkDebugReport
 }
 
 
-static void vk_create_swapchain( VkPhysicalDevice physical_device, VkDevice device, VkSurfaceKHR surface, VkSurfaceFormatKHR surface_format, VkSwapchainKHR *swapchain, qboolean verbose ) {
+static VkResult vk_create_swapchain( VkPhysicalDevice physical_device, VkDevice device, VkSurfaceKHR surface, VkSurfaceFormatKHR surface_format, VkSwapchainKHR old_swapchain, VkSwapchainKHR *swapchain, qboolean verbose ) {
 	VkImageViewCreateInfo view;
 	VkSurfaceCapabilitiesKHR surface_caps;
 	VkExtent2D image_extent;
@@ -494,9 +680,24 @@ static void vk_create_swapchain( VkPhysicalDevice physical_device, VkDevice devi
 	qboolean mailbox_supported = qfalse;
 	qboolean immediate_supported = qfalse;
 	qboolean fifo_relaxed_supported = qfalse;
+	VkResult res;
 	int v;
 
-	VK_CHECK( qvkGetPhysicalDeviceSurfaceCapabilitiesKHR( physical_device, surface, &surface_caps ) );
+	*swapchain = VK_NULL_HANDLE;
+	vk.swapchain = VK_NULL_HANDLE;
+	vk.swapchain_image_count = 0;
+	vk.swapchain_extent.width = 0;
+	vk.swapchain_extent.height = 0;
+	for ( i = 0; i < MAX_SWAPCHAIN_IMAGES; i++ ) {
+		vk.swapchain_images[i] = VK_NULL_HANDLE;
+		vk.swapchain_image_views[i] = VK_NULL_HANDLE;
+		vk.swapchain_rendering_finished[i] = VK_NULL_HANDLE;
+		vk.swapchain_images_inited[i] = qfalse;
+	}
+
+	res = qvkGetPhysicalDeviceSurfaceCapabilitiesKHR( physical_device, surface, &surface_caps );
+	if ( res != VK_SUCCESS )
+		return res;
 
 	image_extent = surface_caps.currentExtent;
 	if ( image_extent.width == UINT32_MAX && image_extent.height == UINT32_MAX ) {
@@ -504,12 +705,15 @@ static void vk_create_swapchain( VkPhysicalDevice physical_device, VkDevice devi
 		image_extent.height = MIN( surface_caps.maxImageExtent.height, MAX( surface_caps.minImageExtent.height, (uint32_t) glConfig.vidHeight ) );
 	}
 
-    // Minimization can set the window size to 0 when a swapchain restart is triggered, which results in a GPU crash later.
+	// Minimization can set the window size to 0 when a swapchain restart is triggered, which results in a GPU crash later.
 	// Window resizing below the gls window size also results in the same issue, though of course that's not normally possible.
 	// With this clamping, new frames still aren't displayed while the window is too small, but that shouldn't matter while
 	// minimized. If windowed mode resizing is ever implemented later then something more dynamic needs to be setup anyway.
-	if ( image_extent.width < gls.windowWidth) image_extent.width = gls.windowWidth;
-	if ( image_extent.height < gls.windowHeight) image_extent.height = gls.windowHeight;
+	if ( image_extent.width < gls.windowWidth ) image_extent.width = gls.windowWidth;
+	if ( image_extent.height < gls.windowHeight ) image_extent.height = gls.windowHeight;
+
+	if ( image_extent.width == 0 || image_extent.height == 0 )
+		return VK_ERROR_OUT_OF_DATE_KHR;
 
 	vk.clearAttachment = qtrue;
 
@@ -520,16 +724,24 @@ static void vk_create_swapchain( VkPhysicalDevice physical_device, VkDevice devi
 			ri.Printf( PRINT_WARNING, "VK_IMAGE_USAGE_TRANSFER_DST_BIT is not supported by the swapchain, \\r_clear might not work\n" );
 		}
 		// VK_IMAGE_USAGE_TRANSFER_SRC_BIT is required in order to take screenshots.
-		if ((surface_caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_SRC_BIT) == 0) {
-			ri.Error(ERR_FATAL, "create_swapchain: VK_IMAGE_USAGE_TRANSFER_SRC_BIT is not supported by the swapchain");
+		if ( ( surface_caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_SRC_BIT ) == 0 ) {
+			ri.Error( ERR_FATAL, "create_swapchain: VK_IMAGE_USAGE_TRANSFER_SRC_BIT is not supported by the swapchain" );
 		}
 	}
 
 	// determine present mode and swapchain image count
-	VK_CHECK(qvkGetPhysicalDeviceSurfacePresentModesKHR(physical_device, surface, &present_mode_count, NULL));
+	res = qvkGetPhysicalDeviceSurfacePresentModesKHR( physical_device, surface, &present_mode_count, NULL );
+	if ( res != VK_SUCCESS )
+		return res;
+	if ( present_mode_count == 0 )
+		return VK_ERROR_INITIALIZATION_FAILED;
 
 	present_modes = (VkPresentModeKHR *) ri.Malloc( present_mode_count * sizeof( VkPresentModeKHR ) );
-	VK_CHECK(qvkGetPhysicalDeviceSurfacePresentModesKHR(physical_device, surface, &present_mode_count, present_modes));
+	res = qvkGetPhysicalDeviceSurfacePresentModesKHR( physical_device, surface, &present_mode_count, present_modes );
+	if ( res != VK_SUCCESS ) {
+		ri.Free( present_modes );
+		return res;
+	}
 
 	if ( verbose ) {
 		ri.Printf( PRINT_ALL, "...presentation modes:" );
@@ -611,13 +823,20 @@ static void vk_create_swapchain( VkPhysicalDevice physical_device, VkDevice devi
 	desc.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
 	desc.presentMode = present_mode;
 	desc.clipped = VK_TRUE;
-	desc.oldSwapchain = VK_NULL_HANDLE;
+	desc.oldSwapchain = old_swapchain;
 
-	VK_CHECK( qvkCreateSwapchainKHR( device, &desc, NULL, swapchain ) );
+	res = qvkCreateSwapchainKHR( device, &desc, NULL, &vk.swapchain );
+	if ( res != VK_SUCCESS )
+		return res;
+	*swapchain = vk.swapchain;
 
-	VK_CHECK( qvkGetSwapchainImagesKHR( vk.device, vk.swapchain, &vk.swapchain_image_count, NULL ) );
+	res = qvkGetSwapchainImagesKHR( vk.device, vk.swapchain, &vk.swapchain_image_count, NULL );
+	if ( res != VK_SUCCESS )
+		goto fail_swapchain;
 	vk.swapchain_image_count = MIN( vk.swapchain_image_count, MAX_SWAPCHAIN_IMAGES );
-	VK_CHECK( qvkGetSwapchainImagesKHR( vk.device, vk.swapchain, &vk.swapchain_image_count, vk.swapchain_images ) );
+	res = qvkGetSwapchainImagesKHR( vk.device, vk.swapchain, &vk.swapchain_image_count, vk.swapchain_images );
+	if ( res != VK_SUCCESS )
+		goto fail_swapchain;
 
 	for ( i = 0; i < vk.swapchain_image_count; i++ ) {
 		view.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
@@ -636,7 +855,9 @@ static void vk_create_swapchain( VkPhysicalDevice physical_device, VkDevice devi
 		view.subresourceRange.baseArrayLayer = 0;
 		view.subresourceRange.layerCount = 1;
 
-		VK_CHECK( qvkCreateImageView( vk.device, &view, NULL, &vk.swapchain_image_views[i] ) );
+		res = qvkCreateImageView( vk.device, &view, NULL, &vk.swapchain_image_views[i] );
+		if ( res != VK_SUCCESS )
+			goto fail_views;
 
 		SET_OBJECT_NAME( vk.swapchain_images[i], va( "swapchain image %i", i ), VK_DEBUG_REPORT_OBJECT_TYPE_IMAGE_EXT );
 		SET_OBJECT_NAME( vk.swapchain_image_views[i], va( "swapchain image %i", i ), VK_DEBUG_REPORT_OBJECT_TYPE_IMAGE_VIEW_EXT );
@@ -647,23 +868,11 @@ static void vk_create_swapchain( VkPhysicalDevice physical_device, VkDevice devi
 		s.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
 		s.pNext = NULL;
 		s.flags = 0;
-		VK_CHECK( qvkCreateSemaphore( vk.device, &s, NULL, &vk.swapchain_rendering_finished[i] ) );
+		res = qvkCreateSemaphore( vk.device, &s, NULL, &vk.swapchain_rendering_finished[i] );
+		if ( res != VK_SUCCESS )
+			goto fail_semaphores;
 		SET_OBJECT_NAME( vk.swapchain_rendering_finished[i], va( "swapchain_rendering_finished semaphore %i", i ), VK_DEBUG_REPORT_OBJECT_TYPE_SEMAPHORE_EXT );
 	}
-
-#if 0
-	if (vk.initSwapchainLayout != VK_IMAGE_LAYOUT_UNDEFINED) {
-		VkCommandBuffer command_buffer = begin_command_buffer();
-
-		for (i = 0; i < vk.swapchain_image_count; i++) {
-			record_image_layout_transition(command_buffer, vk.swapchain_images[i],
-				VK_IMAGE_ASPECT_COLOR_BIT,
-				VK_IMAGE_LAYOUT_UNDEFINED, vk.initSwapchainLayout, 0, 0);
-		}
-
-		end_command_buffer(command_buffer, __func__);
-	}
-#endif
 
 	for ( i = 0; i < vk.swapchain_image_count; i++ ) {
 		if ( vk.initSwapchainLayout != VK_IMAGE_LAYOUT_UNDEFINED ) {
@@ -675,6 +884,38 @@ static void vk_create_swapchain( VkPhysicalDevice physical_device, VkDevice devi
 			vk.swapchain_images_inited[i] = qtrue; // assume undefined layout
 		}
 	}
+
+	vk.swapchain_extent = image_extent;
+	return VK_SUCCESS;
+
+fail_semaphores:
+	for ( i = 0; i < MAX_SWAPCHAIN_IMAGES; i++ ) {
+		if ( vk.swapchain_rendering_finished[i] != VK_NULL_HANDLE ) {
+			qvkDestroySemaphore( vk.device, vk.swapchain_rendering_finished[i], NULL );
+			vk.swapchain_rendering_finished[i] = VK_NULL_HANDLE;
+		}
+	}
+fail_views:
+	for ( i = 0; i < MAX_SWAPCHAIN_IMAGES; i++ ) {
+		if ( vk.swapchain_image_views[i] != VK_NULL_HANDLE ) {
+			qvkDestroyImageView( vk.device, vk.swapchain_image_views[i], NULL );
+			vk.swapchain_image_views[i] = VK_NULL_HANDLE;
+		}
+		if ( vk.swapchain_rendering_finished[i] != VK_NULL_HANDLE ) {
+			qvkDestroySemaphore( vk.device, vk.swapchain_rendering_finished[i], NULL );
+			vk.swapchain_rendering_finished[i] = VK_NULL_HANDLE;
+		}
+		vk.swapchain_images[i] = VK_NULL_HANDLE;
+		vk.swapchain_images_inited[i] = qfalse;
+	}
+	vk.swapchain_image_count = 0;
+fail_swapchain:
+	if ( vk.swapchain != VK_NULL_HANDLE ) {
+		qvkDestroySwapchainKHR( vk.device, vk.swapchain, NULL );
+		vk.swapchain = VK_NULL_HANDLE;
+	}
+	*swapchain = VK_NULL_HANDLE;
+	return res;
 }
 
 
@@ -1384,10 +1625,19 @@ static void vk_upload_wait_idle( void )
 	if ( vk.upload_submitted ) {
 		VkResult res;
 
+		if ( vk.restartPending ) {
+			vk.upload_submitted = qfalse;
+			return;
+		}
+
 		vk.stats.upload_waits++;
-		res = qvkWaitForFences( vk.device, 1, &vk.upload_fence, VK_TRUE, 10000000000ULL );
+		res = vk_wait_for_fence( vk.upload_fence, "vkWaitForFences(upload)" );
 		if ( res != VK_SUCCESS ) {
-			ri.Error( ERR_FATAL, "Vulkan: vkWaitForFences(upload) returned %s", vk_result_string( res ) );
+			if ( !vk.restartPending && res != VK_ERROR_DEVICE_LOST ) {
+				ri.Error( ERR_FATAL, "Vulkan: vkWaitForFences(upload) returned %s", vk_result_string( res ) );
+			}
+			vk.upload_submitted = qfalse;
+			return;
 		}
 		VK_CHECK( qvkResetFences( vk.device, 1, &vk.upload_fence ) );
 		vk.upload_submitted = qfalse;
@@ -1398,9 +1648,15 @@ static void vk_upload_wait_idle( void )
 static void vk_upload_begin( void )
 {
 	VkCommandBufferBeginInfo begin_info;
+	VkResult res;
 
 	if ( vk.upload_recording )
 		return;
+
+	if ( vk.restartPending ) {
+		vk.staging_buffer.offset = 0;
+		return;
+	}
 
 	if ( vk.upload_command_buffer == VK_NULL_HANDLE ) {
 		ri.Error( ERR_FATAL, "Vulkan: upload command buffer is not initialized" );
@@ -1408,15 +1664,35 @@ static void vk_upload_begin( void )
 	}
 
 	vk_upload_wait_idle();
+	if ( vk.restartPending ) {
+		vk.staging_buffer.offset = 0;
+		return;
+	}
 
-	VK_CHECK( qvkResetCommandBuffer( vk.upload_command_buffer, 0 ) );
+	res = qvkResetCommandBuffer( vk.upload_command_buffer, 0 );
+	if ( res != VK_SUCCESS ) {
+		vk_check_device_lost( res, "vkResetCommandBuffer(upload)" );
+		if ( !vk.restartPending && res != VK_ERROR_DEVICE_LOST ) {
+			ri.Error( ERR_FATAL, "Vulkan: vkResetCommandBuffer(upload) returned %s", vk_result_string( res ) );
+		}
+		vk.staging_buffer.offset = 0;
+		return;
+	}
 
 	begin_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
 	begin_info.pNext = NULL;
 	begin_info.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
 	begin_info.pInheritanceInfo = NULL;
 
-	VK_CHECK( qvkBeginCommandBuffer( vk.upload_command_buffer, &begin_info ) );
+	res = qvkBeginCommandBuffer( vk.upload_command_buffer, &begin_info );
+	if ( res != VK_SUCCESS ) {
+		vk_check_device_lost( res, "vkBeginCommandBuffer(upload)" );
+		if ( !vk.restartPending && res != VK_ERROR_DEVICE_LOST ) {
+			ri.Error( ERR_FATAL, "Vulkan: vkBeginCommandBuffer(upload) returned %s", vk_result_string( res ) );
+		}
+		vk.staging_buffer.offset = 0;
+		return;
+	}
 
 	vk.staging_buffer.offset = 0;
 	vk.upload_recording = qtrue;
@@ -1426,12 +1702,28 @@ static void vk_upload_begin( void )
 static void vk_upload_submit( qboolean wait, qboolean signal )
 {
 	VkSubmitInfo submit_info;
+	VkResult res;
 
 	if ( !vk.upload_recording || vk.staging_buffer.offset == 0 )
 		return;
 
-	VK_CHECK( qvkEndCommandBuffer( vk.upload_command_buffer ) );
+	if ( vk.restartPending ) {
+		(void)qvkEndCommandBuffer( vk.upload_command_buffer );
+		vk.upload_recording = qfalse;
+		vk.staging_buffer.offset = 0;
+		return;
+	}
+
+	res = qvkEndCommandBuffer( vk.upload_command_buffer );
 	vk.upload_recording = qfalse;
+	vk_check_device_lost( res, "vkEndCommandBuffer(upload)" );
+	if ( res != VK_SUCCESS ) {
+		if ( !vk.restartPending && res != VK_ERROR_DEVICE_LOST ) {
+			ri.Error( ERR_FATAL, "Vulkan: vkEndCommandBuffer(upload) returned %s", vk_result_string( res ) );
+		}
+		vk.staging_buffer.offset = 0;
+		return;
+	}
 
 	Com_Memset( &submit_info, 0, sizeof( submit_info ) );
 	submit_info.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
@@ -1444,7 +1736,20 @@ static void vk_upload_submit( qboolean wait, qboolean signal )
 		vk.upload_semaphore_pending = qtrue;
 	}
 
-	VK_CHECK( qvkQueueSubmit( vk.queue, 1, &submit_info, vk.upload_fence ) );
+	res = qvkQueueSubmit( vk.queue, 1, &submit_info, vk.upload_fence );
+	vk_check_device_lost( res, "vkQueueSubmit(upload)" );
+	if ( res != VK_SUCCESS ) {
+		if ( !vk.restartPending && res != VK_ERROR_DEVICE_LOST ) {
+			ri.Error( ERR_FATAL, "Vulkan: vkQueueSubmit(upload) returned %s", vk_result_string( res ) );
+		}
+		if ( signal ) {
+			vk.upload_semaphore_pending = qfalse;
+		}
+		vk.upload_submitted = qfalse;
+		vk.staging_buffer.offset = 0;
+		return;
+	}
+
 	vk.upload_submitted = qtrue;
 	vk.stats.upload_batches++;
 	vk.staging_buffer.offset = 0;
@@ -1464,8 +1769,14 @@ static void vk_upload_flush( qboolean wait )
 static void vk_upload_discard( void )
 {
 	if ( vk.upload_recording ) {
-		VK_CHECK( qvkEndCommandBuffer( vk.upload_command_buffer ) );
-		VK_CHECK( qvkResetCommandBuffer( vk.upload_command_buffer, 0 ) );
+		VkResult res = qvkEndCommandBuffer( vk.upload_command_buffer );
+		if ( res == VK_SUCCESS ) {
+			res = qvkResetCommandBuffer( vk.upload_command_buffer, 0 );
+		}
+		vk_check_device_lost( res, "vkResetCommandBuffer(upload)" );
+		if ( res != VK_SUCCESS && !vk.restartPending && res != VK_ERROR_DEVICE_LOST ) {
+			ri.Error( ERR_FATAL, "Vulkan: upload discard returned %s", vk_result_string( res ) );
+		}
 		vk.upload_recording = qfalse;
 		vk.staging_buffer.offset = 0;
 	}
@@ -1474,13 +1785,22 @@ static void vk_upload_discard( void )
 
 static void vk_upload_ensure_space( VkDeviceSize size )
 {
+	if ( vk.restartPending ) {
+		return;
+	}
 	if ( vk.staging_buffer.size < size ) {
 		if ( vk.upload_recording && vk.staging_buffer.offset > 0 )
 			vk_upload_flush( qtrue );
+		if ( vk.restartPending )
+			return;
 		vk_upload_wait_idle();
+		if ( vk.restartPending )
+			return;
 		vk_alloc_staging_buffer( size );
 	} else if ( vk.upload_recording && vk.staging_buffer.size - vk.staging_buffer.offset < size ) {
 		vk_upload_flush( qtrue );
+		if ( vk.restartPending )
+			return;
 	}
 
 	vk_upload_begin();
@@ -1489,6 +1809,15 @@ static void vk_upload_ensure_space( VkDeviceSize size )
 
 static qboolean vk_upload_submit_for_frame( void )
 {
+	if ( vk.restartPending ) {
+		if ( vk.upload_recording ) {
+			(void)qvkEndCommandBuffer( vk.upload_command_buffer );
+			vk.upload_recording = qfalse;
+		}
+		vk.staging_buffer.offset = 0;
+		return qfalse;
+	}
+
 	if ( !vk.upload_recording )
 		return qfalse;
 
@@ -1534,9 +1863,9 @@ static void vk_upload_init( void )
 static void vk_upload_shutdown( void )
 {
 	if ( vk.upload_fence != VK_NULL_HANDLE ) {
-		if ( vk.upload_submitted ) {
-			VkResult res = qvkWaitForFences( vk.device, 1, &vk.upload_fence, VK_TRUE, 10000000000ULL );
-			if ( res != VK_SUCCESS ) {
+		if ( vk.upload_submitted && !vk.restartPending ) {
+			VkResult res = vk_wait_for_fence( vk.upload_fence, "vkWaitForFences(upload)" );
+			if ( res != VK_SUCCESS && !vk.restartPending && res != VK_ERROR_DEVICE_LOST ) {
 				ri.Error( ERR_FATAL, "Vulkan: vkWaitForFences(upload) returned %s", vk_result_string( res ) );
 			}
 			vk.upload_submitted = qfalse;
@@ -1822,6 +2151,8 @@ static qboolean vk_select_surface_format( VkPhysicalDevice physical_device, VkSu
 
 	res = qvkGetPhysicalDeviceSurfaceFormatsKHR( physical_device, surface, &format_count, NULL );
 	if ( res < 0 ) {
+		vk_check_device_lost( res, "vkGetPhysicalDeviceSurfaceFormatsKHR" );
+		vk_check_surface_lost( res, "vkGetPhysicalDeviceSurfaceFormatsKHR" );
 		ri.Printf( PRINT_ERROR, "vkGetPhysicalDeviceSurfaceFormatsKHR returned %s\n", vk_result_string( res ) );
 		return qfalse;
 	}
@@ -1833,7 +2164,14 @@ static qboolean vk_select_surface_format( VkPhysicalDevice physical_device, VkSu
 
 	candidates = (VkSurfaceFormatKHR*)ri.Malloc( format_count * sizeof(VkSurfaceFormatKHR) );
 
-	VK_CHECK( qvkGetPhysicalDeviceSurfaceFormatsKHR( physical_device, surface, &format_count, candidates ) );
+	res = qvkGetPhysicalDeviceSurfaceFormatsKHR( physical_device, surface, &format_count, candidates );
+	if ( res < 0 ) {
+		vk_check_device_lost( res, "vkGetPhysicalDeviceSurfaceFormatsKHR" );
+		vk_check_surface_lost( res, "vkGetPhysicalDeviceSurfaceFormatsKHR" );
+		ri.Printf( PRINT_ERROR, "vkGetPhysicalDeviceSurfaceFormatsKHR returned %s\n", vk_result_string( res ) );
+		ri.Free( candidates );
+		return qfalse;
+	}
 
 	get_present_format( 24, &base_bgr, &base_rgb );
 
@@ -1972,7 +2310,7 @@ static qboolean vk_create_device( VkPhysicalDevice physical_device, int device_i
 
 	// create VkDevice
 	{
-		const char *device_extension_list[8];
+		const char *device_extension_list[16];
 		uint32_t device_extension_count;
 		const char *ext, *end;
 		char *str;
@@ -1987,6 +2325,11 @@ static qboolean vk_create_device( VkPhysicalDevice physical_device, int device_i
 		qboolean dedicatedAllocation = qfalse;
 		qboolean memoryRequirements2 = qfalse;
 		qboolean debugMarker = qfalse;
+#ifdef VK_EXT_device_fault
+		VkPhysicalDeviceFaultFeaturesEXT fault_features;
+		qboolean deviceFault = qfalse;
+		qboolean deviceFaultEnabled = qfalse;
+#endif
 #ifdef _DEBUG
 		qboolean timelineSemaphore = qfalse;
 		qboolean memoryModel = qfalse;
@@ -2014,6 +2357,10 @@ static qboolean vk_create_device( VkPhysicalDevice physical_device, int device_i
 				memoryRequirements2 = qtrue;
 			} else if ( strcmp( ext, VK_EXT_DEBUG_MARKER_EXTENSION_NAME ) == 0 ) {
 				debugMarker = qtrue;
+#ifdef VK_EXT_device_fault
+			} else if ( strcmp( ext, VK_EXT_DEVICE_FAULT_EXTENSION_NAME ) == 0 ) {
+				deviceFault = qtrue;
+#endif
 #ifdef _DEBUG
 			} else if ( strcmp( ext, VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME ) == 0 ) {
 				timelineSemaphore = qtrue;
@@ -2173,11 +2520,36 @@ static qboolean vk_create_device( VkPhysicalDevice physical_device, int device_i
 			pNextPtr = (const void **)&storage_8bit_features.pNext;
 		}
 #endif
+#ifdef VK_EXT_device_fault
+		// fault details after a lost device (vk_log_device_fault)
+		if ( deviceFault && qvkGetPhysicalDeviceFeatures2KHR != NULL ) {
+			VkPhysicalDeviceFeatures2 features2;
+
+			Com_Memset( &fault_features, 0, sizeof( fault_features ) );
+			fault_features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_EXT;
+			Com_Memset( &features2, 0, sizeof( features2 ) );
+			features2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+			features2.pNext = &fault_features;
+			qvkGetPhysicalDeviceFeatures2KHR( physical_device, &features2 );
+			if ( fault_features.deviceFault ) {
+				fault_features.pNext = (void *)device_desc.pNext;
+				fault_features.deviceFaultVendorBinary = VK_FALSE;
+				device_desc.pNext = &fault_features;
+				device_extension_list[ device_extension_count++ ] = VK_EXT_DEVICE_FAULT_EXTENSION_NAME;
+				deviceFaultEnabled = qtrue;
+			}
+		}
+#endif
 		res = qvkCreateDevice( physical_device, &device_desc, NULL, &vk.device );
 		if ( res < 0 ) {
 			ri.Printf( PRINT_ERROR, "vkCreateDevice returned %s\n", vk_result_string( res ) );
 			return qfalse;
 		}
+#ifdef VK_EXT_device_fault
+		vk.getDeviceFaultInfo = deviceFaultEnabled ?
+			(PFN_vkGetDeviceFaultInfoEXT)qvkGetDeviceProcAddr( vk.device, "vkGetDeviceFaultInfoEXT" ) : NULL;
+		ri.Printf( PRINT_DEVELOPER, "...device fault reports %s\n", vk.getDeviceFaultInfo ? "on" : "off" );
+#endif
 	}
 
 	return qtrue;
@@ -2449,7 +2821,7 @@ static void vk_save_pipeline_cache( void ) {
 	size_t size = 0;
 	VkResult res;
 
-	if ( !r_vkPipelineCache->integer || vk.pipelineCache == VK_NULL_HANDLE )
+	if ( !r_vkPipelineCache->integer || vk.pipelineCache == VK_NULL_HANDLE || vk.restartPending )
 		return;
 
 	res = qvkGetPipelineCacheData( vk.device, vk.pipelineCache, &size, NULL );
@@ -2571,7 +2943,7 @@ static void vk_save_pipeline_keys( void ) {
 	byte *buffer;
 	size_t keysSize;
 
-	if ( !r_vkPipelineCache->integer || vk.pipelineCache == VK_NULL_HANDLE || !vk.pipelineKeysChanged || vk.numPipelineKeys == 0 )
+	if ( !r_vkPipelineCache->integer || vk.pipelineCache == VK_NULL_HANDLE || vk.restartPending || !vk.pipelineKeysChanged || vk.numPipelineKeys == 0 )
 		return;
 
 	keysSize = (size_t)vk.numPipelineKeys * sizeof( Vk_Pipeline_Key );
@@ -2632,6 +3004,11 @@ static void init_vulkan_library( void )
 		INIT_INSTANCE_FUNCTION( vkGetPhysicalDeviceSurfaceFormatsKHR )
 		INIT_INSTANCE_FUNCTION( vkGetPhysicalDeviceSurfacePresentModesKHR )
 		INIT_INSTANCE_FUNCTION( vkGetPhysicalDeviceSurfaceSupportKHR )
+
+		qvkGetPhysicalDeviceFeatures2KHR = (PFN_vkGetPhysicalDeviceFeatures2KHR)ri.VK_GetInstanceProcAddr( vk_instance, "vkGetPhysicalDeviceFeatures2KHR" );
+		if ( qvkGetPhysicalDeviceFeatures2KHR == NULL ) {
+			qvkGetPhysicalDeviceFeatures2KHR = (PFN_vkGetPhysicalDeviceFeatures2KHR)ri.VK_GetInstanceProcAddr( vk_instance, "vkGetPhysicalDeviceFeatures2" );
+		}
 
 #ifdef USE_VK_VALIDATION
 		INIT_INSTANCE_FUNCTION_EXT( vkCreateDebugReportCallbackEXT )
@@ -2821,6 +3198,7 @@ static void deinit_instance_functions( void )
 	qvkEnumeratePhysicalDevices = NULL;
 	qvkGetDeviceProcAddr = NULL;
 	qvkGetPhysicalDeviceFeatures = NULL;
+	qvkGetPhysicalDeviceFeatures2KHR = NULL;
 	qvkGetPhysicalDeviceFormatProperties = NULL;
 	qvkGetPhysicalDeviceMemoryProperties = NULL;
 	qvkGetPhysicalDeviceProperties = NULL;
@@ -3252,12 +3630,16 @@ static void vk_release_geometry_buffers( void )
 	int i;
 
 	for ( i = 0; i < NUM_COMMAND_BUFFERS; i++ ) {
-		qvkDestroyBuffer( vk.device, vk.tess[i].vertex_buffer, NULL );
-		vk.tess[i].vertex_buffer = VK_NULL_HANDLE;
+		if ( vk.tess[i].vertex_buffer != VK_NULL_HANDLE ) {
+			qvkDestroyBuffer( vk.device, vk.tess[i].vertex_buffer, NULL );
+			vk.tess[i].vertex_buffer = VK_NULL_HANDLE;
+		}
 	}
 
-	qvkFreeMemory( vk.device, vk.geometry_buffer_memory, NULL );
-	vk.geometry_buffer_memory = VK_NULL_HANDLE;
+	if ( vk.geometry_buffer_memory != VK_NULL_HANDLE ) {
+		qvkFreeMemory( vk.device, vk.geometry_buffer_memory, NULL );
+		vk.geometry_buffer_memory = VK_NULL_HANDLE;
+	}
 }
 
 
@@ -3396,6 +3778,10 @@ qboolean vk_alloc_vbo( const byte *vbo_data, int vbo_size )
 	VkBufferCopy copyRegion[1];
 	VkDeviceSize uploadDone;
 
+	if ( vk.restartPending ) {
+		return qfalse;
+	}
+
 	vk_release_vbo();
 
 	desc.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
@@ -3459,6 +3845,9 @@ qboolean vk_alloc_vbo( const byte *vbo_data, int vbo_size )
 		}
 
 		vk_upload_ensure_space( uploadSize );
+		if ( vk.restartPending ) {
+			return qfalse;
+		}
 
 		memcpy( vk.staging_buffer.ptr + vk.staging_buffer.offset, vbo_data + uploadDone, (size_t)uploadSize );
 		copyRegion[0].srcOffset = vk.staging_buffer.offset;
@@ -3994,6 +4383,9 @@ void vk_create_blur_pipeline( uint32_t index, uint32_t width, uint32_t height, q
 
 void vk_update_post_process_pipelines( void )
 {
+	if ( vk.restartPending || vk.device == VK_NULL_HANDLE || vk.render_pass.gamma == VK_NULL_HANDLE ) {
+		return;
+	}
 	if ( vk.fboActive ) {
 		// update gamma shader
 		vk_create_post_process_pipeline( 0, 0, 0 );
@@ -4573,21 +4965,36 @@ static void vk_destroy_sync_primitives( void  ) {
 	uint32_t i;
 
 #ifdef USE_UPLOAD_QUEUE
-	qvkDestroySemaphore( vk.device, vk.image_uploaded2, NULL );
+	if ( vk.image_uploaded2 != VK_NULL_HANDLE ) {
+		qvkDestroySemaphore( vk.device, vk.image_uploaded2, NULL );
+		vk.image_uploaded2 = VK_NULL_HANDLE;
+	}
 #endif
 
 	for ( i = 0; i < NUM_COMMAND_BUFFERS; i++ ) {
-		qvkDestroySemaphore( vk.device, vk.tess[i].image_acquired, NULL );
+		if ( vk.tess[i].image_acquired != VK_NULL_HANDLE ) {
+			qvkDestroySemaphore( vk.device, vk.tess[i].image_acquired, NULL );
+			vk.tess[i].image_acquired = VK_NULL_HANDLE;
+		}
 #ifdef USE_UPLOAD_QUEUE
-		qvkDestroySemaphore( vk.device, vk.tess[i].rendering_finished2, NULL );
+		if ( vk.tess[i].rendering_finished2 != VK_NULL_HANDLE ) {
+			qvkDestroySemaphore( vk.device, vk.tess[i].rendering_finished2, NULL );
+			vk.tess[i].rendering_finished2 = VK_NULL_HANDLE;
+		}
 #endif
-		qvkDestroyFence( vk.device, vk.tess[i].rendering_finished_fence, NULL );
+		if ( vk.tess[i].rendering_finished_fence != VK_NULL_HANDLE ) {
+			qvkDestroyFence( vk.device, vk.tess[i].rendering_finished_fence, NULL );
+			vk.tess[i].rendering_finished_fence = VK_NULL_HANDLE;
+		}
 		vk.tess[i].waitForFence = qfalse;
 		vk.tess[i].swapchain_image_acquired = qfalse;
 	}
 
 #ifdef USE_UPLOAD_QUEUE
-	qvkDestroyFence( vk.device, vk.aux_fence, NULL );
+	if ( vk.aux_fence != VK_NULL_HANDLE ) {
+		qvkDestroyFence( vk.device, vk.aux_fence, NULL );
+		vk.aux_fence = VK_NULL_HANDLE;
+	}
 
 	vk.rendering_finished = VK_NULL_HANDLE;
 	vk.image_uploaded = VK_NULL_HANDLE;
@@ -4635,7 +5042,7 @@ static void vk_destroy_framebuffers( void ) {
 }
 
 
-static void vk_destroy_swapchain( void ) {
+static void vk_destroy_swapchain_views( void ) {
 	uint32_t i;
 
 	for ( i = 0; i < vk.swapchain_image_count; i++ ) {
@@ -4647,56 +5054,216 @@ static void vk_destroy_swapchain( void ) {
 			qvkDestroySemaphore( vk.device, vk.swapchain_rendering_finished[i], NULL );
 			vk.swapchain_rendering_finished[i] = VK_NULL_HANDLE;
 		}
+		vk.swapchain_images[i] = VK_NULL_HANDLE;
+		vk.swapchain_images_inited[i] = qfalse;
 	}
+	vk.swapchain_image_count = 0;
+}
 
-	qvkDestroySwapchainKHR( vk.device, vk.swapchain, NULL );
+static void vk_destroy_swapchain( void ) {
+	vk_destroy_swapchain_views();
+
+	if ( vk.swapchain != VK_NULL_HANDLE ) {
+		qvkDestroySwapchainKHR( vk.device, vk.swapchain, NULL );
+		vk.swapchain = VK_NULL_HANDLE;
+	}
+	vk.swapchain_extent.width = 0;
+	vk.swapchain_extent.height = 0;
 }
 
 static void vk_destroy_attachments( void );
 static void vk_destroy_render_passes( void );
 static void vk_destroy_pipelines( qboolean resetCount );
 
-static void vk_restart_swapchain( const char *funcname, VkResult res )
-{
+static void vk_mark_swapchain_stale( const char *reason ) {
+	if ( !vk.swapchain_stale ) {
+		vk.swapchain_stale = qtrue;
+		vk.swapchain_stale_reason = reason;
+	}
+}
+
+static qboolean vk_swapchain_size_changed( void ) {
+	VkSurfaceCapabilitiesKHR caps;
+	VkExtent2D extent;
+	VkResult res = qvkGetPhysicalDeviceSurfaceCapabilitiesKHR( vk.physical_device, vk_surface, &caps );
+
+	vk_check_device_lost( res, "vkGetPhysicalDeviceSurfaceCapabilitiesKHR" );
+	vk_check_surface_lost( res, "vkGetPhysicalDeviceSurfaceCapabilitiesKHR" );
+	if ( res != VK_SUCCESS || caps.currentExtent.width == UINT32_MAX || caps.currentExtent.height == UINT32_MAX ) {
+		return qfalse;
+	}
+
+	extent = caps.currentExtent;
+	if ( extent.width < gls.windowWidth ) {
+		extent.width = gls.windowWidth;
+	}
+	if ( extent.height < gls.windowHeight ) {
+		extent.height = gls.windowHeight;
+	}
+
+	return ( extent.width != vk.swapchain_extent.width ||
+		extent.height != vk.swapchain_extent.height ) ? qtrue : qfalse;
+}
+
+static qboolean vk_swapchain_create_failed( VkResult res, const char *what ) {
+	int now;
+
+	vk_check_device_lost( res, what );
+	vk_check_surface_lost( res, what );
+	if ( vk.restartPending || res == VK_NOT_READY ) {
+		vk.swapchain_fail_time = 0; // lost or minimized after all
+		return qfalse;
+	}
+
+	now = ri.Milliseconds();
+	if ( !vk.swapchain_fail_time ) {
+		vk.swapchain_fail_time = now ? now : 1;
+		ri.Printf( PRINT_WARNING, "Vulkan: couldn't recreate the swapchain (%s), retrying\n", vk_result_string( res ) );
+	} else if ( now - vk.swapchain_fail_time > VK_SWAPCHAIN_RETRY_MSEC ) {
+		ri.Error( ERR_FATAL, "Vulkan: couldn't recreate the swapchain after the window changed (%s)\n", vk_result_string( res ) );
+	}
+	return qfalse;
+}
+
+/*
+** vk_recreate_swapchain
+**
+** Rebuilds the swapchain after the presentation engine reported it out of
+** date or the window changed. Scene targets and compiled pipelines are kept
+** when the surface format and render configuration did not change.
+*/
+static qboolean vk_recreate_swapchain( void ) {
+	VkSurfaceCapabilitiesKHR caps;
+	VkSwapchainKHR oldSwapchain;
+	VkSurfaceFormatKHR old_base_format = vk.base_format;
+	VkSurfaceFormatKHR old_present_format = vk.present_format;
+	VkFormat old_color_format = vk.color_format;
+	VkFormat old_depth_format = vk.depth_format;
+	VkFormat old_capture_format = vk.capture_format;
+	VkFormat old_bloom_format = vk.bloom_format;
+	qboolean old_blit_enabled = vk.blitEnabled;
+	qboolean old_msaa_active = vk.msaaActive;
+	qboolean old_fbo_active = vk.fboActive;
+	uint32_t old_screenmap_width = vk.screenMapWidth;
+	uint32_t old_screenmap_height = vk.screenMapHeight;
+	uint32_t old_screenmap_samples = vk.screenMapSamples;
+	int old_samples = vkSamples;
+	int old_vid_width = glConfig.vidWidth;
+	int old_vid_height = glConfig.vidHeight;
+	int old_window_width = gls.windowWidth;
+	int old_window_height = gls.windowHeight;
+	int old_capture_width = gls.captureWidth;
+	int old_capture_height = gls.captureHeight;
+	int old_bloom = r_bloom->integer;
+	int old_supersample = r_ext_supersample->integer;
+	qboolean preserve;
+	VkResult res;
 	uint32_t i;
 
-	if ( !ri.CL_IsMinimized() ) {
-#ifdef _DEBUG
-		ri.Printf( PRINT_WARNING, "%s(%s): restarting swapchain...\n", funcname, vk_result_string( res ) );
-#else
-		ri.Printf(PRINT_WARNING, "%s(): restarting swapchain...\n", funcname );
-#endif
+	res = qvkGetPhysicalDeviceSurfaceCapabilitiesKHR( vk.physical_device, vk_surface, &caps );
+	vk_check_device_lost( res, "vkGetPhysicalDeviceSurfaceCapabilitiesKHR" );
+	vk_check_surface_lost( res, "vkGetPhysicalDeviceSurfaceCapabilitiesKHR" );
+	if ( vk.restartPending ) {
+		return qfalse;
+	}
+	if ( res != VK_SUCCESS || caps.currentExtent.width == 0 || caps.currentExtent.height == 0 ) {
+		vk.swapchain_fail_time = 0; // minimized doesn't count as failing
+		return qfalse;
 	}
 
 	vk_wait_idle();
+	if ( vk.restartPending ) {
+		return qfalse;
+	}
 
 	for ( i = 0; i < NUM_COMMAND_BUFFERS; i++ ) {
 		qvkResetCommandBuffer( vk.tess[i].command_buffer, 0 );
 	}
-
 #ifdef USE_UPLOAD_QUEUE
 	qvkResetCommandBuffer( vk.staging_command_buffer, 0 );
 #endif
 
-	vk_destroy_pipelines( qfalse );
-	vk_destroy_framebuffers();
-	vk_destroy_render_passes();
-	vk_destroy_attachments();
-	vk_destroy_swapchain();
-	vk_destroy_sync_primitives();
-
-	vk_select_surface_format( vk.physical_device, vk_surface );
+	if ( !vk_select_surface_format( vk.physical_device, vk_surface ) ) {
+		return vk_swapchain_create_failed( VK_ERROR_INITIALIZATION_FAILED, "vkGetPhysicalDeviceSurfaceFormatsKHR" );
+	}
 	setup_surface_formats( vk.physical_device );
 
+	preserve = ( vk.render_pass.main != VK_NULL_HANDLE &&
+		vk.fboActive == old_fbo_active &&
+		old_base_format.format == vk.base_format.format && old_base_format.colorSpace == vk.base_format.colorSpace &&
+		old_present_format.format == vk.present_format.format && old_present_format.colorSpace == vk.present_format.colorSpace &&
+		old_color_format == vk.color_format && old_depth_format == vk.depth_format &&
+		old_capture_format == vk.capture_format && old_bloom_format == vk.bloom_format &&
+		old_blit_enabled == vk.blitEnabled && old_msaa_active == vk.msaaActive &&
+		old_screenmap_width == vk.screenMapWidth && old_screenmap_height == vk.screenMapHeight &&
+		old_screenmap_samples == vk.screenMapSamples && old_samples == vkSamples &&
+		old_vid_width == glConfig.vidWidth && old_vid_height == glConfig.vidHeight &&
+		old_window_width == gls.windowWidth && old_window_height == gls.windowHeight &&
+		old_capture_width == gls.captureWidth && old_capture_height == gls.captureHeight &&
+		old_bloom == r_bloom->integer && old_supersample == r_ext_supersample->integer );
+
+	// framebuffers reference swapchain image views: always recreate them
+	vk_destroy_framebuffers();
+
+	oldSwapchain = vk.swapchain;
+	vk.swapchain = VK_NULL_HANDLE;
+	vk_destroy_swapchain_views();
+
+	if ( !preserve ) {
+		vk_destroy_pipelines( qfalse );
+		vk_destroy_render_passes();
+		vk_destroy_attachments();
+	}
+
+	vk_destroy_sync_primitives();
 	vk_create_sync_primitives();
-	vk_create_swapchain( vk.physical_device, vk.device, vk_surface, vk.present_format, &vk.swapchain, qfalse );
-	vk_create_attachments();
-	vk_create_render_passes();
+
+	res = vk_create_swapchain( vk.physical_device, vk.device, vk_surface, vk.present_format, oldSwapchain, &vk.swapchain, qfalse );
+	if ( oldSwapchain != VK_NULL_HANDLE ) {
+		qvkDestroySwapchainKHR( vk.device, oldSwapchain, NULL );
+	}
+	if ( res != VK_SUCCESS ) {
+		return vk_swapchain_create_failed( res, "vkCreateSwapchainKHR" );
+	}
+
+	if ( !preserve ) {
+		vk_create_attachments();
+		if ( vk.restartPending ) {
+			return qfalse;
+		}
+		vk_create_render_passes();
+		vk_update_attachment_descriptors();
+	}
+
 	vk_create_framebuffers();
 
-	vk_update_attachment_descriptors();
+	if ( !preserve ) {
+		vk_update_post_process_pipelines();
+	}
 
-	vk_update_post_process_pipelines();
+	if ( vk.swapchain_fail_time ) {
+		ri.Printf( PRINT_ALL, "Vulkan: swapchain recreated after %i ms of retries\n", ri.Milliseconds() - vk.swapchain_fail_time );
+		vk.swapchain_fail_time = 0;
+	}
+
+	vk.swapchain_rebuilds++;
+	ri.Printf( PRINT_ALL, "Vulkan: swapchain recreated (%u, %s), window %ux%u\n",
+		vk.swapchain_rebuilds, vk.swapchain_stale_reason ? vk.swapchain_stale_reason : "unknown",
+		vk.swapchain_extent.width, vk.swapchain_extent.height );
+	vk.swapchain_stale = qfalse;
+	vk.swapchain_stale_reason = NULL;
+	return qtrue;
+}
+
+
+qboolean vk_prepare_frame( void ) {
+	if ( vk.restartPending || vk.device == VK_NULL_HANDLE ) {
+		return qfalse;
+	}
+	if ( vk.swapchain_stale && !vk_recreate_swapchain() ) {
+		return qfalse;
+	}
+	return qtrue;
 }
 
 
@@ -5188,7 +5755,7 @@ void vk_initialize( void )
 	// swapchain
 	vk.initSwapchainLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
 	//vk.initSwapchainLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-	vk_create_swapchain( vk.physical_device, vk.device, vk_surface, vk.present_format, &vk.swapchain, qtrue );
+	VK_CHECK( vk_create_swapchain( vk.physical_device, vk.device, vk_surface, vk.present_format, VK_NULL_HANDLE, &vk.swapchain, qtrue ) );
 
 	// color/depth attachments
 	vk_create_attachments();
@@ -5219,65 +5786,35 @@ void vk_create_pipelines( void )
 }
 
 
+static void vk_destroy_image_and_view( VkImage *image, VkImageView *view ) {
+	if ( image != NULL && *image != VK_NULL_HANDLE ) {
+		qvkDestroyImage( vk.device, *image, NULL );
+		*image = VK_NULL_HANDLE;
+	}
+	if ( view != NULL && *view != VK_NULL_HANDLE ) {
+		qvkDestroyImageView( vk.device, *view, NULL );
+		*view = VK_NULL_HANDLE;
+	}
+}
+
+
 static void vk_destroy_attachments( void )
 {
 	uint32_t i;
 
-	if ( vk.bloom_image[0] ) {
-		for ( i = 0; i < ARRAY_LEN( vk.bloom_image ); i++ ) {
-			qvkDestroyImage( vk.device, vk.bloom_image[i], NULL );
-			qvkDestroyImageView( vk.device, vk.bloom_image_view[i], NULL );
-			vk.bloom_image[i] = VK_NULL_HANDLE;
-			vk.bloom_image_view[i] = VK_NULL_HANDLE;
-		}
+	for ( i = 0; i < ARRAY_LEN( vk.bloom_image ); i++ ) {
+		vk_destroy_image_and_view( &vk.bloom_image[i], &vk.bloom_image_view[i] );
 	}
 
-	if ( vk.color_image ) {
-		qvkDestroyImage( vk.device, vk.color_image, NULL );
-		qvkDestroyImageView( vk.device, vk.color_image_view, NULL );
-		vk.color_image = VK_NULL_HANDLE;
-		vk.color_image_view = VK_NULL_HANDLE;
-	}
+	vk_destroy_image_and_view( &vk.color_image, &vk.color_image_view );
+	vk_destroy_image_and_view( &vk.msaa_image, &vk.msaa_image_view );
+	vk_destroy_image_and_view( &vk.depth_image, &vk.depth_image_view );
 
-	if ( vk.msaa_image ) {
-		qvkDestroyImage( vk.device, vk.msaa_image, NULL );
-		qvkDestroyImageView( vk.device, vk.msaa_image_view, NULL );
-		vk.msaa_image = VK_NULL_HANDLE;
-		vk.msaa_image_view = VK_NULL_HANDLE;
-	}
+	vk_destroy_image_and_view( &vk.screenMap.color_image, &vk.screenMap.color_image_view );
+	vk_destroy_image_and_view( &vk.screenMap.color_image_msaa, &vk.screenMap.color_image_view_msaa );
+	vk_destroy_image_and_view( &vk.screenMap.depth_image, &vk.screenMap.depth_image_view );
 
-	qvkDestroyImage( vk.device, vk.depth_image, NULL );
-	qvkDestroyImageView( vk.device, vk.depth_image_view, NULL );
-	vk.depth_image = VK_NULL_HANDLE;
-	vk.depth_image_view = VK_NULL_HANDLE;
-
-	if ( vk.screenMap.color_image ) {
-		qvkDestroyImage( vk.device, vk.screenMap.color_image, NULL );
-		qvkDestroyImageView( vk.device, vk.screenMap.color_image_view, NULL );
-		vk.screenMap.color_image = VK_NULL_HANDLE;
-		vk.screenMap.color_image_view = VK_NULL_HANDLE;
-	}
-
-	if ( vk.screenMap.color_image_msaa ) {
-		qvkDestroyImage( vk.device, vk.screenMap.color_image_msaa, NULL );
-		qvkDestroyImageView( vk.device, vk.screenMap.color_image_view_msaa, NULL );
-		vk.screenMap.color_image_msaa = VK_NULL_HANDLE;
-		vk.screenMap.color_image_view_msaa = VK_NULL_HANDLE;
-	}
-
-	if ( vk.screenMap.depth_image ) {
-		qvkDestroyImage( vk.device, vk.screenMap.depth_image, NULL );
-		qvkDestroyImageView( vk.device, vk.screenMap.depth_image_view, NULL );
-		vk.screenMap.depth_image = VK_NULL_HANDLE;
-		vk.screenMap.depth_image_view = VK_NULL_HANDLE;
-	}
-
-	if ( vk.capture.image ) {
-		qvkDestroyImage( vk.device, vk.capture.image, NULL );
-		qvkDestroyImageView( vk.device, vk.capture.image_view, NULL );
-		vk.capture.image = VK_NULL_HANDLE;
-		vk.capture.image_view = VK_NULL_HANDLE;
-	}
+	vk_destroy_image_and_view( &vk.capture.image, &vk.capture.image_view );
 
 	for ( i = 0; i < vk.image_memory_count; i++ ) {
 		qvkFreeMemory( vk.device, vk.image_memory[i], NULL );
@@ -5390,6 +5927,8 @@ void vk_shutdown( refShutdownCode_t code )
 	if ( qvkQueuePresentKHR == NULL ) { // not fully initialized
 		goto __cleanup;
 	}
+
+	vk.active = qfalse;
 
 	if ( vk.device != VK_NULL_HANDLE ) {
 		vk_wait_idle();
@@ -5549,12 +6088,27 @@ __cleanup:
 
 void vk_wait_idle( void )
 {
+	VkResult res;
+
+	if ( vk.device == VK_NULL_HANDLE || vk.restartPending ) {
+		return;
+	}
 #ifndef USE_UPLOAD_QUEUE
 	vk_upload_flush( qtrue );
 	vk_upload_wait_idle();
 	vk_upload_discard();
+	if ( vk.restartPending ) {
+		return;
+	}
 #endif
-	VK_CHECK( qvkDeviceWaitIdle( vk.device ) );
+	res = qvkDeviceWaitIdle( vk.device );
+	vk_check_device_lost( res, "vkDeviceWaitIdle" );
+	if ( res != VK_SUCCESS ) {
+		if ( !vk.restartPending && res != VK_ERROR_DEVICE_LOST ) {
+			ri.Error( ERR_FATAL, "Vulkan: vkDeviceWaitIdle returned %s", vk_result_string( res ) );
+		}
+		return;
+	}
 
 	vk.completed_frame_serial = vk.frame_serial;
 	vk_flush_pending_frees( qfalse );
@@ -5563,7 +6117,16 @@ void vk_wait_idle( void )
 
 void vk_queue_wait_idle( void )
 {
-	VK_CHECK( qvkQueueWaitIdle( vk.queue ) );
+	VkResult res;
+
+	if ( vk.device == VK_NULL_HANDLE || vk.restartPending ) {
+		return;
+	}
+	res = qvkQueueWaitIdle( vk.queue );
+	vk_check_device_lost( res, "vkQueueWaitIdle" );
+	if ( res != VK_SUCCESS && !vk.restartPending && res != VK_ERROR_DEVICE_LOST ) {
+		ri.Error( ERR_FATAL, "Vulkan: vkQueueWaitIdle returned %s", vk_result_string( res ) );
+	}
 }
 
 
@@ -5593,7 +6156,13 @@ void vk_release_resources( void ) {
 	}
 	vk.pipelines_count = vk.pipelines_world_base;
 
-	VK_CHECK( qvkResetDescriptorPool( vk.device, vk.descriptor_pool, 0 ) );
+	if ( !vk.restartPending ) {
+		VkResult res = qvkResetDescriptorPool( vk.device, vk.descriptor_pool, 0 );
+		vk_check_device_lost( res, "vkResetDescriptorPool" );
+		if ( res != VK_SUCCESS && !vk.restartPending && res != VK_ERROR_DEVICE_LOST ) {
+			ri.Error( ERR_FATAL, "Vulkan: vkResetDescriptorPool returned %s", vk_result_string( res ) );
+		}
+	}
 
 	if ( vk_world.num_image_chunks > 1 ) {
 		// if we allocated more than 2 image chunks - use doubled default size
@@ -5671,6 +6240,10 @@ static VkDescriptorSet vk_alloc_image_descriptor( void ) {
 void vk_create_image( image_t *image, int width, int height, int mip_levels ) {
 
 	VkFormat format = image->internalFormat;
+
+	if ( vk.restartPending || vk.device == VK_NULL_HANDLE ) {
+		return;
+	}
 
 	// The previous image, view and descriptor may still be referenced by a
 	// frame in flight: detach them and let the GPU finish before destroying.
@@ -5817,6 +6390,10 @@ void vk_upload_image_data( image_t *image, int x, int y, int width, int height, 
 	int num_regions = 0;
 	int buffer_size = 0;
 
+	if ( vk.restartPending || image == NULL || image->handle == VK_NULL_HANDLE ) {
+		return;
+	}
+
 	buf = resample_image_data( image->internalFormat, pixels, size, &n /*bpp*/ );
 
 	while (qtrue) {
@@ -5902,6 +6479,12 @@ void vk_upload_image_data( image_t *image, int x, int y, int width, int height, 
 	record_image_layout_transition( command_buffer, image->handle, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0, 0 );
 #else
 	vk_upload_ensure_space( (VkDeviceSize)buffer_size );
+	if ( vk.restartPending ) {
+		if ( buf != pixels ) {
+			ri.Hunk_FreeTempMemory( buf );
+		}
+		return;
+	}
 
 	for ( n = 0; n < num_regions; n++ ) {
 		regions[n].bufferOffset += vk.staging_buffer.offset;
@@ -8443,6 +9026,17 @@ void vk_begin_frame( void )
 	VkCommandBufferBeginInfo begin_info;
 	VkResult res;
 
+	if ( vk.restartPending ) {
+		vk.skip_render_frame = qtrue;
+		return;
+	}
+	if ( vk.swapchain_stale ) {
+		if ( !vk_recreate_swapchain() ) {
+			vk.skip_render_frame = qtrue;
+			return;
+		}
+	}
+
 	if ( vk.frame_count++ ) // might happen during stereo rendering
 		return;
 
@@ -8454,15 +9048,14 @@ void vk_begin_frame( void )
 
 	if ( vk.cmd->waitForFence ) {
 		vk.cmd->waitForFence = qfalse;
-		res = qvkWaitForFences( vk.device, 1, &vk.cmd->rendering_finished_fence, VK_FALSE, 10000000000ULL );
+		res = vk_wait_for_fence( vk.cmd->rendering_finished_fence, "vkWaitForFences" );
 		if ( res != VK_SUCCESS ) {
-			if ( res == VK_ERROR_DEVICE_LOST ) {
-				// silently discard previous command buffer
-				ri.Printf( PRINT_WARNING, "Vulkan: %s returned %s", "vkWaitForFences", vk_result_string( res ) );
+			if ( !vk.restartPending ) {
+				ri.Error( ERR_FATAL, "Vulkan: vkWaitForFences returned %s", vk_result_string( res ) );
 			}
-			else {
-				ri.Error( ERR_FATAL, "Vulkan: %s returned %s", "vkWaitForFences", vk_result_string( res ) );
-			}
+			vk.frame_count = 0;
+			vk.skip_render_frame = qtrue;
+			return;
 		}
 		VK_CHECK( qvkResetFences( vk.device, 1, &vk.cmd->rendering_finished_fence ) );
 		if ( vk.cmd->submit_serial > vk.completed_frame_serial ) {
@@ -8474,21 +9067,54 @@ void vk_begin_frame( void )
 
 	if ( !ri.CL_IsMinimized() && !vk.cmd->swapchain_image_acquired ) {
 		qboolean retry = qfalse;
-_retry:
-		res = qvkAcquireNextImageKHR( vk.device, vk.swapchain, 1000000000ULL, vk.cmd->image_acquired, VK_NULL_HANDLE, &vk.cmd->swapchain_image_index );
-		// when running via RDP: "Application has already acquired the maximum number of images (0x2)"
-		// probably caused by "device lost" errors
-		if ( res < 0 ) {
-			if ( res == VK_ERROR_OUT_OF_DATE_KHR && retry == qfalse ) {
-				// swapchain re-creation needed
-				retry = qtrue;
-				vk_restart_swapchain( __func__, res );
-				goto _retry;
-			} else {
-				ri.Error( ERR_FATAL, "vkAcquireNextImageKHR returned %s", vk_result_string( res ) );
+
+		for ( ;; ) {
+			res = qvkAcquireNextImageKHR( vk.device, vk.swapchain, 1000000000ULL, vk.cmd->image_acquired, VK_NULL_HANDLE, &vk.cmd->swapchain_image_index );
+			if ( res == VK_SUCCESS || res == VK_SUBOPTIMAL_KHR ) {
+				break;
 			}
+			if ( res == VK_ERROR_OUT_OF_DATE_KHR ) {
+				vk_mark_swapchain_stale( "acquire: out of date" );
+				if ( !retry && vk_recreate_swapchain() ) {
+					retry = qtrue;
+					continue;
+				}
+				vk.frame_count = 0;
+				vk.skip_render_frame = qtrue;
+				return;
+			}
+			if ( res == VK_ERROR_DEVICE_LOST ) {
+				vk_check_device_lost( res, "vkAcquireNextImageKHR" );
+				vk.frame_count = 0;
+				vk.skip_render_frame = qtrue;
+				return;
+			}
+			if ( res == VK_ERROR_SURFACE_LOST_KHR ) {
+				vk_check_surface_lost( res, "vkAcquireNextImageKHR" );
+				vk.frame_count = 0;
+				vk.skip_render_frame = qtrue;
+				return;
+			}
+			if ( res == VK_TIMEOUT || res == VK_NOT_READY ) {
+				ri.Printf( PRINT_WARNING, "Vulkan: vkAcquireNextImageKHR returned %s, skipping frame\n", vk_result_string( res ) );
+				vk.frame_count = 0;
+				vk.skip_render_frame = qtrue;
+				return;
+			}
+			ri.Error( ERR_FATAL, "vkAcquireNextImageKHR returned %s", vk_result_string( res ) );
+			vk.frame_count = 0;
+			vk.skip_render_frame = qtrue;
+			return;
 		}
 		vk.cmd->swapchain_image_acquired = qtrue;
+		if ( res == VK_SUBOPTIMAL_KHR && vk_swapchain_size_changed() ) {
+			vk_mark_swapchain_stale( "acquire: window size changed" );
+		}
+		if ( vk.restartPending ) {
+			vk.frame_count = 0;
+			vk.skip_render_frame = qtrue;
+			return;
+		}
 	}
 
 	begin_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
@@ -8496,7 +9122,16 @@ _retry:
 	begin_info.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
 	begin_info.pInheritanceInfo = NULL;
 
-	VK_CHECK( qvkBeginCommandBuffer( vk.cmd->command_buffer, &begin_info ) );
+	res = qvkBeginCommandBuffer( vk.cmd->command_buffer, &begin_info );
+	vk_check_device_lost( res, "vkBeginCommandBuffer" );
+	if ( res != VK_SUCCESS ) {
+		if ( !vk.restartPending ) {
+			ri.Error( ERR_FATAL, "Vulkan: vkBeginCommandBuffer returned %s", vk_result_string( res ) );
+		}
+		vk.frame_count = 0;
+		vk.skip_render_frame = qtrue;
+		return;
+	}
 	vk.frame_recording = qtrue;
 
 	if ( vk.swapchain_images_inited[ vk.cmd->swapchain_image_index ] == qfalse ) {
@@ -8576,6 +9211,10 @@ static void vk_resize_geometry_buffer( void )
 	vk.attachments_valid = qfalse;
 
 	vk_wait_idle();
+	if ( vk.restartPending ) {
+		vk.geometry_buffer_size_new = 0;
+		return;
+	}
 
 	vk_release_geometry_buffers();
 
@@ -8603,11 +9242,21 @@ void vk_end_frame( void )
 	qboolean uploadSubmitted = qfalse;
 #endif
 	VkSubmitInfo submit_info;
+	VkResult res;
 
 	if ( vk.frame_count == 0 )
 		return;
 
 	vk.frame_count = 0;
+
+	if ( vk.restartPending ) {
+		if ( vk.frame_recording ) {
+			vk_end_render_pass();
+			(void)qvkEndCommandBuffer( vk.cmd->command_buffer );
+			vk.frame_recording = qfalse;
+		}
+		return;
+	}
 
 	if ( vk.geometry_buffer_size_new )
 	{
@@ -8658,8 +9307,15 @@ void vk_end_frame( void )
 
 	vk_end_render_pass();
 
-	VK_CHECK( qvkEndCommandBuffer( vk.cmd->command_buffer ) );
+	res = qvkEndCommandBuffer( vk.cmd->command_buffer );
 	vk.frame_recording = qfalse;
+	vk_check_device_lost( res, "vkEndCommandBuffer" );
+	if ( res != VK_SUCCESS ) {
+		if ( !vk.restartPending ) {
+			ri.Error( ERR_FATAL, "Vulkan: vkEndCommandBuffer returned %s", vk_result_string( res ) );
+		}
+		return;
+	}
 
 #ifndef USE_UPLOAD_QUEUE
 	if ( !ri.CL_IsMinimized() ) {
@@ -8670,6 +9326,13 @@ void vk_end_frame( void )
 
 	if ( vk.stats.draw_calls > vk.stats.draw_calls_max ) {
 		vk.stats.draw_calls_max = vk.stats.draw_calls;
+	}
+
+	if ( vk.restartPending ) {
+		if ( uploadSubmitted ) {
+			vk.upload_semaphore_pending = qfalse;
+		}
+		return;
 	}
 #endif
 
@@ -8733,7 +9396,20 @@ void vk_end_frame( void )
 		submit_info.pSignalSemaphores = NULL;
 	}
 
-	VK_CHECK( qvkQueueSubmit( vk.queue, 1, &submit_info, vk.cmd->rendering_finished_fence ) );
+	res = qvkQueueSubmit( vk.queue, 1, &submit_info, vk.cmd->rendering_finished_fence );
+	vk_check_device_lost( res, "vkQueueSubmit" );
+	if ( res != VK_SUCCESS ) {
+		if ( !vk.restartPending ) {
+			ri.Error( ERR_FATAL, "Vulkan: vkQueueSubmit returned %s", vk_result_string( res ) );
+		}
+#ifndef USE_UPLOAD_QUEUE
+		if ( uploadSubmitted ) {
+			vk.upload_semaphore_pending = qfalse;
+		}
+#endif
+		vk.cmd->waitForFence = qfalse;
+		return;
+	}
 	vk.frame_serial++;
 	vk.cmd->submit_serial = vk.frame_serial;
 #ifndef USE_UPLOAD_QUEUE
@@ -8755,7 +9431,7 @@ void vk_present_frame( void )
 	VkPresentInfoKHR present_info;
 	VkResult res;
 
-	if ( ri.CL_IsMinimized() || !vk.cmd->swapchain_image_acquired ) {
+	if ( vk.restartPending || ri.CL_IsMinimized() || !vk.cmd->swapchain_image_acquired ) {
 		return;
 	}
 
@@ -8776,21 +9452,24 @@ void vk_present_frame( void )
 	vk.cmd->swapchain_image_acquired = qfalse;
 
 	res = qvkQueuePresentKHR( vk.queue, &present_info );
-	switch ( res ) {
-		case VK_SUCCESS:
-			break;
-		case VK_SUBOPTIMAL_KHR:
-		case VK_ERROR_OUT_OF_DATE_KHR:
-			// swapchain re-creation needed
-			vk_restart_swapchain( __func__, res );
-			return;
-		case VK_ERROR_DEVICE_LOST:
-			// we can ignore that
-			ri.Printf( PRINT_DEVELOPER, "vkQueuePresentKHR: device lost\n" );
-			break;
-		default:
-			// or we don't
-			ri.Error( ERR_FATAL, "vkQueuePresentKHR returned %s", vk_result_string( res ) );
+	if ( res == VK_SUCCESS ) {
+		// presented
+	} else if ( res == VK_SUBOPTIMAL_KHR ) {
+		if ( vk_swapchain_size_changed() ) {
+			vk_mark_swapchain_stale( "present: window size changed" );
+		}
+	} else if ( res == VK_ERROR_OUT_OF_DATE_KHR ) {
+		vk_mark_swapchain_stale( "present: out of date" );
+		return;
+	} else if ( res == VK_ERROR_DEVICE_LOST ) {
+		vk_check_device_lost( res, "vkQueuePresentKHR" );
+		return;
+	} else if ( res == VK_ERROR_SURFACE_LOST_KHR ) {
+		vk_check_surface_lost( res, "vkQueuePresentKHR" );
+		return;
+	} else {
+		ri.Error( ERR_FATAL, "vkQueuePresentKHR returned %s", vk_result_string( res ) );
+		return;
 	}
 
 	// pickup next command buffer for rendering
@@ -8835,7 +9514,15 @@ void vk_read_pixels( byte *buffer, uint32_t width, uint32_t height )
 	uint32_t i, n;
 	qboolean invalidate_ptr;
 
-	VK_CHECK( qvkWaitForFences( vk.device, 1, &vk.cmd->rendering_finished_fence, VK_FALSE, 1000000000000ULL ) );
+	{
+		VkResult res = vk_wait_for_fence( vk.cmd->rendering_finished_fence, "vkWaitForFences(capture)" );
+		if ( res != VK_SUCCESS ) {
+			if ( !vk.restartPending ) {
+				ri.Error( ERR_FATAL, "Vulkan: vkWaitForFences returned %s", vk_result_string( res ) );
+			}
+			return;
+		}
+	}
 
 	if ( vk.fboActive ) {
 		if ( vk.capture.image ) {
