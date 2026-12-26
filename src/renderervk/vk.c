@@ -2755,11 +2755,18 @@ static void *vk_load_pipeline_cache( const void **driver_data, size_t *driver_si
 	if ( !r_vkPipelineCache->integer )
 		return NULL;
 
-	// Only accept a cache file that exists in fs_homepath. FS_ReadFile() can
-	// still be shadowed by a pk3 with the same name when both exist; strict
-	// homepath-only reading can be added later without changing the format.
+	// Only accept a cache file that exists in fs_homepath and is not also
+	// shipped in a pk3: cache data goes to the driver, so it must never come
+	// from a downloaded pak.
 	if ( !ri.FS_FileExists( VK_PIPELINE_CACHE_FILE ) )
 		return NULL;
+
+	if ( ri.FS_FileIsInPAK != NULL &&
+		ri.FS_FileIsInPAK( VK_PIPELINE_CACHE_FILE, NULL, NULL ) ) {
+		ri.Printf( PRINT_DEVELOPER, "...pipeline cache file %s ignored: also found in a pk3\n",
+			VK_PIPELINE_CACHE_FILE );
+		return NULL;
+	}
 
 	len = ri.FS_ReadFile( VK_PIPELINE_CACHE_FILE, &file );
 	if ( len <= 0 || file == NULL ) {
@@ -2886,6 +2893,13 @@ static void vk_load_pipeline_keys( void ) {
 
 	if ( !ri.FS_FileExists( VK_PIPELINE_KEYS_FILE ) )
 		return;
+
+	if ( ri.FS_FileIsInPAK != NULL &&
+		ri.FS_FileIsInPAK( VK_PIPELINE_KEYS_FILE, NULL, NULL ) ) {
+		ri.Printf( PRINT_DEVELOPER, "...pipeline key list %s ignored: also found in a pk3\n",
+			VK_PIPELINE_KEYS_FILE );
+		return;
+	}
 
 	len = ri.FS_ReadFile( VK_PIPELINE_KEYS_FILE, &file );
 	if ( len <= 0 || file == NULL ) {

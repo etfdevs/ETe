@@ -4382,7 +4382,7 @@ static void CL_InitRef( void ) {
 	rimp.FS_FreeFileList = FS_FreeFileList;
 	rimp.FS_ListFiles = FS_ListFiles;
 	rimp.FS_ListFilesEx = FS_ListFilesEx;
-	//rimp.FS_FileIsInPAK = FS_FileIsInPAK;
+	rimp.FS_FileIsInPAK = FS_FileIsInPAK;
 	rimp.FS_FileExists = FS_FileExists;
 	rimp.FS_GetCurrentGameDir = FS_GetCurrentGameDir;
 	rimp.CL_CurrentGameMod = CL_CurrentGameMod;
