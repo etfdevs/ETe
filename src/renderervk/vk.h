@@ -404,6 +404,14 @@ typedef struct {
 	VkCommandPool command_pool;
 #ifdef USE_UPLOAD_QUEUE
 	VkCommandBuffer staging_command_buffer;
+#else
+	// Batched upload path on the main queue (single queue, compatibility-safe).
+	VkCommandBuffer upload_command_buffer;
+	VkFence upload_fence;
+	VkSemaphore upload_semaphore;
+	qboolean upload_recording;
+	qboolean upload_submitted;
+	qboolean upload_semaphore_pending;
 #endif
 
 	VkDeviceMemory image_memory[ MAX_ATTACHMENTS_IN_POOL ];
@@ -509,6 +517,11 @@ typedef struct {
 		VkDeviceSize vertex_buffer_max;
 		uint32_t push_size;
 		uint32_t push_size_max;
+		uint32_t draw_calls;
+		uint32_t draw_calls_max;
+		uint64_t upload_bytes;
+		uint32_t upload_batches;
+		uint32_t upload_waits;
 	} stats;
 
 	//
@@ -678,9 +691,7 @@ typedef struct {
 		VkDeviceMemory memory;
 		VkDeviceSize size;
 		byte *ptr; // pointer to mapped staging buffer
-#ifdef USE_UPLOAD_QUEUE
 		VkDeviceSize offset;
-#endif
 	} staging_buffer;
 
 	struct samplers_s {

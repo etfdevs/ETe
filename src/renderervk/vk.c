@@ -1145,10 +1145,13 @@ static void vk_clean_staging_buffer( void )
 
 	vk.staging_buffer.ptr = NULL;
 	vk.staging_buffer.size = 0;
-#ifdef USE_UPLOAD_QUEUE
 	vk.staging_buffer.offset = 0;
-#endif
 }
+
+
+#ifndef USE_UPLOAD_QUEUE
+static void vk_upload_wait_idle( void );
+#endif
 
 
 #ifdef USE_UPLOAD_QUEUE
@@ -1240,6 +1243,9 @@ static void vk_alloc_staging_buffer( VkDeviceSize size )
 	uint32_t memory_type;
 	void *data;
 
+#ifndef USE_UPLOAD_QUEUE
+	vk_upload_wait_idle();
+#endif
 	vk_clean_staging_buffer();
 
 	vk.staging_buffer.size = MAX( size, STAGING_BUFFER_SIZE );
@@ -1269,12 +1275,190 @@ static void vk_alloc_staging_buffer( VkDeviceSize size )
 
 	VK_CHECK(qvkMapMemory(vk.device, vk.staging_buffer.memory, 0, VK_WHOLE_SIZE, 0, &data));
 	vk.staging_buffer.ptr = (byte*)data;
-#ifdef USE_UPLOAD_QUEUE
 	vk.staging_buffer.offset = 0;
-#endif
 	SET_OBJECT_NAME( vk.staging_buffer.handle, "staging buffer", VK_DEBUG_REPORT_OBJECT_TYPE_BUFFER_EXT );
 	SET_OBJECT_NAME( vk.staging_buffer.memory, "staging buffer memory", VK_DEBUG_REPORT_OBJECT_TYPE_DEVICE_MEMORY_EXT );
 }
+
+
+#ifndef USE_UPLOAD_QUEUE
+static void vk_upload_wait_idle( void )
+{
+	if ( vk.upload_submitted ) {
+		VkResult res;
+
+		vk.stats.upload_waits++;
+		res = qvkWaitForFences( vk.device, 1, &vk.upload_fence, VK_TRUE, 10000000000ULL );
+		if ( res != VK_SUCCESS ) {
+			ri.Error( ERR_FATAL, "Vulkan: vkWaitForFences(upload) returned %s", vk_result_string( res ) );
+		}
+		VK_CHECK( qvkResetFences( vk.device, 1, &vk.upload_fence ) );
+		vk.upload_submitted = qfalse;
+	}
+}
+
+
+static void vk_upload_begin( void )
+{
+	VkCommandBufferBeginInfo begin_info;
+
+	if ( vk.upload_recording )
+		return;
+
+	if ( vk.upload_command_buffer == VK_NULL_HANDLE ) {
+		ri.Error( ERR_FATAL, "Vulkan: upload command buffer is not initialized" );
+		return;
+	}
+
+	vk_upload_wait_idle();
+
+	VK_CHECK( qvkResetCommandBuffer( vk.upload_command_buffer, 0 ) );
+
+	begin_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+	begin_info.pNext = NULL;
+	begin_info.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+	begin_info.pInheritanceInfo = NULL;
+
+	VK_CHECK( qvkBeginCommandBuffer( vk.upload_command_buffer, &begin_info ) );
+
+	vk.staging_buffer.offset = 0;
+	vk.upload_recording = qtrue;
+}
+
+
+static void vk_upload_submit( qboolean wait, qboolean signal )
+{
+	VkSubmitInfo submit_info;
+
+	if ( !vk.upload_recording || vk.staging_buffer.offset == 0 )
+		return;
+
+	VK_CHECK( qvkEndCommandBuffer( vk.upload_command_buffer ) );
+	vk.upload_recording = qfalse;
+
+	Com_Memset( &submit_info, 0, sizeof( submit_info ) );
+	submit_info.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+	submit_info.commandBufferCount = 1;
+	submit_info.pCommandBuffers = &vk.upload_command_buffer;
+
+	if ( signal ) {
+		submit_info.signalSemaphoreCount = 1;
+		submit_info.pSignalSemaphores = &vk.upload_semaphore;
+		vk.upload_semaphore_pending = qtrue;
+	}
+
+	VK_CHECK( qvkQueueSubmit( vk.queue, 1, &submit_info, vk.upload_fence ) );
+	vk.upload_submitted = qtrue;
+	vk.stats.upload_batches++;
+	vk.staging_buffer.offset = 0;
+
+	if ( wait ) {
+		vk_upload_wait_idle();
+	}
+}
+
+
+static void vk_upload_flush( qboolean wait )
+{
+	vk_upload_submit( wait, qfalse );
+}
+
+
+static void vk_upload_discard( void )
+{
+	if ( vk.upload_recording ) {
+		VK_CHECK( qvkEndCommandBuffer( vk.upload_command_buffer ) );
+		VK_CHECK( qvkResetCommandBuffer( vk.upload_command_buffer, 0 ) );
+		vk.upload_recording = qfalse;
+		vk.staging_buffer.offset = 0;
+	}
+}
+
+
+static void vk_upload_ensure_space( VkDeviceSize size )
+{
+	if ( vk.staging_buffer.size < size ) {
+		if ( vk.upload_recording && vk.staging_buffer.offset > 0 )
+			vk_upload_flush( qtrue );
+		vk_upload_wait_idle();
+		vk_alloc_staging_buffer( size );
+	} else if ( vk.upload_recording && vk.staging_buffer.size - vk.staging_buffer.offset < size ) {
+		vk_upload_flush( qtrue );
+	}
+
+	vk_upload_begin();
+}
+
+
+static qboolean vk_upload_submit_for_frame( void )
+{
+	if ( !vk.upload_recording )
+		return qfalse;
+
+	if ( vk.staging_buffer.offset == 0 ) {
+		vk_upload_discard();
+		return qfalse;
+	}
+
+	vk_upload_submit( qfalse, qtrue );
+	return qtrue;
+}
+
+
+static void vk_upload_init( void )
+{
+	VkCommandBufferAllocateInfo alloc_info;
+	VkFenceCreateInfo fence_desc;
+	VkSemaphoreCreateInfo semaphore_desc;
+
+	alloc_info.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+	alloc_info.pNext = NULL;
+	alloc_info.commandPool = vk.command_pool;
+	alloc_info.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+	alloc_info.commandBufferCount = 1;
+	VK_CHECK( qvkAllocateCommandBuffers( vk.device, &alloc_info, &vk.upload_command_buffer ) );
+
+	fence_desc.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+	fence_desc.pNext = NULL;
+	fence_desc.flags = 0;
+	VK_CHECK( qvkCreateFence( vk.device, &fence_desc, NULL, &vk.upload_fence ) );
+
+	semaphore_desc.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
+	semaphore_desc.pNext = NULL;
+	semaphore_desc.flags = 0;
+	VK_CHECK( qvkCreateSemaphore( vk.device, &semaphore_desc, NULL, &vk.upload_semaphore ) );
+
+	vk.upload_recording = qfalse;
+	vk.upload_submitted = qfalse;
+	vk.upload_semaphore_pending = qfalse;
+}
+
+
+static void vk_upload_shutdown( void )
+{
+	if ( vk.upload_fence != VK_NULL_HANDLE ) {
+		if ( vk.upload_submitted ) {
+			VkResult res = qvkWaitForFences( vk.device, 1, &vk.upload_fence, VK_TRUE, 10000000000ULL );
+			if ( res != VK_SUCCESS ) {
+				ri.Error( ERR_FATAL, "Vulkan: vkWaitForFences(upload) returned %s", vk_result_string( res ) );
+			}
+			vk.upload_submitted = qfalse;
+		}
+		qvkDestroyFence( vk.device, vk.upload_fence, NULL );
+		vk.upload_fence = VK_NULL_HANDLE;
+	}
+
+	if ( vk.upload_semaphore != VK_NULL_HANDLE ) {
+		qvkDestroySemaphore( vk.device, vk.upload_semaphore, NULL );
+		vk.upload_semaphore = VK_NULL_HANDLE;
+	}
+
+	vk.upload_command_buffer = VK_NULL_HANDLE;
+	vk.upload_recording = qfalse;
+	vk.upload_submitted = qfalse;
+	vk.upload_semaphore_pending = qfalse;
+}
+#endif // !USE_UPLOAD_QUEUE
 
 
 #ifdef USE_VK_VALIDATION
@@ -2726,7 +2910,13 @@ static void vk_create_geometry_buffers( VkDeviceSize size )
 	}
 
 	memory_type_bits = vb_memory_requirements.memoryTypeBits;
-	memory_type = find_memory_type( memory_type_bits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT );
+	memory_type = find_memory_type2( memory_type_bits,
+		VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, NULL );
+	if ( memory_type == ~0U ) {
+		memory_type = find_memory_type( memory_type_bits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT );
+	} else {
+		ri.Printf( PRINT_DEVELOPER, "...using device-local host-visible geometry buffer memory\n" );
+	}
 
 	alloc_info.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
 	alloc_info.pNext = NULL;
@@ -2820,7 +3010,9 @@ qboolean vk_alloc_vbo( const byte *vbo_data, int vbo_size )
 	VkDeviceSize vertex_buffer_offset;
 	VkDeviceSize allocationSize;
 	uint32_t memory_type_bits;
+#ifdef USE_UPLOAD_QUEUE
 	VkCommandBuffer command_buffer;
+#endif
 	VkBufferCopy copyRegion[1];
 	VkDeviceSize uploadDone;
 
@@ -2855,7 +3047,6 @@ qboolean vk_alloc_vbo( const byte *vbo_data, int vbo_size )
 
 #ifdef USE_UPLOAD_QUEUE
 	vk_flush_staging_buffer( qfalse );
-#endif
 	// utilize existing staging buffer
 	uploadDone = 0;
 	while ( uploadDone < vbo_size ) {
@@ -2872,6 +3063,33 @@ qboolean vk_alloc_vbo( const byte *vbo_data, int vbo_size )
 		end_command_buffer( command_buffer, __func__ );
 		uploadDone += uploadSize;
 	}
+#else
+	// batch static VBO uploads through the persistent upload command buffer
+	uploadDone = 0;
+	while ( uploadDone < (VkDeviceSize)vbo_size ) {
+		VkDeviceSize uploadSize;
+
+		if ( vk.staging_buffer.size == 0 ) {
+			vk_alloc_staging_buffer( vk.defaults.staging_size );
+		}
+
+		uploadSize = (VkDeviceSize)vbo_size - uploadDone;
+		if ( uploadSize > vk.staging_buffer.size ) {
+			uploadSize = vk.staging_buffer.size;
+		}
+
+		vk_upload_ensure_space( uploadSize );
+
+		memcpy( vk.staging_buffer.ptr + vk.staging_buffer.offset, vbo_data + uploadDone, (size_t)uploadSize );
+		copyRegion[0].srcOffset = vk.staging_buffer.offset;
+		copyRegion[0].dstOffset = uploadDone;
+		copyRegion[0].size = uploadSize;
+		qvkCmdCopyBuffer( vk.upload_command_buffer, vk.staging_buffer.handle, vk.vbo.vertex_buffer, 1, &copyRegion[0] );
+		vk.staging_buffer.offset += uploadSize;
+		vk.stats.upload_bytes += uploadSize;
+		uploadDone += uploadSize;
+	}
+#endif
 
 	SET_OBJECT_NAME( vk.vbo.vertex_buffer, "static VBO", VK_DEBUG_REPORT_OBJECT_TYPE_BUFFER_EXT );
 	SET_OBJECT_NAME( vk.vbo.buffer_memory, "static VBO memory", VK_DEBUG_REPORT_OBJECT_TYPE_DEVICE_MEMORY_EXT );
@@ -4397,6 +4615,10 @@ void vk_initialize( void )
 		SET_OBJECT_NAME( vk.command_pool, "command pool", VK_DEBUG_REPORT_OBJECT_TYPE_COMMAND_POOL_EXT );
 	}
 
+#ifndef USE_UPLOAD_QUEUE
+	vk_upload_init();
+#endif
+
 #ifdef USE_UPLOAD_QUEUE
 	{
 		VkCommandBufferAllocateInfo alloc_info;
@@ -4796,6 +5018,9 @@ void vk_shutdown( refShutdownCode_t code )
 		vk.pipelineCache = VK_NULL_HANDLE;
 	}
 
+#ifndef USE_UPLOAD_QUEUE
+	vk_upload_shutdown();
+#endif
 	qvkDestroyCommandPool( vk.device, vk.command_pool, NULL );
 
 	qvkDestroyDescriptorPool(vk.device, vk.descriptor_pool, NULL);
@@ -4925,6 +5150,11 @@ __cleanup:
 
 void vk_wait_idle( void )
 {
+#ifndef USE_UPLOAD_QUEUE
+	vk_upload_flush( qtrue );
+	vk_upload_wait_idle();
+	vk_upload_discard();
+#endif
 	VK_CHECK( qvkDeviceWaitIdle( vk.device ) );
 }
 
@@ -5207,6 +5437,8 @@ void vk_upload_image_data( image_t *image, int x, int y, int width, int height, 
 		if (height < 1) height = 1;
 	}
 
+	vk.stats.upload_bytes += buffer_size;
+
 #ifdef USE_UPLOAD_QUEUE
 	if ( vk_wait_staging_buffer() ) {
 		// wait for vkQueueSubmit() completion before new upload
@@ -5253,22 +5485,27 @@ void vk_upload_image_data( image_t *image, int x, int y, int width, int height, 
 	// final transition after upload comleted
 	record_image_layout_transition( command_buffer, image->handle, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0, 0 );
 #else
-	if ( vk.staging_buffer.size < buffer_size ) {
-		vk_alloc_staging_buffer( buffer_size );
+	vk_upload_ensure_space( (VkDeviceSize)buffer_size );
+
+	for ( n = 0; n < num_regions; n++ ) {
+		regions[n].bufferOffset += vk.staging_buffer.offset;
 	}
 
-	Com_Memcpy( vk.staging_buffer.ptr, buf, buffer_size );
+	Com_Memcpy( vk.staging_buffer.ptr + vk.staging_buffer.offset, buf, buffer_size );
+	vk.staging_buffer.offset += buffer_size;
 
-	command_buffer = begin_command_buffer();
-	// record_buffer_memory_barrier( command_buffer, vk_world.staging_buffer, VK_WHOLE_SIZE, 0, VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_HOST_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT );
+	command_buffer = vk.upload_command_buffer;
+
 	if ( update ) {
 		record_image_layout_transition( command_buffer, image->handle, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 0, 0 );
 	} else {
 		record_image_layout_transition( command_buffer, image->handle, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_PIPELINE_STAGE_HOST_BIT, 0 );
 	}
+
 	qvkCmdCopyBufferToImage( command_buffer, vk.staging_buffer.handle, image->handle, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, num_regions, regions );
+
+	// final transition after upload completed
 	record_image_layout_transition( command_buffer, image->handle, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, 0, 0 );
-	end_command_buffer( command_buffer, __func__ );
 #endif
 
 	if ( buf != pixels ) {
@@ -7210,6 +7447,7 @@ static void vk_bind_vertex_buffers( uint32_t base, uint32_t count, const VkBuffe
 #ifdef USE_VBO
 void vk_draw_indexed( uint32_t indexCount, uint32_t firstIndex )
 {
+	vk.stats.draw_calls++;
 	qvkCmdDrawIndexed( vk.cmd->command_buffer, indexCount, 1, firstIndex, 0, 0 );
 }
 #endif
@@ -7523,8 +7761,10 @@ void vk_draw_geometry( Vk_Depth_Range depth_range, qboolean indexed ) {
 	} else
 #endif
 	if ( indexed ) {
+		vk.stats.draw_calls++;
 		qvkCmdDrawIndexed( vk.cmd->command_buffer, vk.cmd->num_indexes, 1, 0, 0, 0 );
 	} else {
+		vk.stats.draw_calls++;
 		qvkCmdDraw( vk.cmd->command_buffer, tess.numVertexes, 1, 0, 0 );
 	}
 }
@@ -7889,6 +8129,7 @@ _retry:
 
 	// other stats
 	vk.stats.push_size = 0;
+	vk.stats.draw_calls = 0;
 }
 
 
@@ -7929,7 +8170,9 @@ void vk_end_frame( void )
 	VkSemaphore waits[2], signals[2];
 	const VkPipelineStageFlags wait_dst_stage_mask[2] = {VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT};
 #else
-	const VkPipelineStageFlags wait_dst_stage_mask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+	VkSemaphore waits[2];
+	VkPipelineStageFlags wait_stages[2];
+	qboolean uploadSubmitted = qfalse;
 #endif
 	VkSubmitInfo submit_info;
 
@@ -7989,6 +8232,18 @@ void vk_end_frame( void )
 
 	VK_CHECK( qvkEndCommandBuffer( vk.cmd->command_buffer ) );
 
+#ifndef USE_UPLOAD_QUEUE
+	if ( !ri.CL_IsMinimized() ) {
+		uploadSubmitted = vk_upload_submit_for_frame();
+	} else {
+		vk_upload_flush( qtrue );
+	}
+
+	if ( vk.stats.draw_calls > vk.stats.draw_calls_max ) {
+		vk.stats.draw_calls_max = vk.stats.draw_calls;
+	}
+#endif
+
 	submit_info.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
 	submit_info.pNext = NULL;
 	submit_info.commandBufferCount = 1;
@@ -8028,9 +8283,16 @@ void vk_end_frame( void )
 			submit_info.pSignalSemaphores = &vk.swapchain_rendering_finished[ vk.cmd->swapchain_image_index ];
 		}
 #else
+		waits[0] = vk.cmd->image_acquired;
+		wait_stages[0] = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
 		submit_info.waitSemaphoreCount = 1;
-		submit_info.pWaitSemaphores = &vk.cmd->image_acquired;
-		submit_info.pWaitDstStageMask = &wait_dst_stage_mask;
+		submit_info.pWaitSemaphores = waits;
+		submit_info.pWaitDstStageMask = wait_stages;
+		if ( uploadSubmitted ) {
+			waits[1] = vk.upload_semaphore;
+			wait_stages[1] = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+			submit_info.waitSemaphoreCount = 2;
+		}
 		submit_info.signalSemaphoreCount = 1;
 		submit_info.pSignalSemaphores = &vk.swapchain_rendering_finished[ vk.cmd->swapchain_image_index ];
 #endif
@@ -8043,6 +8305,11 @@ void vk_end_frame( void )
 	}
 
 	VK_CHECK( qvkQueueSubmit( vk.queue, 1, &submit_info, vk.cmd->rendering_finished_fence ) );
+#ifndef USE_UPLOAD_QUEUE
+	if ( uploadSubmitted ) {
+		vk.upload_semaphore_pending = qfalse;
+	}
+#endif
 	vk.cmd->waitForFence = qtrue;
 
 	// presentation may take undefined time to complete, we can't measure it in a reliable way
