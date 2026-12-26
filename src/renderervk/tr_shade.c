@@ -2000,6 +2000,9 @@ void VK_LightingPass( void )
 	cullType_t cull;
 	int abs_light;
 	int stage, bundle;
+	int poly;
+	int stageEnv;
+	vec4_t color;
 
 	stage = R_GetDlightStage( tess.shader, &bundle );
 	if ( stage < 0 )
@@ -2033,16 +2036,18 @@ void VK_LightingPass( void )
 	}
 
 	abs_light = /* (pStage->stateBits & GLS_ATEST_BITS) && */ (cull == CT_TWO_SIDED) ? 1 : 0;
+	poly = tess.shader->polygonOffset ? 1 : 0;
+	stageEnv = ( pStage->tessFlags & TESS_ENV ) ? 1 : 0;
 
 	if ( fog_stage )
 		vk_update_descriptor( VK_DESC_FOG_DLIGHT, tr.fogImage->descriptor );
 
 	if ( tess.light->flags & REF_DIRECTED_DLIGHT )
-		pipeline = vk.dlight_dir_pipelines_x[cull][tess.shader->polygonOffset][fog_stage][abs_light];
+		pipeline = vk.dlight_dir_pipelines_x[cull][poly][fog_stage][abs_light];
 	else if ( tess.light->linear )
-		pipeline = vk.dlight1_pipelines_x[cull][tess.shader->polygonOffset][fog_stage][abs_light];
+		pipeline = vk.dlight1_pipelines_x[cull][poly][fog_stage][abs_light];
 	else
-		pipeline = vk.dlight_pipelines_x[cull][tess.shader->polygonOffset][fog_stage][abs_light];
+		pipeline = vk.dlight_pipelines_x[cull][poly][fog_stage][abs_light];
 
 	GL_SelectTexture( 0 );
 	R_BindAnimatedImage( &pStage->bundle[ bundle ] );
@@ -2052,6 +2057,75 @@ void VK_LightingPass( void )
 #endif
 	{
 		R_ComputeTexCoords( bundle, &pStage->bundle[ bundle ] );
+	}
+
+	if ( tess.numSkinDraws > 0 ) {
+		int i;
+
+		if ( tess.light->flags & REF_DIRECTED_DLIGHT )
+			pipeline = vk.dlight_dir_skin_pipelines_x[cull][poly][fog_stage][abs_light];
+		else if ( tess.light->linear )
+			pipeline = vk.dlight1_skin_pipelines_x[cull][poly][fog_stage][abs_light];
+		else
+			pipeline = vk.dlight_skin_pipelines_x[cull][poly][fog_stage][abs_light];
+
+		color[0] = color[1] = color[2] = color[3] = 1.0f;
+		vk_bind_pipeline( pipeline );
+		vk_skin_set_stage_params( color, 0, stageEnv );
+		vk_bind_index();
+		for ( i = 0; i < tess.numSkinDraws; i++ ) {
+			const vkSkinDraw_t *draw = &tess.skinDraws[i];
+
+			vk_bind_skin_uniform( draw->bone_offset );
+			vk_draw_skin_geometry( draw->num_indexes, draw->first_index, draw->first_vertex, tess.depthRange );
+		}
+		return;
+	}
+
+	if ( tess.numMd3GpuDraws > 0 ) {
+		int i;
+
+		if ( tess.light->flags & REF_DIRECTED_DLIGHT )
+			pipeline = vk.dlight_dir_md3_pipelines_x[cull][poly][fog_stage][abs_light];
+		else if ( tess.light->linear )
+			pipeline = vk.dlight1_md3_pipelines_x[cull][poly][fog_stage][abs_light];
+		else
+			pipeline = vk.dlight_md3_pipelines_x[cull][poly][fog_stage][abs_light];
+
+		color[0] = color[1] = color[2] = color[3] = 1.0f;
+		vk_bind_pipeline( pipeline );
+		vk_bind_skin_uniform( tess.md3GpuLightOffset );
+		for ( i = 0; i < tess.numMd3GpuDraws; i++ ) {
+			const vkMd3GpuDraw_t *draw = &tess.md3GpuDraws[i];
+
+			vk_md3_set_stage_params( color, 0, draw->flags, draw->backlerp, stageEnv );
+			if ( !vk_bind_md3_gpu_geometry( draw->new_offset, draw->old_offset, draw->st0_offset,
+				draw->new_comp_offset, draw->old_comp_offset ) ) {
+				continue;
+			}
+			vk_draw_md3_gpu_geometry( draw->num_indexes, draw->index_offset, tess.depthRange );
+		}
+		return;
+	}
+
+	if ( tess.numMd3Draws > 0 ) {
+		int i;
+
+		vk_bind_pipeline( pipeline );
+		for ( i = 0; i < tess.numMd3Draws; i++ ) {
+			const vkMd3Draw_t *draw = &tess.md3Draws[i];
+
+			if ( !vk_bind_md3_lighting_geometry( draw->vertex_offset, draw->st0_offset, draw->normal_offset ) ) {
+				continue;
+			}
+			vk_draw_md3_geometry( draw->num_indexes, draw->index_offset, tess.depthRange );
+		}
+		if ( tess.numVertexes > 0 && tess.numIndexes > 0 ) {
+			vk_bind_index();
+			vk_bind_lighting( stage, bundle );
+			vk_draw_geometry( tess.depthRange, qtrue );
+		}
+		return;
 	}
 
 	vk_bind_pipeline( pipeline );

@@ -327,6 +327,8 @@ function(_vulkan_shader_add_template_variants)
     # after the foliage batch so existing shader data ordering stays stable).
     _vulkan_shader_add_task("skin_vert" "skin_vert.tmpl" "vert" "" "-")
     _vulkan_shader_add_task("md3_vert" "md3_vert.tmpl" "vert" "" "-")
+    _vulkan_shader_add_task("skin_light_vert" "skin_vert.tmpl" "vert" "-DUSE_LIGHTING" "-")
+    _vulkan_shader_add_task("md3_light_vert" "md3_vert.tmpl" "vert" "-DUSE_LIGHTING" "-")
 endfunction()
 
 # Register the shader build step for target and make it consume the

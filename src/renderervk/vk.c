@@ -4213,6 +4213,25 @@ qboolean vk_bind_md3_geometry( uint32_t flags, uint32_t vertex_offset, uint32_t 
 }
 
 
+qboolean vk_bind_md3_lighting_geometry( uint32_t vertex_offset, uint32_t st0_offset, uint32_t normal_offset )
+{
+	VkBuffer bufs[3];
+	VkDeviceSize offsets[3];
+
+	if ( !vk.md3StaticEnabled || vk.md3.buffer == VK_NULL_HANDLE || vk.cmd == NULL ||
+		vertex_offset >= vk.md3.size || st0_offset >= vk.md3.size || normal_offset >= vk.md3.size ) {
+		return qfalse;
+	}
+
+	bufs[0] = bufs[1] = bufs[2] = vk.md3.buffer;
+	offsets[0] = vertex_offset;
+	offsets[1] = st0_offset;
+	offsets[2] = normal_offset;
+	vk_bind_vertex_buffers( 0, 3, bufs, offsets );
+	return qtrue;
+}
+
+
 void vk_draw_md3_geometry( uint32_t numIndexes, uint32_t indexOffset, Vk_Depth_Range depth_range )
 {
 	if ( !vk.md3StaticEnabled || vk.md3.buffer == VK_NULL_HANDLE || numIndexes == 0 ) {
@@ -4631,12 +4650,16 @@ static void vk_create_shader_modules( void )
 	vk.modules.color_vs_foliage = SHADER_MODULE( color_vert_foliage );
 	vk.modules.skin_vs = SHADER_MODULE( skin_vert );
 	vk.modules.md3_vs = SHADER_MODULE( md3_vert );
+	vk.modules.skin_light_vs = SHADER_MODULE( skin_light_vert );
+	vk.modules.md3_light_vs = SHADER_MODULE( md3_light_vert );
 
 	SET_OBJECT_NAME( vk.modules.color_vs, "single-color vertex module", VK_DEBUG_REPORT_OBJECT_TYPE_SHADER_MODULE_EXT );
 	SET_OBJECT_NAME( vk.modules.color_vs_foliage, "instanced foliage single-color vertex module", VK_DEBUG_REPORT_OBJECT_TYPE_SHADER_MODULE_EXT );
 	SET_OBJECT_NAME( vk.modules.color_fs, "single-color fragment module", VK_DEBUG_REPORT_OBJECT_TYPE_SHADER_MODULE_EXT );
 	SET_OBJECT_NAME( vk.modules.skin_vs, "GPU-skinned MDM vertex module", VK_DEBUG_REPORT_OBJECT_TYPE_SHADER_MODULE_EXT );
 	SET_OBJECT_NAME( vk.modules.md3_vs, "GPU-interpolated MD3/MDC vertex module", VK_DEBUG_REPORT_OBJECT_TYPE_SHADER_MODULE_EXT );
+	SET_OBJECT_NAME( vk.modules.skin_light_vs, "GPU-skinned MDM lighting vertex module", VK_DEBUG_REPORT_OBJECT_TYPE_SHADER_MODULE_EXT );
+	SET_OBJECT_NAME( vk.modules.md3_light_vs, "GPU-interpolated MD3/MDC lighting vertex module", VK_DEBUG_REPORT_OBJECT_TYPE_SHADER_MODULE_EXT );
 
 	vk.modules.fog_vs = SHADER_MODULE( fog_vert_spv );
 	vk.modules.fog_vs_foliage = SHADER_MODULE( fog_vert_foliage );
@@ -4813,6 +4836,31 @@ static void vk_alloc_persistent_pipelines( void )
 						// BSP directed lights scale the already-lit framebuffer
 						def.state_bits = GLS_SRCBLEND_DST_COLOR | GLS_DSTBLEND_ONE | GLS_DEPTHFUNC_EQUAL;
 						vk.dlight_dir_pipelines_x[i][j][k][l] = vk_find_pipeline_ext( 0, &def, qfalse );
+
+						if ( vk.maxBoundDescriptorSets >= VK_DESC_COUNT ) {
+							def.skin = qtrue;
+							def.md3 = qfalse;
+							def.shader_type = TYPE_SIGNLE_TEXTURE_LIGHTING;
+							def.state_bits = GLS_SRCBLEND_ONE | GLS_DSTBLEND_ONE | GLS_DEPTHFUNC_EQUAL;
+							vk.dlight_skin_pipelines_x[i][j][k][l] = vk_find_pipeline_ext( 0, &def, qfalse );
+							def.shader_type = TYPE_SIGNLE_TEXTURE_LIGHTING_LINEAR;
+							vk.dlight1_skin_pipelines_x[i][j][k][l] = vk_find_pipeline_ext( 0, &def, qfalse );
+							def.shader_type = TYPE_SIGNLE_TEXTURE_LIGHTING_DIRECTED;
+							def.state_bits = GLS_SRCBLEND_DST_COLOR | GLS_DSTBLEND_ONE | GLS_DEPTHFUNC_EQUAL;
+							vk.dlight_dir_skin_pipelines_x[i][j][k][l] = vk_find_pipeline_ext( 0, &def, qfalse );
+
+							def.skin = qfalse;
+							def.md3 = qtrue;
+							def.shader_type = TYPE_SIGNLE_TEXTURE_LIGHTING;
+							def.state_bits = GLS_SRCBLEND_ONE | GLS_DSTBLEND_ONE | GLS_DEPTHFUNC_EQUAL;
+							vk.dlight_md3_pipelines_x[i][j][k][l] = vk_find_pipeline_ext( 0, &def, qfalse );
+							def.shader_type = TYPE_SIGNLE_TEXTURE_LIGHTING_LINEAR;
+							vk.dlight1_md3_pipelines_x[i][j][k][l] = vk_find_pipeline_ext( 0, &def, qfalse );
+							def.shader_type = TYPE_SIGNLE_TEXTURE_LIGHTING_DIRECTED;
+							def.state_bits = GLS_SRCBLEND_DST_COLOR | GLS_DSTBLEND_ONE | GLS_DEPTHFUNC_EQUAL;
+							vk.dlight_dir_md3_pipelines_x[i][j][k][l] = vk_find_pipeline_ext( 0, &def, qfalse );
+							def.md3 = qfalse;
+						}
 					}
 				}
 			}
@@ -6704,6 +6752,8 @@ void vk_shutdown( refShutdownCode_t code )
 	qvkDestroyShaderModule( vk.device, vk.modules.color_vs_foliage, NULL );
 	qvkDestroyShaderModule( vk.device, vk.modules.skin_vs, NULL );
 	qvkDestroyShaderModule( vk.device, vk.modules.md3_vs, NULL );
+	qvkDestroyShaderModule( vk.device, vk.modules.skin_light_vs, NULL );
+	qvkDestroyShaderModule( vk.device, vk.modules.md3_light_vs, NULL );
 
 	qvkDestroyShaderModule(vk.device, vk.modules.fog_vs, NULL);
 	qvkDestroyShaderModule(vk.device, vk.modules.fog_vs_foliage, NULL);
@@ -8073,25 +8123,35 @@ VkPipeline create_pipeline( const Vk_Pipeline_Def *def, renderPass_t renderPassI
 	}
 
 	if ( def->skin ) {
-		if ( def->shader_type != TYPE_FOG_ONLY &&
-			def->shader_type != TYPE_SIGNLE_TEXTURE &&
-			def->shader_type != TYPE_SIGNLE_TEXTURE_IDENTITY &&
-			def->shader_type != TYPE_SIGNLE_TEXTURE_FIXED_COLOR &&
-			def->shader_type != TYPE_SIGNLE_TEXTURE_ENT_COLOR ) {
+		if ( def->shader_type == TYPE_SIGNLE_TEXTURE_LIGHTING ||
+			def->shader_type == TYPE_SIGNLE_TEXTURE_LIGHTING_LINEAR ||
+			def->shader_type == TYPE_SIGNLE_TEXTURE_LIGHTING_DIRECTED ) {
+			vs_module = &vk.modules.skin_light_vs;
+		} else if ( def->shader_type == TYPE_FOG_ONLY ||
+			def->shader_type == TYPE_SIGNLE_TEXTURE ||
+			def->shader_type == TYPE_SIGNLE_TEXTURE_IDENTITY ||
+			def->shader_type == TYPE_SIGNLE_TEXTURE_FIXED_COLOR ||
+			def->shader_type == TYPE_SIGNLE_TEXTURE_ENT_COLOR ) {
+			vs_module = &vk.modules.skin_vs;
+		} else {
 			return VK_NULL_HANDLE;
 		}
-		vs_module = &vk.modules.skin_vs;
 	}
 
 	if ( def->md3 ) {
-		if ( def->shader_type != TYPE_FOG_ONLY &&
-			def->shader_type != TYPE_SIGNLE_TEXTURE &&
-			def->shader_type != TYPE_SIGNLE_TEXTURE_IDENTITY &&
-			def->shader_type != TYPE_SIGNLE_TEXTURE_FIXED_COLOR &&
-			def->shader_type != TYPE_SIGNLE_TEXTURE_ENT_COLOR ) {
+		if ( def->shader_type == TYPE_SIGNLE_TEXTURE_LIGHTING ||
+			def->shader_type == TYPE_SIGNLE_TEXTURE_LIGHTING_LINEAR ||
+			def->shader_type == TYPE_SIGNLE_TEXTURE_LIGHTING_DIRECTED ) {
+			vs_module = &vk.modules.md3_light_vs;
+		} else if ( def->shader_type == TYPE_FOG_ONLY ||
+			def->shader_type == TYPE_SIGNLE_TEXTURE ||
+			def->shader_type == TYPE_SIGNLE_TEXTURE_IDENTITY ||
+			def->shader_type == TYPE_SIGNLE_TEXTURE_FIXED_COLOR ||
+			def->shader_type == TYPE_SIGNLE_TEXTURE_ENT_COLOR ) {
+			vs_module = &vk.modules.md3_vs;
+		} else {
 			return VK_NULL_HANDLE;
 		}
-		vs_module = &vk.modules.md3_vs;
 	}
 
 	if ( def->fog_stage ) {

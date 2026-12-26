@@ -1087,7 +1087,13 @@ static qboolean RB_Md3StaticAllowed( void ) {
 	}
 #ifdef USE_PMLIGHT
 	if ( tess.dlightPass ) {
-		return qfalse;
+		int stage, bundle;
+
+		stage = R_GetDlightStage( tess.shader, &bundle );
+		if ( stage < 0 || !tess.xstages || !tess.xstages[stage] ||
+			tess.xstages[stage]->bundle[bundle].tcGen != TCGEN_TEXTURE ) {
+			return qfalse;
+		}
 	}
 #endif
 #ifdef USE_LEGACY_DLIGHTS
@@ -1112,11 +1118,6 @@ static qboolean RB_Md3GpuAllowed( void ) {
 		r_shownormals->integer || r_lightmap->integer ) {
 		return qfalse;
 	}
-#ifdef USE_PMLIGHT
-	if ( tess.dlightPass ) {
-		return qfalse;
-	}
-#endif
 #ifdef USE_LEGACY_DLIGHTS
 	if ( tess.dlightBits ) {
 		return qfalse;

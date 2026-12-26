@@ -5,6 +5,8 @@
 // as vertex streams.  Stage color and interpolation parameters are per-stage
 // push constants; entity lighting and the sin/anormal tables are in descriptor
 // set 5, reusing the skin uniform block layout.
+// USE_LIGHTING emits the per-pixel dlight pass interface (light_vert/light_frag)
+// instead of the stage color/UV outputs.
 
 layout(push_constant) uniform Transform {
 	mat4 mvp;
@@ -42,10 +44,18 @@ layout(location = 2) in vec2 inUV;
 layout(location = 3) in uint inNewComp; // MDC compressed frame: 3 x 8-bit offset, anormal index
 layout(location = 4) in uint inOldComp;
 
+#ifdef USE_LIGHTING
+layout(location = 0) out vec2 frag_tex_coord;
+layout(location = 1) out vec3 N;
+layout(location = 2) out vec4 L;
+layout(location = 3) out vec4 V;
+layout(location = 4) out vec2 fog_tex_coord;
+#else
 layout(location = 0) out vec4 frag_color0;
 layout(location = 1) out vec2 frag_tex_coord0;
 layout(location = 4) out vec2 fog_tex_coord;
 layout(location = 7) out float fog_eye_depth;
+#endif
 
 #define MD3_FLAG_MDC      1
 #define MD3_FLAG_NEW_COMP 2
@@ -148,6 +158,40 @@ void main() {
 		}
 	}
 
+	vec2 uv = inUV;
+	if ( md3Params.w > 0.5 ) {
+		vec3 viewer = md3.env[0].xyz - pos;
+		float len2 = dot( viewer, viewer );
+		if ( len2 > 0.0 ) {
+			viewer *= inversesqrt( len2 );
+		}
+		float d2 = 2.0 * dot( normal, viewer );
+		vec3 reflected = normal * d2 - viewer;
+		uv = vec2(
+			md3.env[0].w + dot( reflected, md3.env[1].xyz ),
+			md3.env[1].w - dot( reflected, md3.env[2].xyz ) );
+	}
+
+	float fogS = dot( pos, fogDistanceVector.xyz ) + fogDistanceVector.w;
+	float fogT = dot( pos, fogDepthVector.xyz ) + fogDepthVector.w;
+	if ( fogEyeT.y == 1.0 ) {
+		fogT = ( fogT < 0.0 ) ? ( 1.0 / 32.0 ) : ( 31.0 / 32.0 );
+	} else {
+		fogT = ( fogT < 1.0 ) ? ( 1.0 / 32.0 ) : ( 1.0 / 32.0 + ( 30.0 / 32.0 * fogT ) / ( fogT - fogEyeT.x ) );
+	}
+	fog_tex_coord = vec2( fogS, fogT );
+	gl_Position = mvp * vec4( pos, 1.0 );
+
+#ifdef USE_LIGHTING
+	frag_tex_coord = uv;
+	N = normal;
+	if ( lightColor.w == 0.0 ) {
+		L = vec4( normalize( lightPos.xyz ), 0.0 );
+	} else {
+		L = lightPos - vec4( pos, 1.0 );
+	}
+	V = eyePos - vec4( pos, 1.0 );
+#else
 	vec4 color;
 	if ( md3Params.x > 0.5 ) {
 		int dp = int( floor( 64.0 * dot( normal, md3.lightDir.xyz ) + 0.5 ) );
@@ -164,31 +208,8 @@ void main() {
 		color = stageColor;
 	}
 
-	vec2 uv = inUV;
-	if ( md3Params.w > 0.5 ) {
-		vec3 viewer = md3.env[0].xyz - pos;
-		float len2 = dot( viewer, viewer );
-		if ( len2 > 0.0 ) {
-			viewer *= inversesqrt( len2 );
-		}
-		float d2 = 2.0 * dot( normal, viewer );
-		vec3 reflected = normal * d2 - viewer;
-		uv = vec2(
-			md3.env[0].w + dot( reflected, md3.env[1].xyz ),
-			md3.env[1].w - dot( reflected, md3.env[2].xyz ) );
-	}
-
 	frag_color0 = color;
 	frag_tex_coord0 = uv;
-	gl_Position = mvp * vec4( pos, 1.0 );
 	fog_eye_depth = abs( dot( pos - eyePos.xyz, glFogView.xyz ) );
-
-	float fogS = dot( pos, fogDistanceVector.xyz ) + fogDistanceVector.w;
-	float fogT = dot( pos, fogDepthVector.xyz ) + fogDepthVector.w;
-	if ( fogEyeT.y == 1.0 ) {
-		fogT = ( fogT < 0.0 ) ? ( 1.0 / 32.0 ) : ( 31.0 / 32.0 );
-	} else {
-		fogT = ( fogT < 1.0 ) ? ( 1.0 / 32.0 ) : ( 1.0 / 32.0 + ( 30.0 / 32.0 * fogT ) / ( fogT - fogEyeT.x ) );
-	}
-	fog_tex_coord = vec2( fogS, fogT );
+#endif
 }

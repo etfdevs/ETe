@@ -398,6 +398,7 @@ vkSkinUniform_t *VK_AllocMd3Uniform( uint32_t *offset );
 void vk_md3_set_stage_params( const vec4_t color, int mode, uint32_t flags, float backlerp, int env );
 qboolean vk_bind_md3_geometry( uint32_t flags, uint32_t vertex_offset, uint32_t st0_offset, uint32_t normal_offset,
 	const color4ub_t *colors[3], int num_vertices );
+qboolean vk_bind_md3_lighting_geometry( uint32_t vertex_offset, uint32_t st0_offset, uint32_t normal_offset );
 void vk_draw_md3_geometry( uint32_t numIndexes, uint32_t indexOffset, Vk_Depth_Range depth_range );
 qboolean vk_bind_md3_gpu_geometry( uint32_t new_offset, uint32_t old_offset, uint32_t st0_offset,
 	uint32_t new_comp_offset, uint32_t old_comp_offset );
@@ -695,6 +696,8 @@ typedef struct {
 		VkShaderModule color_vs_foliage;
 		VkShaderModule skin_vs;
 		VkShaderModule md3_vs;
+		VkShaderModule skin_light_vs;
+		VkShaderModule md3_light_vs;
 
 		VkShaderModule bloom_fs;
 		VkShaderModule blur_fs;
@@ -756,6 +759,12 @@ typedef struct {
 	uint32_t dlight_pipelines_x[3][2][2][2];
 	uint32_t dlight1_pipelines_x[3][2][2][2];
 	uint32_t dlight_dir_pipelines_x[3][2][2][2];
+	uint32_t dlight_skin_pipelines_x[3][2][2][2];
+	uint32_t dlight1_skin_pipelines_x[3][2][2][2];
+	uint32_t dlight_dir_skin_pipelines_x[3][2][2][2];
+	uint32_t dlight_md3_pipelines_x[3][2][2][2];
+	uint32_t dlight1_md3_pipelines_x[3][2][2][2];
+	uint32_t dlight_dir_md3_pipelines_x[3][2][2][2];
 #endif
 
 	// debug visualization pipelines

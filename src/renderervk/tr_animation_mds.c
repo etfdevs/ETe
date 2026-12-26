@@ -1268,11 +1268,6 @@ static qboolean RB_MDS_SurfaceAnimGPU( mdsSurface_t *surface, const mdsHeader_t 
 	{
 		return qfalse;
 	}
-#ifdef USE_PMLIGHT
-	if ( tess.dlightPass ) {
-		return qfalse;
-	}
-#endif
 #ifdef USE_LEGACY_DLIGHTS
 	if ( tess.dlightBits ) {
 		return qfalse;
