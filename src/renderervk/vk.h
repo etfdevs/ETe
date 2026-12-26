@@ -200,6 +200,7 @@ typedef struct {
 	} color;
 	qboolean foliage; // instanced foliage vertex layout/shader variant
 	qboolean skin; // GPU-skinned MDM vertex layout/shader
+	qboolean md3; // GPU-interpolated MD3/MDC vertex layout/shader
 } Vk_Pipeline_Def;
 
 typedef struct VK_Pipeline {
@@ -232,6 +233,7 @@ typedef struct {
 	uint32_t color;
 	int32_t foliage;
 	int32_t skin;
+	int32_t md3;
 } Vk_Pipeline_Key;
 
 // this structure must be in sync with shader uniforms!
@@ -301,7 +303,8 @@ typedef struct {
 } vkSkinVertex_t;
 
 // Per-draw block bound at descriptor set 5 (dynamic uniform buffer):
-// std140-compatible layout, must match skin_vert.tmpl.
+// std140-compatible layout, must match skin_vert.tmpl.  md3_vert.tmpl reuses
+// the boneRows storage for the sin lookup and compressed normal tables.
 typedef struct {
 	vec4_t lightDir;
 	uint32_t lightTable[VK_SKIN_LIGHT_TABLE_SIZE];
@@ -385,12 +388,17 @@ void vk_bind_skin_uniform( uint32_t offset );
 void vk_skin_set_stage_params( const vec4_t color, int mode );
 void vk_draw_skin_geometry( uint32_t numIndexes, uint32_t firstIndex, int firstVertex, Vk_Depth_Range depth_range );
 
-// Static MD3 geometry cache
+// Static MD3/MDC geometry cache and GPU frame interpolation
 void VK_ResetMd3Cache( void );
 qboolean VK_UploadMd3Cache( const void *data, int size, uint32_t *base_offset );
+vkSkinUniform_t *VK_AllocMd3Uniform( uint32_t *offset );
+void vk_md3_set_stage_params( const vec4_t color, int mode, uint32_t flags, float backlerp );
 qboolean vk_bind_md3_geometry( uint32_t flags, uint32_t vertex_offset, uint32_t st0_offset,
 	const color4ub_t *colors[3], int num_vertices );
 void vk_draw_md3_geometry( uint32_t numIndexes, uint32_t indexOffset, Vk_Depth_Range depth_range );
+qboolean vk_bind_md3_gpu_geometry( uint32_t new_offset, uint32_t old_offset, uint32_t st0_offset,
+	uint32_t new_comp_offset, uint32_t old_comp_offset );
+void vk_draw_md3_gpu_geometry( uint32_t numIndexes, uint32_t indexOffset, Vk_Depth_Range depth_range );
 
 uint32_t vk_tess_index( uint32_t numIndexes, const void *src );
 void vk_bind_index_buffer( VkBuffer buffer, uint32_t offset );
@@ -620,8 +628,9 @@ typedef struct {
 		int				num_vertices;
 	} skin;
 
-	// Static single-frame MD3 geometry cache
+	// Static MD3/MDC geometry and raw animation frame cache
 	qboolean md3StaticEnabled;
+	qboolean md3GpuEnabled;
 	struct {
 		VkBuffer		buffer;
 		VkDeviceMemory	memory;
@@ -645,6 +654,8 @@ typedef struct {
 		uint32_t skin_indexes;
 		uint32_t md3_draws;
 		uint32_t md3_indexes;
+		uint32_t md3_gpu_draws;
+		uint32_t md3_gpu_indexes;
 		uint64_t upload_bytes;
 		uint32_t upload_batches;
 		uint32_t upload_waits;
@@ -680,6 +691,7 @@ typedef struct {
 		VkShaderModule color_vs;
 		VkShaderModule color_vs_foliage;
 		VkShaderModule skin_vs;
+		VkShaderModule md3_vs;
 
 		VkShaderModule bloom_fs;
 		VkShaderModule blur_fs;

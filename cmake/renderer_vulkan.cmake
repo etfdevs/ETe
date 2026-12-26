@@ -59,6 +59,7 @@ if(MSVC)
 		"${SOURCE_DIR}/renderervk/shaders/gen_vert.tmpl"
 		"${SOURCE_DIR}/renderervk/shaders/light_frag.tmpl"
 		"${SOURCE_DIR}/renderervk/shaders/light_vert.tmpl"
+		"${SOURCE_DIR}/renderervk/shaders/md3_vert.tmpl"
 	)
 
 	set_property(SOURCE ${RENDERER_VULKAN_SHADER_SOURCES} APPEND PROPERTY VS_SETTINGS "ExcludedFromBuild=true" HEADER_FILE_ONLY ON)

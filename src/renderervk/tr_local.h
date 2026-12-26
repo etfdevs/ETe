@@ -402,7 +402,9 @@ typedef struct {
 	uint32_t		vk_foliage_mirror_pipeline[2];
 	uint32_t		vk_skin_pipeline; // GPU-skinned MDM, unfogged
 	uint32_t		vk_skin_mirror_pipeline;
-	uint32_t		vkMd3TessFlags; // unoptimized vertex attributes for static MD3 path
+	uint32_t		vk_md3_pipeline; // GPU-interpolated MD3/MDC, unfogged
+	uint32_t		vk_md3_mirror_pipeline;
+	uint32_t		vkMd3TessFlags; // unoptimized vertex attributes for static MD3/MDC path
 
 	uint32_t		vk_pipeline_df; // depthFragment
 	uint32_t		vk_mirror_pipeline_df;
@@ -499,7 +501,8 @@ typedef struct shader_s {
 #endif
 	qboolean	fogCollapse;
 	qboolean	vkSkinnable; // MDM surfaces can be skinned in the vertex shader
-	qboolean	vkMd3Static; // single-frame MD3 surfaces can use the static model cache
+	qboolean	vkMd3Static; // static-pose MD3/MDC surfaces can use the model cache
+	qboolean	vkMd3Gpu; // animated MD3/MDC surfaces can be interpolated in the vertex shader
 	int			tessFlags;
 
 #ifdef USE_VBO
@@ -1207,13 +1210,23 @@ typedef union {
 } model_u;
 
 #ifdef USE_VULKAN
-// Per MD3 surface geometry cached in the static model buffer.
+// Per MD3/MDC surface geometry cached in the static model buffer.  Static
+// poses store decoded frame-0 xyz data for fixed-function-style stage
+// pipelines; animated surfaces store raw MD3/MDC frames for md3_vert.
 typedef struct {
-	uint32_t	vertex_offset; // start of the vec4 xyz array
+	uint32_t	vertex_offset; // static: start of the vec4 xyz array
 	uint32_t	st0_offset;    // start of the vec2 texture coord array
 	uint32_t	index_offset;  // start of the uint32 index array
+	uint32_t	xyz_offset;    // animated: start of raw md3XyzNormal_t frames
+	uint32_t	comp_offset;   // animated MDC: start of raw mdcXyzCompressed_t frames
 	int			num_vertices;
 	int			num_indexes;
+	int			num_frames;       // MD3 surface frames / MDC header frames
+	int			num_base_frames;  // MD3 frames / MDC base frames
+	int			num_comp_frames;  // MDC compressed frames
+	qboolean	static_valid;
+	qboolean	anim_valid;
+	const vec3_t *static_normals; // decoded static-pose normals for diffuse lighting
 } vkMd3CacheSurface_t;
 #endif
 
@@ -1234,7 +1247,7 @@ typedef struct model_s {
 	// MDM/MDS: per surface, first vertex in the Vulkan skin buffer (-1 = CPU)
 	int *vkSkinFirstVertex;
 #ifdef USE_VULKAN
-	// MD3: per LOD and surface, cached static geometry (NULL if not cached)
+	// MD3/MDC: per LOD and surface, cached static/animated geometry
 	vkMd3CacheSurface_t *vkMd3Cache[MD3_MAX_LODS];
 #endif
 } model_t;
@@ -1639,6 +1652,7 @@ extern cvar_t	*r_renderScale;
 extern cvar_t	*r_vkPipelineCache;
 extern cvar_t	*r_vkGpuSkin;
 extern cvar_t	*r_vkStaticMd3;
+extern cvar_t	*r_vkGpuMd3;
 #endif
 
 //extern cvar_t	*r_dlightBacks;			// dlight non-facing surfaces for continuity
@@ -1912,13 +1926,29 @@ typedef struct {
 
 #define MAX_VK_MD3_DRAWS 32
 typedef struct {
-	const md3XyzNormal_t	*normals; // frame 0 compressed xyz/normals for static color generation
+	const vec3_t	*normals; // decoded static-pose normals for diffuse lighting
 	uint32_t	vertex_offset;
 	uint32_t	st0_offset;
 	uint32_t	index_offset;
 	int			num_vertices;
 	int			num_indexes;
 } vkMd3Draw_t;
+
+#define MAX_VK_MD3_GPU_DRAWS 32
+#define VK_MD3_FLAG_MDC      1
+#define VK_MD3_FLAG_NEW_COMP 2
+#define VK_MD3_FLAG_OLD_COMP 4
+typedef struct {
+	uint32_t	new_offset;
+	uint32_t	old_offset;
+	uint32_t	st0_offset;
+	uint32_t	index_offset;
+	uint32_t	new_comp_offset;
+	uint32_t	old_comp_offset;
+	uint32_t	flags;
+	float		backlerp;
+	int			num_indexes;
+} vkMd3GpuDraw_t;
 #endif
 
 typedef struct shaderCommands_s
@@ -1963,6 +1993,10 @@ typedef struct shaderCommands_s
 	int numSkinDraws;
 	vkMd3Draw_t md3Draws[MAX_VK_MD3_DRAWS];
 	int numMd3Draws;
+	vkMd3GpuDraw_t md3GpuDraws[MAX_VK_MD3_GPU_DRAWS];
+	int numMd3GpuDraws;
+	uint32_t md3GpuLightOffset;
+	qboolean md3GpuLightValid;
 #endif
 
 	// info extracted from current shader

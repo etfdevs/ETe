@@ -32,6 +32,9 @@ static qboolean R_LoadMD3( model_t *mod, int lod, void *buffer, int fileSize, co
 static qboolean R_LoadMDS( model_t *mod, void *buffer, int fileSize, const char *name );
 static qboolean R_LoadMDM( model_t *mod, void *buffer, int fileSize, const char *name );
 static qboolean R_LoadMDX( model_t *mod, void *buffer, int fileSize, const char *name );
+#ifdef USE_VULKAN
+static void R_LoadMDCStaticCache( model_t *mod, int lod, mdcHeader_t *hdr );
+#endif
 
 /*
 ====================
@@ -904,6 +907,10 @@ static qboolean R_LoadMDC( model_t *mod, int lod, void *buffer, int fileSize, co
 		surf = ( mdcSurface_t * )( (byte *)surf + surf->ofsEnd );
 	}
 
+#ifdef USE_VULKAN
+	R_LoadMDCStaticCache( mod, lod, hdr );
+#endif
+
 	return qtrue;
 }
 
@@ -911,24 +918,168 @@ static qboolean R_LoadMDC( model_t *mod, int lod, void *buffer, int fileSize, co
 //-------------------------------------------------------------------------------
 
 #ifdef USE_VULKAN
+static qboolean R_MD3CacheTrianglesValid( const md3Triangle_t *tri, int numTriangles, int numVerts ) {
+	int j;
+
+	for ( j = 0; j < numTriangles; j++ ) {
+		if ( tri[j].indexes[0] >= (uint32_t)numVerts ||
+			tri[j].indexes[1] >= (uint32_t)numVerts ||
+			tri[j].indexes[2] >= (uint32_t)numVerts ) {
+			return qfalse;
+		}
+	}
+
+	return qtrue;
+}
+
+static qboolean R_MDC_SurfaceBoundsValid( const mdcSurface_t *surf, const mdcHeader_t *hdr ) {
+	uint64_t end = surf->ofsEnd;
+	uint64_t bytes;
+
+	if ( surf->numVerts <= 0 || surf->numTriangles <= 0 || surf->numBaseFrames <= 0 ||
+		surf->numCompFrames < 0 || hdr->numFrames < 1 ) {
+		return qfalse;
+	}
+
+	if ( (uint64_t)surf->ofsTriangles + (uint64_t)surf->numTriangles * sizeof( md3Triangle_t ) > end ) {
+		return qfalse;
+	}
+	if ( (uint64_t)surf->ofsSt + (uint64_t)surf->numVerts * sizeof( md3St_t ) > end ) {
+		return qfalse;
+	}
+	bytes = (uint64_t)surf->numBaseFrames * surf->numVerts * sizeof( md3XyzNormal_t );
+	if ( (uint64_t)surf->ofsXyzNormals + bytes > end ) {
+		return qfalse;
+	}
+	if ( surf->numCompFrames > 0 ) {
+		bytes = (uint64_t)surf->numCompFrames * surf->numVerts * sizeof( mdcXyzCompressed_t );
+		if ( (uint64_t)surf->ofsXyzCompressed + bytes > end ) {
+			return qfalse;
+		}
+	}
+	if ( (uint64_t)surf->ofsFrameBaseFrames + (uint64_t)hdr->numFrames * sizeof( short ) > end ||
+		(uint64_t)surf->ofsFrameCompFrames + (uint64_t)hdr->numFrames * sizeof( short ) > end ) {
+		return qfalse;
+	}
+
+	return qtrue;
+}
+
+static qboolean R_MDC_SurfaceFramesValid( const mdcSurface_t *surf, const mdcHeader_t *hdr ) {
+	const short *baseFrames = (const short *)( (const byte *)surf + surf->ofsFrameBaseFrames );
+	const short *compFrames = (const short *)( (const byte *)surf + surf->ofsFrameCompFrames );
+	int f;
+
+	for ( f = 0; f < hdr->numFrames; f++ ) {
+		int base = baseFrames[f];
+		int comp;
+
+		if ( base < 0 || base >= surf->numBaseFrames ) {
+			return qfalse;
+		}
+		if ( surf->numCompFrames > 0 ) {
+			comp = compFrames[f];
+			if ( comp >= surf->numCompFrames ) {
+				return qfalse;
+			}
+		}
+	}
+
+	return qtrue;
+}
+
+static qboolean R_MDC_StaticPose( const mdcSurface_t *surf, const mdcHeader_t *hdr, int *baseOut, int *compOut ) {
+	const short *baseFrames = (const short *)( (const byte *)surf + surf->ofsFrameBaseFrames );
+	const short *compFrames = (const short *)( (const byte *)surf + surf->ofsFrameCompFrames );
+	qboolean hasComp = ( surf->numCompFrames > 0 ) ? qtrue : qfalse;
+	int base, comp, f;
+
+	if ( hdr->numFrames < 1 || surf->numBaseFrames <= 0 ) {
+		return qfalse;
+	}
+
+	base = baseFrames[0];
+	if ( base < 0 || base >= surf->numBaseFrames ) {
+		return qfalse;
+	}
+	comp = -1;
+	if ( hasComp ) {
+		comp = compFrames[0];
+		if ( comp < 0 ) {
+			comp = -1;
+		} else if ( comp >= surf->numCompFrames ) {
+			return qfalse;
+		}
+	}
+
+	for ( f = 1; f < hdr->numFrames; f++ ) {
+		int frameComp;
+
+		if ( baseFrames[f] != base ) {
+			return qfalse;
+		}
+		if ( hasComp ) {
+			frameComp = compFrames[f];
+			if ( frameComp < 0 ) {
+				frameComp = -1;
+			}
+			if ( frameComp != comp ) {
+				return qfalse;
+			}
+		}
+	}
+
+	*baseOut = base;
+	*compOut = comp;
+	return qtrue;
+}
+
+static void R_MDC_DecodeStaticVertex( const mdcSurface_t *surf, int baseFrame, int compFrame, int vertex,
+	vec4_t xyz, vec3_t normal ) {
+	const md3XyzNormal_t *base = (const md3XyzNormal_t *)( (const byte *)surf + surf->ofsXyzNormals ) +
+		baseFrame * surf->numVerts + vertex;
+
+	xyz[0] = (float)base->xyz[0] * MD3_XYZ_SCALE;
+	xyz[1] = (float)base->xyz[1] * MD3_XYZ_SCALE;
+	xyz[2] = (float)base->xyz[2] * MD3_XYZ_SCALE;
+	xyz[3] = 0.0f;
+
+	if ( compFrame >= 0 ) {
+		const mdcXyzCompressed_t *comp = (const mdcXyzCompressed_t *)( (const byte *)surf + surf->ofsXyzCompressed ) +
+			compFrame * surf->numVerts + vertex;
+		vec3_t ofs, n;
+
+		R_MDC_DecodeXyzCompressed( comp->ofsVec, ofs, n );
+		xyz[0] += ofs[0];
+		xyz[1] += ofs[1];
+		xyz[2] += ofs[2];
+		VectorCopy( n, normal );
+	} else {
+		R_LatLongToNormal( normal, base->normal );
+	}
+}
+
 /*
 =================
 R_LoadMD3StaticCache
 
-Uploads single-frame MD3 surface geometry (frame 0 positions, texture
-coordinates and triangle indices) to the static model buffer so those
-surfaces can be drawn without per-frame CPU tessellation/upload. Surfaces
-which do not fit or are not single-frame stay on the CPU path.
+Uploads MD3 surface geometry to the static model buffer.  Single-frame
+models get decoded frame-0 positions, texture coordinates and triangle
+indices so they can use the existing static stage pipelines.  Multi-frame
+models get their raw frame data so md3_vert can interpolate frames without
+CPU tessellation or per-frame geometry uploads.
 =================
 */
 static void R_LoadMD3StaticCache( model_t *mod, int lod, md3Header_t *hdr ) {
 	md3Surface_t *surf, *s;
 	vkMd3CacheSurface_t *cache;
 	byte *block;
+	uint32_t uploadBase = 0;
 	int i, j;
 	int size;
+	qboolean staticMode;
 
-	if ( !vk.md3StaticEnabled || hdr->numFrames != 1 || hdr->numSurfaces <= 0 ) {
+	if ( !vk.md3StaticEnabled || hdr->numSurfaces <= 0 || hdr->numFrames < 1 ) {
 		return;
 	}
 
@@ -936,20 +1087,25 @@ static void R_LoadMD3StaticCache( model_t *mod, int lod, md3Header_t *hdr ) {
 	Com_Memset( cache, 0, sizeof( *cache ) * hdr->numSurfaces );
 	mod->vkMd3Cache[lod] = cache;
 
+	staticMode = ( hdr->numFrames == 1 ) ? qtrue : qfalse;
 	size = 0;
-	for ( i = 0, surf = (md3Surface_t *)( (byte *)hdr + hdr->ofsSurfaces ); i < hdr->numSurfaces; i++, surf = (md3Surface_t *)( (byte *)surf + surf->ofsEnd ) ) {
-		qboolean ok = ( surf->numFrames == 1 && surf->numVerts > 0 && surf->numVerts < SHADER_MAX_VERTEXES &&
-			surf->numTriangles > 0 && surf->numTriangles < SHADER_MAX_INDEXES / 3 ) ? qtrue : qfalse;
 
+	for ( i = 0, surf = (md3Surface_t *)( (byte *)hdr + hdr->ofsSurfaces ); i < hdr->numSurfaces; i++, surf = (md3Surface_t *)( (byte *)surf + surf->ofsEnd ) ) {
+		qboolean ok = ( surf->numVerts > 0 && surf->numVerts < SHADER_MAX_VERTEXES &&
+			surf->numTriangles > 0 && surf->numTriangles < SHADER_MAX_INDEXES / 3 && surf->numFrames > 0 ) ? qtrue : qfalse;
+
+		if ( ok && staticMode && surf->numFrames != 1 ) {
+			ok = qfalse;
+		}
 		if ( ok ) {
 			const md3Triangle_t *tri = (const md3Triangle_t *)( (const byte *)surf + surf->ofsTriangles );
-			for ( j = 0; j < surf->numTriangles; j++ ) {
-				if ( tri[j].indexes[0] >= (uint32_t)surf->numVerts ||
-					tri[j].indexes[1] >= (uint32_t)surf->numVerts ||
-					tri[j].indexes[2] >= (uint32_t)surf->numVerts ) {
-					ok = qfalse;
-					break;
-				}
+			uint64_t end = surf->ofsEnd;
+
+			if ( (uint64_t)surf->ofsTriangles + (uint64_t)surf->numTriangles * sizeof( md3Triangle_t ) > end ||
+				(uint64_t)surf->ofsSt + (uint64_t)surf->numVerts * sizeof( md3St_t ) > end ||
+				(uint64_t)surf->ofsXyzNormals + (uint64_t)surf->numVerts * surf->numFrames * sizeof( md3XyzNormal_t ) > end ||
+				!R_MD3CacheTrianglesValid( tri, surf->numTriangles, surf->numVerts ) ) {
+				ok = qfalse;
 			}
 		}
 		if ( !ok ) {
@@ -957,15 +1113,31 @@ static void R_LoadMD3StaticCache( model_t *mod, int lod, md3Header_t *hdr ) {
 		}
 
 		size = PAD( size, 16 );
-		cache[i].vertex_offset = (uint32_t)size;
-		size += surf->numVerts * (int)sizeof( vec4_t );
-		cache[i].st0_offset = (uint32_t)size;
-		size += surf->numVerts * (int)sizeof( vec2_t );
-		size = PAD( size, 4 );
-		cache[i].index_offset = (uint32_t)size;
-		size += surf->numTriangles * 3 * (int)sizeof( glIndex_t );
 		cache[i].num_vertices = surf->numVerts;
 		cache[i].num_indexes = surf->numTriangles * 3;
+		cache[i].num_frames = surf->numFrames;
+
+		if ( staticMode ) {
+			cache[i].vertex_offset = (uint32_t)size;
+			size += surf->numVerts * (int)sizeof( vec4_t );
+			cache[i].st0_offset = (uint32_t)size;
+			size += surf->numVerts * (int)sizeof( vec2_t );
+			size = PAD( size, 4 );
+			cache[i].index_offset = (uint32_t)size;
+			size += surf->numTriangles * 3 * (int)sizeof( glIndex_t );
+			cache[i].static_valid = qtrue;
+		} else {
+			cache[i].xyz_offset = (uint32_t)size;
+			size += surf->numFrames * surf->numVerts * (int)sizeof( md3XyzNormal_t );
+			size = PAD( size, 16 );
+			cache[i].st0_offset = (uint32_t)size;
+			size += surf->numVerts * (int)sizeof( vec2_t );
+			size = PAD( size, 4 );
+			cache[i].index_offset = (uint32_t)size;
+			size += surf->numTriangles * 3 * (int)sizeof( glIndex_t );
+			cache[i].num_base_frames = surf->numFrames;
+			cache[i].anim_valid = qtrue;
+		}
 	}
 
 	if ( size <= 0 ) {
@@ -979,33 +1151,40 @@ static void R_LoadMD3StaticCache( model_t *mod, int lod, md3Header_t *hdr ) {
 	}
 
 	for ( i = 0, surf = (md3Surface_t *)( (byte *)hdr + hdr->ofsSurfaces ); i < hdr->numSurfaces; i++, surf = (md3Surface_t *)( (byte *)surf + surf->ofsEnd ) ) {
-		vec4_t *xyzs;
 		vec2_t *st0;
 		glIndex_t *indices;
-		const md3XyzNormal_t *srcXyz;
 		const md3St_t *srcSt;
 		const md3Triangle_t *srcTri;
 
-		if ( cache[i].num_vertices <= 0 ) {
+		if ( !cache[i].static_valid && !cache[i].anim_valid ) {
 			continue;
 		}
 
-		xyzs = (vec4_t *)( block + cache[i].vertex_offset );
 		st0 = (vec2_t *)( block + cache[i].st0_offset );
 		indices = (glIndex_t *)( block + cache[i].index_offset );
-		srcXyz = (const md3XyzNormal_t *)( (const byte *)surf + surf->ofsXyzNormals );
 		srcSt = (const md3St_t *)( (const byte *)surf + surf->ofsSt );
 		srcTri = (const md3Triangle_t *)( (const byte *)surf + surf->ofsTriangles );
 
+		if ( cache[i].static_valid ) {
+			vec4_t *xyzs = (vec4_t *)( block + cache[i].vertex_offset );
+			const md3XyzNormal_t *srcXyz = (const md3XyzNormal_t *)( (const byte *)surf + surf->ofsXyzNormals );
+
+			for ( j = 0; j < surf->numVerts; j++ ) {
+				xyzs[j][0] = (float)srcXyz[j].xyz[0] * MD3_XYZ_SCALE;
+				xyzs[j][1] = (float)srcXyz[j].xyz[1] * MD3_XYZ_SCALE;
+				xyzs[j][2] = (float)srcXyz[j].xyz[2] * MD3_XYZ_SCALE;
+				xyzs[j][3] = 0.0f;
+			}
+		} else {
+			const byte *srcXyz = (const byte *)surf + surf->ofsXyzNormals;
+			Com_Memcpy( block + cache[i].xyz_offset, srcXyz,
+				(size_t)surf->numFrames * surf->numVerts * sizeof( md3XyzNormal_t ) );
+		}
+
 		for ( j = 0; j < surf->numVerts; j++ ) {
-			xyzs[j][0] = (float)srcXyz[j].xyz[0] * MD3_XYZ_SCALE;
-			xyzs[j][1] = (float)srcXyz[j].xyz[1] * MD3_XYZ_SCALE;
-			xyzs[j][2] = (float)srcXyz[j].xyz[2] * MD3_XYZ_SCALE;
-			xyzs[j][3] = 0.0f;
 			st0[j][0] = srcSt[j].st[0];
 			st0[j][1] = srcSt[j].st[1];
 		}
-
 		for ( j = 0; j < surf->numTriangles; j++ ) {
 			indices[3 * j + 0] = (glIndex_t)srcTri[j].indexes[0];
 			indices[3 * j + 1] = (glIndex_t)srcTri[j].indexes[1];
@@ -1013,26 +1192,203 @@ static void R_LoadMD3StaticCache( model_t *mod, int lod, md3Header_t *hdr ) {
 		}
 	}
 
-	{
-		uint32_t base = 0;
+	if ( VK_UploadMd3Cache( block, size, &uploadBase ) ) {
+		for ( i = 0, s = (md3Surface_t *)( (byte *)hdr + hdr->ofsSurfaces ); i < hdr->numSurfaces; i++, s = (md3Surface_t *)( (byte *)s + s->ofsEnd ) ) {
+			if ( cache[i].static_valid ) {
+				cache[i].vertex_offset += uploadBase;
+				cache[i].st0_offset += uploadBase;
+				cache[i].index_offset += uploadBase;
 
-		if ( VK_UploadMd3Cache( block, size, &base ) ) {
-			for ( i = 0, s = (md3Surface_t *)( (byte *)hdr + hdr->ofsSurfaces ); i < hdr->numSurfaces; i++, s = (md3Surface_t *)( (byte *)s + s->ofsEnd ) ) {
-				if ( cache[i].num_vertices > 0 ) {
-					cache[i].vertex_offset += base;
-					cache[i].st0_offset += base;
-					cache[i].index_offset += base;
+				{
+					vec3_t *normals = ri.Hunk_Alloc( sizeof( vec3_t ) * s->numVerts, h_low );
+					const md3XyzNormal_t *srcXyz = (const md3XyzNormal_t *)( (const byte *)s + s->ofsXyzNormals );
+
+					for ( j = 0; j < s->numVerts; j++ ) {
+						R_LatLongToNormal( normals[j], srcXyz[j].normal );
+					}
+					cache[i].static_normals = normals;
 				}
+			} else if ( cache[i].anim_valid ) {
+				cache[i].xyz_offset += uploadBase;
+				cache[i].st0_offset += uploadBase;
+				cache[i].index_offset += uploadBase;
+			}
+		}
+	} else {
+		Com_Memset( cache, 0, sizeof( *cache ) * hdr->numSurfaces );
+	}
+
+	ri.Hunk_FreeTempMemory( block );
+}
+
+/*
+=================
+R_LoadMDCStaticCache
+
+Caches static-pose MDC surfaces in the same way as MD3 surfaces.  An MDC
+surface is static when all model frames map to the same base frame and (when
+compressed frames are present) the same compressed frame.  Animated MDC
+surfaces get their raw base and compressed frames for md3_vert.
+=================
+*/
+static void R_LoadMDCStaticCache( model_t *mod, int lod, mdcHeader_t *hdr ) {
+	mdcSurface_t *surf, *s;
+	vkMd3CacheSurface_t *cache;
+	byte *block;
+	uint32_t uploadBase = 0;
+	int i, j;
+	int size;
+	qboolean any = qfalse;
+
+	if ( !vk.md3StaticEnabled || hdr->numSurfaces <= 0 || hdr->numFrames < 1 ) {
+		return;
+	}
+
+	cache = ri.Hunk_Alloc( sizeof( *cache ) * hdr->numSurfaces, h_low );
+	Com_Memset( cache, 0, sizeof( *cache ) * hdr->numSurfaces );
+	mod->vkMd3Cache[lod] = cache;
+
+	size = 0;
+	for ( i = 0, surf = (mdcSurface_t *)( (byte *)hdr + hdr->ofsSurfaces ); i < hdr->numSurfaces; i++, surf = (mdcSurface_t *)( (byte *)surf + surf->ofsEnd ) ) {
+		qboolean ok = ( surf->numVerts > 0 && surf->numVerts < SHADER_MAX_VERTEXES &&
+			surf->numTriangles > 0 && surf->numTriangles < SHADER_MAX_INDEXES / 3 ) ? qtrue : qfalse;
+		int baseFrame, compFrame;
+
+		if ( ok && R_MDC_SurfaceBoundsValid( surf, hdr ) ) {
+			const md3Triangle_t *tri = (const md3Triangle_t *)( (const byte *)surf + surf->ofsTriangles );
+			if ( !R_MD3CacheTrianglesValid( tri, surf->numTriangles, surf->numVerts ) ) {
+				ok = qfalse;
 			}
 		} else {
-			Com_Memset( cache, 0, sizeof( *cache ) * hdr->numSurfaces );
+			ok = qfalse;
 		}
+		if ( !ok ) {
+			continue;
+		}
+
+		size = PAD( size, 16 );
+		cache[i].num_vertices = surf->numVerts;
+		cache[i].num_indexes = surf->numTriangles * 3;
+		cache[i].num_frames = hdr->numFrames;
+
+		if ( R_MDC_StaticPose( surf, hdr, &baseFrame, &compFrame ) ) {
+			cache[i].vertex_offset = (uint32_t)size;
+			size += surf->numVerts * (int)sizeof( vec4_t );
+			cache[i].st0_offset = (uint32_t)size;
+			size += surf->numVerts * (int)sizeof( vec2_t );
+			size = PAD( size, 4 );
+			cache[i].index_offset = (uint32_t)size;
+			size += surf->numTriangles * 3 * (int)sizeof( glIndex_t );
+			cache[i].static_valid = qtrue;
+			any = qtrue;
+		} else if ( R_MDC_SurfaceFramesValid( surf, hdr ) ) {
+			cache[i].xyz_offset = (uint32_t)size;
+			size += surf->numBaseFrames * surf->numVerts * (int)sizeof( md3XyzNormal_t );
+			if ( surf->numCompFrames > 0 ) {
+				size = PAD( size, 16 );
+				cache[i].comp_offset = (uint32_t)size;
+				size += surf->numCompFrames * surf->numVerts * (int)sizeof( mdcXyzCompressed_t );
+			}
+			size = PAD( size, 16 );
+			cache[i].st0_offset = (uint32_t)size;
+			size += surf->numVerts * (int)sizeof( vec2_t );
+			size = PAD( size, 4 );
+			cache[i].index_offset = (uint32_t)size;
+			size += surf->numTriangles * 3 * (int)sizeof( glIndex_t );
+			cache[i].num_base_frames = surf->numBaseFrames;
+			cache[i].num_comp_frames = surf->numCompFrames;
+			cache[i].anim_valid = qtrue;
+			any = qtrue;
+		}
+	}
+
+	if ( !any || size <= 0 ) {
+		return;
+	}
+
+	block = ri.Hunk_AllocateTempMemory( size );
+	if ( block == NULL ) {
+		Com_Memset( cache, 0, sizeof( *cache ) * hdr->numSurfaces );
+		return;
+	}
+
+	for ( i = 0, surf = (mdcSurface_t *)( (byte *)hdr + hdr->ofsSurfaces ); i < hdr->numSurfaces; i++, surf = (mdcSurface_t *)( (byte *)surf + surf->ofsEnd ) ) {
+		vec2_t *st0;
+		glIndex_t *indices;
+		const md3St_t *srcSt;
+		const md3Triangle_t *srcTri;
+
+		if ( !cache[i].static_valid && !cache[i].anim_valid ) {
+			continue;
+		}
+
+		st0 = (vec2_t *)( block + cache[i].st0_offset );
+		indices = (glIndex_t *)( block + cache[i].index_offset );
+		srcSt = (const md3St_t *)( (const byte *)surf + surf->ofsSt );
+		srcTri = (const md3Triangle_t *)( (const byte *)surf + surf->ofsTriangles );
+
+		if ( cache[i].static_valid ) {
+			vec4_t *xyzs = (vec4_t *)( block + cache[i].vertex_offset );
+			vec3_t tmpNormal;
+			int baseFrame, compFrame;
+
+			R_MDC_StaticPose( surf, hdr, &baseFrame, &compFrame );
+			for ( j = 0; j < surf->numVerts; j++ ) {
+				R_MDC_DecodeStaticVertex( surf, baseFrame, compFrame, j, xyzs[j], tmpNormal );
+			}
+		} else {
+			Com_Memcpy( block + cache[i].xyz_offset, (const byte *)surf + surf->ofsXyzNormals,
+				(size_t)surf->numBaseFrames * surf->numVerts * sizeof( md3XyzNormal_t ) );
+			if ( surf->numCompFrames > 0 ) {
+				Com_Memcpy( block + cache[i].comp_offset, (const byte *)surf + surf->ofsXyzCompressed,
+					(size_t)surf->numCompFrames * surf->numVerts * sizeof( mdcXyzCompressed_t ) );
+			}
+		}
+
+		for ( j = 0; j < surf->numVerts; j++ ) {
+			st0[j][0] = srcSt[j].st[0];
+			st0[j][1] = srcSt[j].st[1];
+		}
+		for ( j = 0; j < surf->numTriangles; j++ ) {
+			indices[3 * j + 0] = (glIndex_t)srcTri[j].indexes[0];
+			indices[3 * j + 1] = (glIndex_t)srcTri[j].indexes[1];
+			indices[3 * j + 2] = (glIndex_t)srcTri[j].indexes[2];
+		}
+	}
+
+	if ( VK_UploadMd3Cache( block, size, &uploadBase ) ) {
+		for ( i = 0, s = (mdcSurface_t *)( (byte *)hdr + hdr->ofsSurfaces ); i < hdr->numSurfaces; i++, s = (mdcSurface_t *)( (byte *)s + s->ofsEnd ) ) {
+			if ( cache[i].static_valid ) {
+				vec3_t *normals;
+				vec4_t tmpXyz;
+				int baseFrame, compFrame;
+
+				cache[i].vertex_offset += uploadBase;
+				cache[i].st0_offset += uploadBase;
+				cache[i].index_offset += uploadBase;
+
+				R_MDC_StaticPose( s, hdr, &baseFrame, &compFrame );
+				normals = ri.Hunk_Alloc( sizeof( vec3_t ) * s->numVerts, h_low );
+				for ( j = 0; j < s->numVerts; j++ ) {
+					R_MDC_DecodeStaticVertex( s, baseFrame, compFrame, j, tmpXyz, normals[j] );
+				}
+				cache[i].static_normals = normals;
+			} else if ( cache[i].anim_valid ) {
+				cache[i].xyz_offset += uploadBase;
+				cache[i].st0_offset += uploadBase;
+				cache[i].index_offset += uploadBase;
+				if ( cache[i].comp_offset ) {
+					cache[i].comp_offset += uploadBase;
+				}
+			}
+		}
+	} else {
+		Com_Memset( cache, 0, sizeof( *cache ) * hdr->numSurfaces );
 	}
 
 	ri.Hunk_FreeTempMemory( block );
 }
 #endif
-
 
 /*
 =================

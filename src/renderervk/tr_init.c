@@ -93,6 +93,7 @@ cvar_t	*r_ext_supersample;
 cvar_t	*r_vkPipelineCache;
 cvar_t	*r_vkGpuSkin;
 cvar_t	*r_vkStaticMd3;
+cvar_t	*r_vkGpuMd3;
 #endif // USE_VULKAN
 
 //cvar_t	*r_dlightBacks;
@@ -1675,9 +1676,11 @@ static void VkInfo_f( void )
 	ri.Printf(PRINT_ALL, "gpu skin: %s, draws: %u, indexes: %u, vertices: %i/%i\n",
 		vk.gpuSkinEnabled ? "on" : "off", vk.stats.skin_draws, vk.stats.skin_indexes,
 		vk.skin.num_vertices, vk.skin.max_vertices );
-	ri.Printf(PRINT_ALL, "static md3: %s, draws: %u, indexes: %u, cache: %iKb/%iKb\n",
+	ri.Printf(PRINT_ALL, "static md3/mdc: %s, draws: %u, indexes: %u, cache: %iKb/%iKb\n",
 		vk.md3StaticEnabled ? "on" : "off", vk.stats.md3_draws, vk.stats.md3_indexes,
 		(int)(vk.md3.offset / 1024), (int)(vk.md3.size / 1024) );
+	ri.Printf(PRINT_ALL, "gpu md3/mdc: %s, draws: %u, indexes: %u\n",
+		vk.md3GpuEnabled ? "on" : "off", vk.stats.md3_gpu_draws, vk.stats.md3_gpu_indexes );
 	ri.Printf(PRINT_ALL, "upload_batches: %i, upload_bytes: %iKb, upload_waits: %i\n",
 		vk.stats.upload_batches, (int)((vk.stats.upload_bytes + 1023) / 1024), vk.stats.upload_waits );
 	ri.Printf(PRINT_ALL, "deferred_frees: %i, pending: %i, pending_max: %i\n",
@@ -2099,7 +2102,11 @@ static void R_Register( void )
 
 	r_vkStaticMd3 = ri.Cvar_Get( "r_vkStaticMd3", "1", CVAR_ARCHIVE_ND );
 	ri.Cvar_CheckRange( r_vkStaticMd3, "0", "1", CV_INTEGER );
-	ri.Cvar_SetDescription( r_vkStaticMd3, "Cache single-frame MD3 models in static Vulkan vertex and index buffers" );
+	ri.Cvar_SetDescription( r_vkStaticMd3, "Cache static-pose MD3 and MDC models in static Vulkan vertex and index buffers" );
+
+	r_vkGpuMd3 = ri.Cvar_Get( "r_vkGpuMd3", "1", CVAR_ARCHIVE_ND );
+	ri.Cvar_CheckRange( r_vkGpuMd3, "0", "1", CV_INTEGER );
+	ri.Cvar_SetDescription( r_vkGpuMd3, "Interpolate animated MD3 and MDC model frames in the vertex shader instead of tessellating them on the CPU" );
 
 	r_fbo = ri.Cvar_Get( "r_fbo", R_FBO_DEFAULT, CVAR_ARCHIVE_ND | CVAR_LATCH );
 #ifdef USE_SDL3

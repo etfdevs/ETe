@@ -2626,7 +2626,7 @@ typedef struct {
 
 #define VK_PIPELINE_KEYS_FILE "et_vk_pipeline_keys.bin"
 #define VK_PIPELINE_KEYS_MAGIC 0x44504b56u // "VKPD"
-#define VK_PIPELINE_KEYS_VERSION 3u
+#define VK_PIPELINE_KEYS_VERSION 4u
 
 typedef struct {
 	uint32_t magic;
@@ -2663,6 +2663,7 @@ static void vk_pipeline_def_to_key( const Vk_Pipeline_Def *def, Vk_Pipeline_Key 
 	key->color = (uint32_t)def->color.rgb | ( (uint32_t)def->color.alpha << 8 );
 	key->foliage = def->foliage ? 1 : 0;
 	key->skin = def->skin ? 1 : 0;
+	key->md3 = def->md3 ? 1 : 0;
 }
 
 
@@ -2695,6 +2696,8 @@ static qboolean vk_key_to_pipeline_def( const Vk_Pipeline_Key *key, Vk_Pipeline_
 		return qfalse;
 	if ( key->skin < 0 || key->skin > 1 )
 		return qfalse;
+	if ( key->md3 < 0 || key->md3 > 1 )
+		return qfalse;
 
 	Com_Memset( def, 0, sizeof( *def ) );
 	def->shader_type = (Vk_Shader_Type)key->shader_type;
@@ -2713,6 +2716,7 @@ static qboolean vk_key_to_pipeline_def( const Vk_Pipeline_Key *key, Vk_Pipeline_
 	def->color.alpha = (byte)( ( key->color >> 8 ) & 0xFF );
 	def->foliage = key->foliage ? qtrue : qfalse;
 	def->skin = key->skin ? qtrue : qfalse;
+	def->md3 = key->md3 ? qtrue : qfalse;
 	return qtrue;
 }
 
@@ -2937,7 +2941,8 @@ static void vk_load_pipeline_keys( void ) {
 	vk.numPipelineKeys = 0;
 	for ( i = 0; i < count; i++ ) {
 		Vk_Pipeline_Def def;
-		if ( !vk_key_to_pipeline_def( &keys[i], &def ) || ( def.skin && !vk.gpuSkinEnabled ) ) {
+		if ( !vk_key_to_pipeline_def( &keys[i], &def ) ||
+			( def.skin && !vk.gpuSkinEnabled ) || ( def.md3 && !vk.md3GpuEnabled ) ) {
 			skipped = qtrue;
 			continue;
 		}
@@ -2960,7 +2965,7 @@ static void vk_preload_pipeline_defs( void ) {
 		Vk_Pipeline_Def def;
 		if ( !vk_key_to_pipeline_def( &vk.pipelineKeys[i], &def ) )
 			continue;
-		if ( def.skin && !vk.gpuSkinEnabled )
+		if ( ( def.skin && !vk.gpuSkinEnabled ) || ( def.md3 && !vk.md3GpuEnabled ) )
 			continue;
 		vk_find_pipeline_ext( 0, &def, qtrue );
 	}
@@ -3903,7 +3908,7 @@ vkSkinUniform_t *VK_AllocSkinUniform( uint32_t *offset_out )
 {
 	uint32_t offset;
 
-	if ( !vk.gpuSkinEnabled || vk.cmd == NULL || vk.cmd->vertex_buffer_ptr == NULL ) {
+	if ( vk.cmd == NULL || vk.cmd->vertex_buffer_ptr == NULL ) {
 		return NULL;
 	}
 	offset = (uint32_t)PAD( vk.cmd->vertex_buffer_offset, (VkDeviceSize)vk.uniform_alignment );
@@ -3914,6 +3919,37 @@ vkSkinUniform_t *VK_AllocSkinUniform( uint32_t *offset_out )
 	vk.cmd->vertex_buffer_offset = (VkDeviceSize)offset + vk.skin_uniform_size;
 	*offset_out = offset;
 	return (vkSkinUniform_t *)( vk.cmd->vertex_buffer_ptr + offset );
+}
+
+
+vkSkinUniform_t *VK_AllocMd3Uniform( uint32_t *offset_out )
+{
+	vkSkinUniform_t *block;
+	float *sinTable;
+	vec4_t *anormals;
+	int i;
+
+	if ( !vk.md3GpuEnabled || offset_out == NULL ) {
+		return NULL;
+	}
+
+	block = VK_AllocSkinUniform( offset_out );
+	if ( block == NULL ) {
+		return NULL;
+	}
+
+	sinTable = (float *)block->boneRows;
+	anormals = &block->boneRows[128];
+	for ( i = 0; i < 256; i++ ) {
+		sinTable[2 * i] = tr.sinTable[( 16 * i ) & FUNCTABLE_MASK];
+		sinTable[2 * i + 1] = tr.sinTable[( 16 * i - 1 ) & FUNCTABLE_MASK];
+		anormals[i][0] = r_anormals[i][0];
+		anormals[i][1] = r_anormals[i][1];
+		anormals[i][2] = r_anormals[i][2];
+		anormals[i][3] = 0.0f;
+	}
+
+	return block;
 }
 
 
@@ -3944,6 +3980,25 @@ void vk_skin_set_stage_params( const vec4_t color, int mode )
 }
 
 
+void vk_md3_set_stage_params( const vec4_t color, int mode, uint32_t flags, float backlerp )
+{
+	float data[8];
+
+	data[0] = color[0];
+	data[1] = color[1];
+	data[2] = color[2];
+	data[3] = color[3];
+	data[4] = (float)mode;
+	data[5] = (float)flags;
+	data[6] = backlerp;
+	data[7] = 0.0f;
+
+	// offsets match md3_vert.tmpl: mvp at 0, debug color at 64, stage at 80
+	qvkCmdPushConstants( vk.cmd->command_buffer, vk.pipeline_layout, VK_SHADER_STAGE_VERTEX_BIT, 80, sizeof( data ), data );
+	vk.stats.push_size += sizeof( data );
+}
+
+
 void vk_draw_skin_geometry( uint32_t numIndexes, uint32_t firstIndex, int firstVertex, Vk_Depth_Range depth_range )
 {
 	VkDeviceSize offset;
@@ -3964,7 +4019,7 @@ void vk_draw_skin_geometry( uint32_t numIndexes, uint32_t firstIndex, int firstV
 }
 
 
-#define VK_MD3_STATIC_BUFFER_SIZE (16 * 1024 * 1024)
+#define VK_MD3_STATIC_BUFFER_SIZE (64 * 1024 * 1024)
 
 static qboolean vk_create_md3_buffer( void )
 {
@@ -3994,7 +4049,7 @@ static qboolean vk_create_md3_buffer( void )
 	if ( memory_type == ~0U ) {
 		qvkDestroyBuffer( vk.device, vk.md3.buffer, NULL );
 		vk.md3.buffer = VK_NULL_HANDLE;
-		ri.Printf( PRINT_WARNING, "Vulkan: no memory for static MD3 cache, MD3 models stay on CPU\n" );
+		ri.Printf( PRINT_WARNING, "Vulkan: no memory for static MD3/MDC cache, models stay on CPU\n" );
 		return qfalse;
 	}
 
@@ -4007,8 +4062,8 @@ static qboolean vk_create_md3_buffer( void )
 
 	vk.md3.size = VK_MD3_STATIC_BUFFER_SIZE;
 	vk.md3.offset = 0;
-	SET_OBJECT_NAME( vk.md3.buffer, "static MD3 buffer", VK_DEBUG_REPORT_OBJECT_TYPE_BUFFER_EXT );
-	SET_OBJECT_NAME( vk.md3.memory, "static MD3 memory", VK_DEBUG_REPORT_OBJECT_TYPE_DEVICE_MEMORY_EXT );
+	SET_OBJECT_NAME( vk.md3.buffer, "static MD3/MDC buffer", VK_DEBUG_REPORT_OBJECT_TYPE_BUFFER_EXT );
+	SET_OBJECT_NAME( vk.md3.memory, "static MD3/MDC memory", VK_DEBUG_REPORT_OBJECT_TYPE_DEVICE_MEMORY_EXT );
 	return qtrue;
 }
 
@@ -4034,7 +4089,7 @@ qboolean VK_UploadMd3Cache( const void *data, int size, uint32_t *base_offset )
 
 	offset = PAD( vk.md3.offset, 16 );
 	if ( offset + (VkDeviceSize)size > vk.md3.size ) {
-		ri.Printf( PRINT_DEVELOPER, "Vulkan: static MD3 cache full, remaining MD3 models stay on CPU\n" );
+		ri.Printf( PRINT_DEVELOPER, "Vulkan: static MD3/MDC cache full, remaining models stay on CPU\n" );
 		return qfalse;
 	}
 
@@ -4164,6 +4219,49 @@ void vk_draw_md3_geometry( uint32_t numIndexes, uint32_t indexOffset, Vk_Depth_R
 	vk.stats.draw_calls++;
 	vk.stats.md3_draws++;
 	vk.stats.md3_indexes += numIndexes;
+	qvkCmdDrawIndexed( vk.cmd->command_buffer, numIndexes, 1, 0, 0, 0 );
+}
+
+
+qboolean vk_bind_md3_gpu_geometry( uint32_t new_offset, uint32_t old_offset, uint32_t st0_offset,
+	uint32_t new_comp_offset, uint32_t old_comp_offset )
+{
+	VkBuffer bufs[5];
+	VkDeviceSize offsets[5];
+	int i;
+
+	if ( !vk.md3GpuEnabled || vk.md3.buffer == VK_NULL_HANDLE || vk.cmd == NULL ||
+		new_offset >= vk.md3.size || old_offset >= vk.md3.size || st0_offset >= vk.md3.size ||
+		new_comp_offset >= vk.md3.size || old_comp_offset >= vk.md3.size ) {
+		return qfalse;
+	}
+
+	for ( i = 0; i < 5; i++ ) {
+		bufs[i] = vk.md3.buffer;
+	}
+	offsets[0] = new_offset;
+	offsets[1] = old_offset;
+	offsets[2] = st0_offset;
+	offsets[3] = new_comp_offset;
+	offsets[4] = old_comp_offset;
+	vk_bind_vertex_buffers( 0, 5, bufs, offsets );
+	return qtrue;
+}
+
+
+void vk_draw_md3_gpu_geometry( uint32_t numIndexes, uint32_t indexOffset, Vk_Depth_Range depth_range )
+{
+	if ( !vk.md3GpuEnabled || vk.md3.buffer == VK_NULL_HANDLE || numIndexes == 0 ) {
+		return;
+	}
+	if ( !vk_prepare_geometry_draw( depth_range ) ) {
+		return;
+	}
+
+	vk_bind_index_buffer( vk.md3.buffer, indexOffset );
+	vk.stats.draw_calls++;
+	vk.stats.md3_gpu_draws++;
+	vk.stats.md3_gpu_indexes += numIndexes;
 	qvkCmdDrawIndexed( vk.cmd->command_buffer, numIndexes, 1, 0, 0, 0 );
 }
 
@@ -4525,11 +4623,13 @@ static void vk_create_shader_modules( void )
 	vk.modules.color_vs = SHADER_MODULE( color_vert_spv );
 	vk.modules.color_vs_foliage = SHADER_MODULE( color_vert_foliage );
 	vk.modules.skin_vs = SHADER_MODULE( skin_vert );
+	vk.modules.md3_vs = SHADER_MODULE( md3_vert );
 
 	SET_OBJECT_NAME( vk.modules.color_vs, "single-color vertex module", VK_DEBUG_REPORT_OBJECT_TYPE_SHADER_MODULE_EXT );
 	SET_OBJECT_NAME( vk.modules.color_vs_foliage, "instanced foliage single-color vertex module", VK_DEBUG_REPORT_OBJECT_TYPE_SHADER_MODULE_EXT );
 	SET_OBJECT_NAME( vk.modules.color_fs, "single-color fragment module", VK_DEBUG_REPORT_OBJECT_TYPE_SHADER_MODULE_EXT );
 	SET_OBJECT_NAME( vk.modules.skin_vs, "GPU-skinned MDM vertex module", VK_DEBUG_REPORT_OBJECT_TYPE_SHADER_MODULE_EXT );
+	SET_OBJECT_NAME( vk.modules.md3_vs, "GPU-interpolated MD3/MDC vertex module", VK_DEBUG_REPORT_OBJECT_TYPE_SHADER_MODULE_EXT );
 
 	vk.modules.fog_vs = SHADER_MODULE( fog_vert_spv );
 	vk.modules.fog_vs_foliage = SHADER_MODULE( fog_vert_foliage );
@@ -6203,8 +6303,12 @@ void vk_initialize( void )
 	}
 
 	vk.md3StaticEnabled = qfalse;
+	vk.md3GpuEnabled = qfalse;
 	if ( vk_create_md3_buffer() ) {
 		vk.md3StaticEnabled = qtrue;
+		if ( vk.maxBoundDescriptorSets >= VK_DESC_COUNT ) {
+			vk.md3GpuEnabled = qtrue;
+		}
 	}
 
 	vk_create_shader_modules();
@@ -6497,6 +6601,7 @@ void vk_shutdown( refShutdownCode_t code )
 	vk.md3.size = 0;
 	vk.md3.offset = 0;
 	vk.md3StaticEnabled = qfalse;
+	vk.md3GpuEnabled = qfalse;
 
 	vk_destroy_samplers();
 
@@ -6583,6 +6688,7 @@ void vk_shutdown( refShutdownCode_t code )
 	qvkDestroyShaderModule( vk.device, vk.modules.color_vs, NULL );
 	qvkDestroyShaderModule( vk.device, vk.modules.color_vs_foliage, NULL );
 	qvkDestroyShaderModule( vk.device, vk.modules.skin_vs, NULL );
+	qvkDestroyShaderModule( vk.device, vk.modules.md3_vs, NULL );
 
 	qvkDestroyShaderModule(vk.device, vk.modules.fog_vs, NULL);
 	qvkDestroyShaderModule(vk.device, vk.modules.fog_vs_foliage, NULL);
@@ -7961,6 +8067,16 @@ VkPipeline create_pipeline( const Vk_Pipeline_Def *def, renderPass_t renderPassI
 		vs_module = &vk.modules.skin_vs;
 	}
 
+	if ( def->md3 ) {
+		if ( def->fog_stage || ( def->shader_type != TYPE_SIGNLE_TEXTURE &&
+			def->shader_type != TYPE_SIGNLE_TEXTURE_IDENTITY &&
+			def->shader_type != TYPE_SIGNLE_TEXTURE_FIXED_COLOR &&
+			def->shader_type != TYPE_SIGNLE_TEXTURE_ENT_COLOR ) ) {
+			return VK_NULL_HANDLE;
+		}
+		vs_module = &vk.modules.md3_vs;
+	}
+
 	if ( def->fog_stage ) {
 		switch ( def->shader_type ) {
 			case TYPE_FOG_ONLY:
@@ -8199,7 +8315,18 @@ VkPipeline create_pipeline( const Vk_Pipeline_Def *def, renderPass_t renderPassI
 	// Vertex input
 	//
 	num_binds = num_attrs = 0;
-	if ( def->skin ) {
+	if ( def->md3 ) {
+		push_bind( 0, sizeof( md3XyzNormal_t ) );
+		push_bind( 1, sizeof( md3XyzNormal_t ) );
+		push_bind( 2, sizeof( vec2_t ) );
+		push_bind( 3, sizeof( uint32_t ) );
+		push_bind( 4, sizeof( uint32_t ) );
+		push_attr_offset( 0, 0, VK_FORMAT_R16G16B16A16_SINT, 0 );
+		push_attr_offset( 1, 1, VK_FORMAT_R16G16B16A16_SINT, 0 );
+		push_attr_offset( 2, 2, VK_FORMAT_R32G32_SFLOAT, 0 );
+		push_attr_offset( 3, 3, VK_FORMAT_R32_UINT, 0 );
+		push_attr_offset( 4, 4, VK_FORMAT_R32_UINT, 0 );
+	} else if ( def->skin ) {
 		push_bind( 0, sizeof( vkSkinVertex_t ) );
 		push_attr_offset( 0, 0, VK_FORMAT_R32G32_SFLOAT, (uint32_t)offsetof( vkSkinVertex_t, uv ) );
 		push_attr_offset( 1, 0, VK_FORMAT_R32G32B32_SFLOAT, (uint32_t)offsetof( vkSkinVertex_t, normal ) );

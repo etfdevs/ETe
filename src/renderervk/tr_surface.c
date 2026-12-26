@@ -1029,27 +1029,45 @@ static void LerpMeshVertexes(md3Surface_t *surf, float backlerp)
 }
 
 #ifdef USE_VULKAN
-static const vkMd3CacheSurface_t *RB_MD3StaticCacheLookup( const model_t *mod, const md3Surface_t *surface ) {
-	int lod;
+static const vkMd3CacheSurface_t *RB_Md3CacheLookup( const model_t *mod, const void *surface ) {
+	int lod, i;
 
-	if ( mod == NULL || mod->type != MOD_MESH ) {
+	if ( mod == NULL ) {
 		return NULL;
 	}
 
 	for ( lod = 0; lod < MD3_MAX_LODS; lod++ ) {
-		md3Header_t *hdr = mod->model.md3[lod];
 		vkMd3CacheSurface_t *cache = mod->vkMd3Cache[lod];
-		md3Surface_t *s;
-		int i;
 
-		if ( hdr == NULL || cache == NULL ) {
+		if ( cache == NULL ) {
 			continue;
 		}
 
-		s = (md3Surface_t *)( (byte *)hdr + hdr->ofsSurfaces );
-		for ( i = 0; i < hdr->numSurfaces; i++, s = (md3Surface_t *)( (byte *)s + s->ofsEnd ) ) {
-			if ( s == surface ) {
-				return &cache[i];
+		if ( mod->type == MOD_MESH ) {
+			const md3Header_t *hdr = mod->model.md3[lod];
+			const md3Surface_t *s;
+
+			if ( hdr == NULL ) {
+				continue;
+			}
+			s = (const md3Surface_t *)( (const byte *)hdr + hdr->ofsSurfaces );
+			for ( i = 0; i < hdr->numSurfaces; i++, s = (const md3Surface_t *)( (const byte *)s + s->ofsEnd ) ) {
+				if ( s == surface ) {
+					return &cache[i];
+				}
+			}
+		} else if ( mod->type == MOD_MDC ) {
+			const mdcHeader_t *hdr = mod->model.mdc[lod];
+			const mdcSurface_t *s;
+
+			if ( hdr == NULL ) {
+				continue;
+			}
+			s = (const mdcSurface_t *)( (const byte *)hdr + hdr->ofsSurfaces );
+			for ( i = 0; i < hdr->numSurfaces; i++, s = (const mdcSurface_t *)( (const byte *)s + s->ofsEnd ) ) {
+				if ( s == surface ) {
+					return &cache[i];
+				}
 			}
 		}
 	}
@@ -1057,15 +1075,8 @@ static const vkMd3CacheSurface_t *RB_MD3StaticCacheLookup( const model_t *mod, c
 	return NULL;
 }
 
-/*
-=============
-RB_SurfaceMeshStatic
-=============
-*/
-static qboolean RB_SurfaceMeshStatic( md3Surface_t *surface ) {
+static qboolean RB_Md3StaticAllowed( void ) {
 	const trRefEntity_t *ent = backEnd.currentEntity;
-	const model_t *mod;
-	const vkMd3CacheSurface_t *cache;
 
 	if ( !r_vkStaticMd3->integer || !vk.md3StaticEnabled || !tess.shader->vkMd3Static ) {
 		return qfalse;
@@ -1084,28 +1095,255 @@ static qboolean RB_SurfaceMeshStatic( md3Surface_t *surface ) {
 		return qfalse;
 	}
 #endif
-	if ( ent == NULL || surface->numFrames != 1 ) {
+	if ( ent == NULL ) {
 		return qfalse;
 	}
 
-	mod = R_GetModelByHandle( ent->e.hModel );
-	cache = RB_MD3StaticCacheLookup( mod, surface );
-	if ( cache == NULL || cache->num_vertices <= 0 || cache->num_indexes <= 0 ) {
+	return qtrue;
+}
+
+static qboolean RB_Md3GpuAllowed( void ) {
+	const trRefEntity_t *ent = backEnd.currentEntity;
+
+	if ( !r_vkGpuMd3->integer || !vk.md3GpuEnabled || !tess.shader->vkMd3Gpu ) {
+		return qfalse;
+	}
+	if ( tess.fogNum != 0 || backEnd.projection2D || r_showtris->integer ||
+		r_shownormals->integer || r_lightmap->integer ) {
+		return qfalse;
+	}
+#ifdef USE_PMLIGHT
+	if ( tess.dlightPass ) {
+		return qfalse;
+	}
+#endif
+#ifdef USE_LEGACY_DLIGHTS
+	if ( tess.dlightBits ) {
+		return qfalse;
+	}
+#endif
+	if ( ent == NULL || !tess.xstages || !tess.xstages[0] || !tess.xstages[0]->vk_md3_pipeline ) {
 		return qfalse;
 	}
 
-	if ( tess.numSkinDraws > 0 || tess.numMd3Draws >= MAX_VK_MD3_DRAWS ) {
+	return qtrue;
+}
+
+static qboolean RB_Md3GpuPrepare( void ) {
+	const trRefEntity_t *ent = backEnd.currentEntity;
+	vkSkinUniform_t *block;
+	uint32_t offset;
+
+	if ( ent == NULL ) {
+		return qfalse;
+	}
+
+	if ( tess.numVertexes != 0 || tess.numSkinDraws > 0 || tess.numMd3Draws > 0 ||
+		tess.numMd3GpuDraws >= MAX_VK_MD3_GPU_DRAWS ) {
 		RB_EndSurface();
 		RB_BeginSurface( tess.shader, tess.fogNum );
 	}
 
-	tess.md3Draws[tess.numMd3Draws].normals = (const md3XyzNormal_t *)( (const byte *)surface + surface->ofsXyzNormals );
+	if ( !tess.md3GpuLightValid ) {
+		block = VK_AllocMd3Uniform( &offset );
+		if ( block == NULL ) {
+			return qfalse;
+		}
+		VectorCopy( ent->lightDir, block->lightDir );
+		block->lightDir[3] = 0.0f;
+		Com_Memcpy( block->lightTable, ent->entityLightInt, sizeof( block->lightTable ) );
+		tess.md3GpuLightOffset = offset;
+		tess.md3GpuLightValid = qtrue;
+	}
+
+	return qtrue;
+}
+
+/*
+=============
+RB_SurfaceMeshStatic
+=============
+*/
+static qboolean RB_SurfaceMeshStatic( md3Surface_t *surface ) {
+	const trRefEntity_t *ent = backEnd.currentEntity;
+	const model_t *mod;
+	const vkMd3CacheSurface_t *cache;
+
+	if ( !RB_Md3StaticAllowed() || surface->numFrames != 1 ) {
+		return qfalse;
+	}
+
+	mod = R_GetModelByHandle( ent->e.hModel );
+	cache = RB_Md3CacheLookup( mod, surface );
+	if ( cache == NULL || !cache->static_valid || cache->num_vertices <= 0 || cache->num_indexes <= 0 ) {
+		return qfalse;
+	}
+
+	if ( tess.numSkinDraws > 0 || tess.numMd3GpuDraws > 0 || tess.numMd3Draws >= MAX_VK_MD3_DRAWS ) {
+		RB_EndSurface();
+		RB_BeginSurface( tess.shader, tess.fogNum );
+	}
+
+	tess.md3Draws[tess.numMd3Draws].normals = cache->static_normals;
 	tess.md3Draws[tess.numMd3Draws].vertex_offset = cache->vertex_offset;
 	tess.md3Draws[tess.numMd3Draws].st0_offset = cache->st0_offset;
 	tess.md3Draws[tess.numMd3Draws].index_offset = cache->index_offset;
 	tess.md3Draws[tess.numMd3Draws].num_vertices = cache->num_vertices;
 	tess.md3Draws[tess.numMd3Draws].num_indexes = cache->num_indexes;
 	tess.numMd3Draws++;
+
+	return qtrue;
+}
+
+static qboolean RB_SurfaceCMeshStatic( mdcSurface_t *surface ) {
+	const trRefEntity_t *ent = backEnd.currentEntity;
+	const model_t *mod;
+	const vkMd3CacheSurface_t *cache;
+
+	if ( !RB_Md3StaticAllowed() ) {
+		return qfalse;
+	}
+
+	mod = R_GetModelByHandle( ent->e.hModel );
+	cache = RB_Md3CacheLookup( mod, surface );
+	if ( cache == NULL || !cache->static_valid || cache->num_vertices <= 0 || cache->num_indexes <= 0 ) {
+		return qfalse;
+	}
+
+	if ( tess.numSkinDraws > 0 || tess.numMd3GpuDraws > 0 || tess.numMd3Draws >= MAX_VK_MD3_DRAWS ) {
+		RB_EndSurface();
+		RB_BeginSurface( tess.shader, tess.fogNum );
+	}
+
+	tess.md3Draws[tess.numMd3Draws].normals = cache->static_normals;
+	tess.md3Draws[tess.numMd3Draws].vertex_offset = cache->vertex_offset;
+	tess.md3Draws[tess.numMd3Draws].st0_offset = cache->st0_offset;
+	tess.md3Draws[tess.numMd3Draws].index_offset = cache->index_offset;
+	tess.md3Draws[tess.numMd3Draws].num_vertices = cache->num_vertices;
+	tess.md3Draws[tess.numMd3Draws].num_indexes = cache->num_indexes;
+	tess.numMd3Draws++;
+
+	return qtrue;
+}
+
+static qboolean RB_SurfaceMeshGPU( md3Surface_t *surface, float backlerp ) {
+	const trRefEntity_t *ent = backEnd.currentEntity;
+	const refEntity_t *e;
+	const model_t *mod;
+	const vkMd3CacheSurface_t *cache;
+	vkMd3GpuDraw_t *draw;
+	uint32_t frameBytes;
+
+	if ( !RB_Md3GpuAllowed() ) {
+		return qfalse;
+	}
+
+	e = &ent->e;
+	mod = R_GetModelByHandle( e->hModel );
+	cache = RB_Md3CacheLookup( mod, surface );
+	if ( cache == NULL || !cache->anim_valid || cache->num_vertices <= 0 || cache->num_indexes <= 0 ||
+		e->frame < 0 || e->frame >= cache->num_frames ||
+		e->oldframe < 0 || e->oldframe >= cache->num_frames ) {
+		return qfalse;
+	}
+
+	if ( !RB_Md3GpuPrepare() ) {
+		return qfalse;
+	}
+
+	frameBytes = (uint32_t)cache->num_vertices * (uint32_t)sizeof( md3XyzNormal_t );
+	draw = &tess.md3GpuDraws[tess.numMd3GpuDraws];
+	draw->new_offset = cache->xyz_offset + (uint32_t)e->frame * frameBytes;
+	draw->old_offset = cache->xyz_offset + (uint32_t)e->oldframe * frameBytes;
+	draw->st0_offset = cache->st0_offset;
+	draw->index_offset = cache->index_offset;
+	draw->new_comp_offset = cache->st0_offset;
+	draw->old_comp_offset = cache->st0_offset;
+	draw->flags = 0;
+	draw->backlerp = backlerp;
+	draw->num_indexes = cache->num_indexes;
+	tess.numMd3GpuDraws++;
+
+	return qtrue;
+}
+
+static qboolean RB_SurfaceCMeshGPU( mdcSurface_t *surface, float backlerp ) {
+	const trRefEntity_t *ent = backEnd.currentEntity;
+	const refEntity_t *e;
+	const model_t *mod;
+	const vkMd3CacheSurface_t *cache;
+	const short *baseFrames;
+	const short *compFrames;
+	vkMd3GpuDraw_t *draw;
+	uint32_t frameBytes, compBytes;
+	int newBase, oldBase, newComp, oldComp;
+
+	if ( !RB_Md3GpuAllowed() ) {
+		return qfalse;
+	}
+
+	e = &ent->e;
+	mod = R_GetModelByHandle( e->hModel );
+	cache = RB_Md3CacheLookup( mod, surface );
+	if ( cache == NULL || !cache->anim_valid || cache->num_vertices <= 0 || cache->num_indexes <= 0 ||
+		cache->num_base_frames <= 0 || cache->num_frames <= 0 ||
+		e->frame < 0 || e->frame >= cache->num_frames ||
+		e->oldframe < 0 || e->oldframe >= cache->num_frames ) {
+		return qfalse;
+	}
+
+	baseFrames = (const short *)( (const byte *)surface + surface->ofsFrameBaseFrames );
+	compFrames = (const short *)( (const byte *)surface + surface->ofsFrameCompFrames );
+	newBase = baseFrames[e->frame];
+	oldBase = baseFrames[e->oldframe];
+	if ( newBase < 0 || newBase >= cache->num_base_frames ||
+		oldBase < 0 || oldBase >= cache->num_base_frames ) {
+		return qfalse;
+	}
+
+	newComp = -1;
+	oldComp = -1;
+	if ( cache->num_comp_frames > 0 ) {
+		if ( surface->numCompFrames > 0 ) {
+			newComp = compFrames[e->frame];
+			oldComp = compFrames[e->oldframe];
+		}
+		if ( newComp >= cache->num_comp_frames || oldComp >= cache->num_comp_frames ) {
+			return qfalse;
+		}
+		if ( newComp < 0 ) {
+			newComp = -1;
+		}
+		if ( oldComp < 0 ) {
+			oldComp = -1;
+		}
+	}
+
+	if ( !RB_Md3GpuPrepare() ) {
+		return qfalse;
+	}
+
+	frameBytes = (uint32_t)cache->num_vertices * (uint32_t)sizeof( md3XyzNormal_t );
+	compBytes = (uint32_t)cache->num_vertices * (uint32_t)sizeof( mdcXyzCompressed_t );
+	draw = &tess.md3GpuDraws[tess.numMd3GpuDraws];
+	draw->new_offset = cache->xyz_offset + (uint32_t)newBase * frameBytes;
+	draw->old_offset = cache->xyz_offset + (uint32_t)oldBase * frameBytes;
+	draw->st0_offset = cache->st0_offset;
+	draw->index_offset = cache->index_offset;
+	draw->flags = VK_MD3_FLAG_MDC;
+	draw->new_comp_offset = cache->st0_offset;
+	draw->old_comp_offset = cache->st0_offset;
+	if ( newComp >= 0 ) {
+		draw->flags |= VK_MD3_FLAG_NEW_COMP;
+		draw->new_comp_offset = cache->comp_offset + (uint32_t)newComp * compBytes;
+	}
+	if ( oldComp >= 0 ) {
+		draw->flags |= VK_MD3_FLAG_OLD_COMP;
+		draw->old_comp_offset = cache->comp_offset + (uint32_t)oldComp * compBytes;
+	}
+	draw->backlerp = backlerp;
+	draw->num_indexes = cache->num_indexes;
+	tess.numMd3GpuDraws++;
 
 	return qtrue;
 }
@@ -1136,11 +1374,21 @@ static void RB_SurfaceMesh(md3Surface_t *surface) {
 	VBO_Flush();
 #endif
 
+	if ( backEnd.currentEntity->e.oldframe == backEnd.currentEntity->e.frame ) {
+		backlerp = 0;
+	} else {
+		backlerp = backEnd.currentEntity->e.backlerp;
+	}
+
 #ifdef USE_VULKAN
 	if ( RB_SurfaceMeshStatic( surface ) ) {
 		return;
 	}
-	if ( tess.numMd3Draws > 0 ) {
+	if ( RB_SurfaceMeshGPU( surface, backlerp ) ) {
+		return;
+	}
+	// CPU geometry cannot share a batch with GPU-interpolated surfaces
+	if ( tess.numSkinDraws > 0 || tess.numMd3Draws > 0 || tess.numMd3GpuDraws > 0 ) {
 		RB_EndSurface();
 		RB_BeginSurface( tess.shader, tess.fogNum );
 	}
@@ -1151,12 +1399,6 @@ static void RB_SurfaceMesh(md3Surface_t *surface) {
 #ifdef USE_VBO
 	tess.surfType = SF_MD3;
 #endif
-
-	if (  backEnd.currentEntity->e.oldframe == backEnd.currentEntity->e.frame ) {
-		backlerp = 0;
-	} else  {
-		backlerp = backEnd.currentEntity->e.backlerp;
-	}
 
 	LerpMeshVertexes (surface, backlerp);
 
@@ -1374,11 +1616,25 @@ static void RB_SurfaceCMesh( mdcSurface_t *surface ) {
 	VBO_Flush();
 #endif
 
-	if (  backEnd.currentEntity->e.oldframe == backEnd.currentEntity->e.frame ) {
+	if ( backEnd.currentEntity->e.oldframe == backEnd.currentEntity->e.frame ) {
 		backlerp = 0;
-	} else  {
+	} else {
 		backlerp = backEnd.currentEntity->e.backlerp;
 	}
+
+#ifdef USE_VULKAN
+	if ( RB_SurfaceCMeshStatic( surface ) ) {
+		return;
+	}
+	if ( RB_SurfaceCMeshGPU( surface, backlerp ) ) {
+		return;
+	}
+	// CPU geometry cannot share a batch with GPU-interpolated surfaces
+	if ( tess.numSkinDraws > 0 || tess.numMd3Draws > 0 || tess.numMd3GpuDraws > 0 ) {
+		RB_EndSurface();
+		RB_BeginSurface( tess.shader, tess.fogNum );
+	}
+#endif
 
 	RB_CHECKOVERFLOW( surface->numVerts, surface->numTriangles * 3 );
 

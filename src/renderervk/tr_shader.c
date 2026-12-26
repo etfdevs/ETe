@@ -3492,12 +3492,47 @@ static qboolean VkMd3ColorGenSupported( const textureBundle_t *bundle )
 
 /*
 ====================
+ComputeVkMd3Gpu
+
+Marks shaders whose animated MD3/MDC surfaces can be interpolated in the
+vertex shader. Like the skin path, only single-texture stages with simple
+vertex color generation are supported; other shaders stay on the CPU path.
+====================
+*/
+static void ComputeVkMd3Gpu( void )
+{
+	int i;
+
+	shader.vkMd3Gpu = qfalse;
+
+	if ( !vk.md3GpuEnabled || !stages[0].active || shader.isSky || shader.numDeforms ||
+		shader.entityMergable || shader.lightmapIndex >= 0 || shader.sort == SS_PORTAL ||
+		shader.sort == SS_ENVIRONMENT || shader.sort == SS_FOG || shader.sort == SS_STENCIL_SHADOW ) {
+		return;
+	}
+
+	for ( i = 0; i < shader.numUnfoggedPasses; i++ ) {
+		const shaderStage_t *pStage = &stages[i];
+
+		if ( !pStage->active || pStage->depthFragment || pStage->mtEnv || pStage->mtEnv3 ||
+			pStage->numTexBundles != 1 || pStage->bundle[1].image[0] != NULL ||
+			pStage->bundle[0].numTexMods != 0 || pStage->bundle[0].tcGen != TCGEN_TEXTURE ||
+			!VkMd3ColorGenSupported( &pStage->bundle[0] ) ) {
+			return;
+		}
+	}
+
+	shader.vkMd3Gpu = qtrue;
+}
+
+/*
+====================
 ComputeVkStaticMd3
 
-Marks shaders whose MD3 stages can be rendered from the cached static
-single-frame geometry. The static path keeps the normal stage pipelines and
-only requires entity-independent geometry/texture coordinates; per-entity
-vertex colors are generated from the cached frame-0 normals.
+Marks shaders whose MD3/MDC stages can be rendered from the cached static
+pose geometry. The static path keeps the normal stage pipelines and only
+requires entity-independent geometry/texture coordinates; per-entity vertex
+colors are generated from the cached static-pose normals.
 ====================
 */
 static void ComputeVkStaticMd3( void )
@@ -3769,6 +3804,7 @@ static shader_t *FinishShader( void ) {
 
 #ifdef USE_VULKAN
 	ComputeVkSkinnable();
+	ComputeVkMd3Gpu();
 #endif
 
 #ifdef USE_VULKAN
@@ -4048,6 +4084,16 @@ static shader_t *FinishShader( void ) {
 				def.mirror = qfalse;
 			}
 
+			if ( shader.vkMd3Gpu && !pStage->depthFragment ) {
+				def.md3 = qtrue;
+				def.mirror = qfalse;
+				pStage->vk_md3_pipeline = vk_find_pipeline_ext( 0, &def, qtrue );
+				def.mirror = qtrue;
+				pStage->vk_md3_mirror_pipeline = vk_find_pipeline_ext( 0, &def, qfalse );
+				def.md3 = qfalse;
+				def.mirror = qfalse;
+			}
+
 			if ( pStage->depthFragment ) {
 				def.mirror = qfalse;
 				def.shader_type = TYPE_SIGNLE_TEXTURE_DF;
@@ -4085,6 +4131,15 @@ static shader_t *FinishShader( void ) {
 		for ( i = 0; i < shader.numUnfoggedPasses; i++ ) {
 			if ( !stages[i].active || !stages[i].vk_skin_pipeline ) {
 				shader.vkSkinnable = qfalse;
+				break;
+			}
+		}
+	}
+
+	if ( shader.vkMd3Gpu ) {
+		for ( i = 0; i < shader.numUnfoggedPasses; i++ ) {
+			if ( !stages[i].active || !stages[i].vk_md3_pipeline ) {
+				shader.vkMd3Gpu = qfalse;
 				break;
 			}
 		}
