@@ -30,6 +30,25 @@ static int s_uiGeneration;
 
 /*
 ==============
+R_UI_Shutdown
+
+Deletes all UI-owned textures. Called from RE_Shutdown() before the GL context
+is destroyed, and from R_UI_Init() to discard any texture handles left over
+from a previous renderer initialization.
+==============
+*/
+void R_UI_Shutdown( void ) {
+	int i;
+
+	for ( i = 0; i < MAX_UI_TEXTURES; i++ ) {
+		if ( s_uiTextures[i] ) {
+			RE_DestroyUITexture( (qhandle_t)( i + 1 ) );
+		}
+	}
+}
+
+/*
+==============
 R_UI_Init
 
 Called for every R_Init(). Deletes any textures that survived a map load and
@@ -37,14 +56,7 @@ bumps the generation so the client re-uploads the font atlas and cursor.
 ==============
 */
 void R_UI_Init( void ) {
-	int i;
-
-	for ( i = 0; i < MAX_UI_TEXTURES; i++ ) {
-		if ( s_uiTextures[i] ) {
-			qglDeleteTextures( 1, &s_uiTextures[i] );
-			s_uiTextures[i] = 0;
-		}
-	}
+	R_UI_Shutdown();
 
 	s_uiGeneration++;
 }

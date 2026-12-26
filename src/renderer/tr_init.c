@@ -2278,6 +2278,8 @@ static void RE_Shutdown( refShutdownCode_t code ) {
 		R_DeleteTextures();
 	//}
 
+	R_UI_Shutdown();
+
 	R_DoneFreeType();
 
 	// shut down platform specific OpenGL stuff

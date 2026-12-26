@@ -2157,6 +2157,7 @@ RENDERER CLIENT-SIDE UI
 */
 
 void R_UI_Init( void );
+void R_UI_Shutdown( void );
 qhandle_t RE_CreateUITexture( const char *name, const byte *rgba, int width, int height );
 void RE_DestroyUITexture( qhandle_t handle );
 GLuint R_GetUITextureNum( qhandle_t handle );

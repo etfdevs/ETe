@@ -178,6 +178,11 @@ static cplane_t vis_frustum[6];
 static const byte *vis_pvs;
 
 void tc_vis_shutdown(void) {
+	if ( tcVisMemInfoRegistered ) {
+		Cmd_RemoveCommand( "tcVisMemInfo" );
+		tcVisMemInfoRegistered = qfalse;
+	}
+
 	visArena_FreeAll(&visArena);
 	Com_Memset(visBrushTypeAlloc, 0, sizeof(visBrushTypeAlloc));
 

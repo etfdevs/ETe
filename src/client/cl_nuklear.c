@@ -610,6 +610,12 @@ static void CL_Nuklear_LoadCursors( void ) {
 	}
 }
 
+static const cmdListItem_t uiCommands[] = {
+	{ "ui_nuklear_toggle", CL_Nuklear_Toggle_f, NULL },
+	{ "ui_nuklear_settings_toggle", CL_Nuklear_SettingsToggle_f, NULL },
+	{ "ui_nuklear_stats_toggle", CL_Nuklear_StatsToggle_f, NULL }
+};
+
 void CL_Nuklear_Register( void ) {
 	if ( uiRegistered ) {
 		return;
@@ -635,9 +641,7 @@ void CL_Nuklear_Register( void ) {
 		"Show the render statistics window in the Nuklear UI.\n"
 		"Use ui_nuklear_stats_toggle to bind a key." );
 
-	Cmd_AddCommand( "ui_nuklear_toggle", CL_Nuklear_Toggle_f );
-	Cmd_AddCommand( "ui_nuklear_settings_toggle", CL_Nuklear_SettingsToggle_f );
-	Cmd_AddCommand( "ui_nuklear_stats_toggle", CL_Nuklear_StatsToggle_f );
+	Cmd_RegisterArray( uiCommands, MODULE_CLIENT );
 
 	uiRegistered = qtrue;
 }
@@ -686,11 +690,21 @@ void CL_Nuklear_Init( void ) {
 	if ( !nk_init( &uiCtx, &uiAllocator, &uiFont->handle ) ) {
 		Com_Printf( "Nuklear UI: nk_init failed\n" );
 		if ( re.DestroyUITexture ) {
-			re.DestroyUITexture( uiFontTexture );
+			if ( uiFontTexture ) {
+				re.DestroyUITexture( uiFontTexture );
+			}
+			if ( uiWhiteTexture ) {
+				re.DestroyUITexture( uiWhiteTexture );
+			}
 		}
 		uiFontTexture = 0;
-		nk_font_atlas_clear( &uiAtlas );
-		uiAtlasActive = qfalse;
+		uiWhiteTexture = 0;
+		uiWhiteGeneration = 0;
+		uiFont = NULL;
+		if ( uiAtlasActive ) {
+			nk_font_atlas_clear( &uiAtlas );
+			uiAtlasActive = qfalse;
+		}
 		return;
 	}
 
@@ -850,6 +864,11 @@ void CL_Nuklear_Init( void ) {
 }
 
 void CL_Nuklear_Shutdown( void ) {
+	if ( uiRegistered ) {
+		Cmd_UnregisterArray( uiCommands );
+		uiRegistered = qfalse;
+	}
+
 	if ( !uiInitialized ) {
 		return;
 	}
@@ -889,6 +908,8 @@ void CL_Nuklear_Shutdown( void ) {
 	uiCharEventCount = 0;
 	uiButtonEventCount = 0;
 	uiWheel = 0.0f;
+	uiRebuildRequested = qfalse;
+	CL_Nuklear_ResetDownloadUI();
 }
 
 /*
