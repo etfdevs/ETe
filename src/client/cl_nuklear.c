@@ -2853,6 +2853,19 @@ static void CL_Nuklear_FormatETA( double seconds, char *buf, int bufSize ) {
 	}
 }
 
+static void CL_Nuklear_DrawDownloadDim( void ) {
+	float dim[4] = { 0.0f, 0.0f, 0.0f, clc.downloadWaitingOnUser ? 0.50f : 0.30f };
+
+	if ( !cls.whiteShader ) {
+		return;
+	}
+
+	re.SetColor( dim );
+	re.DrawStretchPic( 0.0f, 0.0f, (float)cls.glconfig.vidWidth, (float)cls.glconfig.vidHeight,
+		0.0f, 0.0f, 1.0f, 1.0f, cls.whiteShader );
+	re.SetColor( NULL );
+}
+
 static void CL_Nuklear_DownloadWindow( void ) {
 	const char *name = CL_Nuklear_DownloadDisplayName();
 	qboolean waiting = clc.downloadWaitingOnUser ? qtrue : qfalse;
@@ -3206,6 +3219,10 @@ void CL_Nuklear_Draw( void ) {
 
 	if ( uiDrawCommandCount > 0 && re.DrawUI ) {
 		refUiDrawData_t data;
+
+		if ( downloadActive ) {
+			CL_Nuklear_DrawDownloadDim();
+		}
 
 		data.numVertices = (int)uiCtx.draw_list.vertex_count;
 		data.numIndices = (int)uiCtx.draw_list.element_count;
