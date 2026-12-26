@@ -11,6 +11,8 @@
 #define MIN_SWAPCHAIN_IMAGES_MAILBOX 3
 
 #define MAX_VK_SAMPLERS 32
+#define MAX_VK_VERTEX_BINDINGS 10
+#define VK_FOLIAGE_INSTANCE_BINDING 8
 #define VK_PIPELINE_KEYS_MAX 1024
 #define MAX_VK_PIPELINES (((1024 + 128) * 2) + VK_PIPELINE_KEYS_MAX)
 
@@ -195,6 +197,7 @@ typedef struct {
 		byte rgb;
 		byte alpha;
 	} color;
+	qboolean foliage; // instanced foliage vertex layout/shader variant
 } Vk_Pipeline_Def;
 
 typedef struct VK_Pipeline {
@@ -225,6 +228,7 @@ typedef struct {
 	int32_t allow_discard;
 	int32_t acff;
 	uint32_t color;
+	int32_t foliage;
 } Vk_Pipeline_Key;
 
 // this structure must be in sync with shader uniforms!
@@ -264,6 +268,18 @@ typedef struct vkUniform_s {
 #define TESS_ENT0  (1024) // uniform with ent.color[0]
 #define TESS_ENT1  (2048) // uniform with ent.color[1]
 #define TESS_ENT2  (4096) // uniform with ent.color[2]
+
+// Per-instance data for instanced foliage (one entry per foliage instance).
+// The stage colors are precomputed at map load with R_ComputeColors() because
+// the instance color is uniform across the foliage mesh.
+#define VK_FOLIAGE_COLOR_COUNT 3
+
+typedef struct {
+	vec4_t origin;
+	color4ub_t color[VK_FOLIAGE_COLOR_COUNT];
+	uint32_t pad;
+} vkFoliageInstance_t;
+
 //
 // Initialization.
 //
@@ -349,7 +365,11 @@ const char *vk_format_string( VkFormat format );
 void VBO_PrepareQueues( void );
 void VBO_RenderIBOItems( void );
 void VBO_RenderSoftItems( void );
+void VBO_RenderFoliageItems( void );
 void VBO_ClearQueue( void );
+#ifdef USE_VBO
+void vk_draw_indexed_instanced( uint32_t indexCount, uint32_t instanceCount, uint32_t firstIndex, uint32_t baseInstance );
+#endif
 
 typedef struct vk_tess_s {
 	VkCommandBuffer command_buffer;
@@ -370,8 +390,8 @@ typedef struct vk_tess_s {
 
 	VkDescriptorSet uniform_descriptor;
 	uint32_t		uniform_read_offset;
-	VkDeviceSize	buf_offset[8];
-	VkDeviceSize	vbo_offset[8];
+	VkDeviceSize	buf_offset[MAX_VK_VERTEX_BINDINGS];
+	VkDeviceSize	vbo_offset[MAX_VK_VERTEX_BINDINGS];
 
 	VkBuffer		curr_index_buffer;
 	uint32_t		curr_index_offset;
@@ -387,8 +407,8 @@ typedef struct vk_tess_s {
 
 	// cached command-buffer state, lets repeated draws skip redundant binds
 	struct {
-		VkBuffer		buffers[8];
-		VkDeviceSize	offsets[8];
+		VkBuffer		buffers[MAX_VK_VERTEX_BINDINGS];
+		VkDeviceSize	offsets[MAX_VK_VERTEX_BINDINGS];
 		uint32_t		base, count;
 		qboolean		valid;
 	} last_vertex_bind;
@@ -572,6 +592,9 @@ typedef struct {
 			VkShaderModule gen[3][2][2][2]; // tx[0,1,2], cl[0,1] env0[0,1] fog[0,1]
 			VkShaderModule ident1[2][2][2]; // tx[0,1], env0[0,1] fog[0,1]
 			VkShaderModule fixed[2][2][2];  // tx[0,1], env0[0,1] fog[0,1]
+			VkShaderModule gen_foliage[3][2][2][2];
+			VkShaderModule ident1_foliage[2][2][2];
+			VkShaderModule fixed_foliage[2][2][2];
 			VkShaderModule light[2];        // fog[0,1]
 			VkShaderModule light_dir[2];    // fog[0,1]
 		} vert;
@@ -597,6 +620,7 @@ typedef struct {
 
 		VkShaderModule fog_fs;
 		VkShaderModule fog_vs;
+		VkShaderModule fog_vs_foliage;
 
 		VkShaderModule dot_fs;
 		VkShaderModule dot_vs;
@@ -631,6 +655,7 @@ typedef struct {
 	// dim 1 is directly a cullType_t enum value.
 	// dim 2 is a polygon offset value (0 - off, 1 - on).
 	uint32_t fog_pipelines[2][3][2];
+	uint32_t fog_foliage_pipelines[2][3][2];
 
 	// dim 0 is based on dlight additive flag: 0 - not additive, 1 - additive
 	// dim 1 is directly a cullType_t enum value.

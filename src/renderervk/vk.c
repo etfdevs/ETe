@@ -2626,7 +2626,7 @@ typedef struct {
 
 #define VK_PIPELINE_KEYS_FILE "et_vk_pipeline_keys.bin"
 #define VK_PIPELINE_KEYS_MAGIC 0x44504b56u // "VKPD"
-#define VK_PIPELINE_KEYS_VERSION 1u
+#define VK_PIPELINE_KEYS_VERSION 2u
 
 typedef struct {
 	uint32_t magic;
@@ -2661,6 +2661,7 @@ static void vk_pipeline_def_to_key( const Vk_Pipeline_Def *def, Vk_Pipeline_Key 
 	key->allow_discard = def->allow_discard;
 	key->acff = def->acff;
 	key->color = (uint32_t)def->color.rgb | ( (uint32_t)def->color.alpha << 8 );
+	key->foliage = def->foliage ? 1 : 0;
 }
 
 
@@ -2689,6 +2690,8 @@ static qboolean vk_key_to_pipeline_def( const Vk_Pipeline_Key *key, Vk_Pipeline_
 		return qfalse;
 	if ( key->color & 0xFFFF0000u )
 		return qfalse;
+	if ( key->foliage < 0 || key->foliage > 1 )
+		return qfalse;
 
 	Com_Memset( def, 0, sizeof( *def ) );
 	def->shader_type = (Vk_Shader_Type)key->shader_type;
@@ -2705,6 +2708,7 @@ static qboolean vk_key_to_pipeline_def( const Vk_Pipeline_Key *key, Vk_Pipeline_
 	def->acff = key->acff;
 	def->color.rgb = (byte)( key->color & 0xFF );
 	def->color.alpha = (byte)( ( key->color >> 8 ) & 0xFF );
+	def->foliage = key->foliage ? qtrue : qfalse;
 	return qtrue;
 }
 
@@ -3924,6 +3928,31 @@ static void vk_create_shader_modules( void )
 	vk.modules.vert.gen[2][1][1][0] = SHADER_MODULE( vert_tx2_cl_env );
 	vk.modules.vert.gen[2][1][1][1] = SHADER_MODULE( vert_tx2_cl_env_fog );
 
+	vk.modules.vert.gen_foliage[0][0][0][0] = SHADER_MODULE( vert_tx0_foliage );
+	vk.modules.vert.gen_foliage[0][0][0][1] = SHADER_MODULE( vert_tx0_fog_foliage );
+	vk.modules.vert.gen_foliage[0][0][1][0] = SHADER_MODULE( vert_tx0_env_foliage );
+	vk.modules.vert.gen_foliage[0][0][1][1] = SHADER_MODULE( vert_tx0_env_fog_foliage );
+
+	vk.modules.vert.gen_foliage[1][0][0][0] = SHADER_MODULE( vert_tx1_foliage );
+	vk.modules.vert.gen_foliage[1][0][0][1] = SHADER_MODULE( vert_tx1_fog_foliage );
+	vk.modules.vert.gen_foliage[1][0][1][0] = SHADER_MODULE( vert_tx1_env_foliage );
+	vk.modules.vert.gen_foliage[1][0][1][1] = SHADER_MODULE( vert_tx1_env_fog_foliage );
+
+	vk.modules.vert.gen_foliage[1][1][0][0] = SHADER_MODULE( vert_tx1_cl_foliage );
+	vk.modules.vert.gen_foliage[1][1][0][1] = SHADER_MODULE( vert_tx1_cl_fog_foliage );
+	vk.modules.vert.gen_foliage[1][1][1][0] = SHADER_MODULE( vert_tx1_cl_env_foliage );
+	vk.modules.vert.gen_foliage[1][1][1][1] = SHADER_MODULE( vert_tx1_cl_env_fog_foliage );
+
+	vk.modules.vert.gen_foliage[2][0][0][0] = SHADER_MODULE( vert_tx2_foliage );
+	vk.modules.vert.gen_foliage[2][0][0][1] = SHADER_MODULE( vert_tx2_fog_foliage );
+	vk.modules.vert.gen_foliage[2][0][1][0] = SHADER_MODULE( vert_tx2_env_foliage );
+	vk.modules.vert.gen_foliage[2][0][1][1] = SHADER_MODULE( vert_tx2_env_fog_foliage );
+
+	vk.modules.vert.gen_foliage[2][1][0][0] = SHADER_MODULE( vert_tx2_cl_foliage );
+	vk.modules.vert.gen_foliage[2][1][0][1] = SHADER_MODULE( vert_tx2_cl_fog_foliage );
+	vk.modules.vert.gen_foliage[2][1][1][0] = SHADER_MODULE( vert_tx2_cl_env_foliage );
+	vk.modules.vert.gen_foliage[2][1][1][1] = SHADER_MODULE( vert_tx2_cl_env_fog_foliage );
+
 	for ( i = 0; i < 3; i++ ) {
 		const char *tx[] = { "single", "double", "triple" };
 		const char *cl[] = { "", "+cl" };
@@ -3934,6 +3963,8 @@ static void vk_create_shader_modules( void )
 				for ( l = 0; l < 2; l++ ) {
 					const char *s = va( "%s-texture%s%s%s vertex module", tx[i], cl[j], env[k], fog[l] );
 					SET_OBJECT_NAME( vk.modules.vert.gen[i][j][k][l], s, VK_DEBUG_REPORT_OBJECT_TYPE_SHADER_MODULE_EXT );
+					s = va( "%s-texture%s%s%s foliage vertex module", tx[i], cl[j], env[k], fog[l] );
+					SET_OBJECT_NAME( vk.modules.vert.gen_foliage[i][j][k][l], s, VK_DEBUG_REPORT_OBJECT_TYPE_SHADER_MODULE_EXT );
 				}
 			}
 		}
@@ -3952,6 +3983,16 @@ static void vk_create_shader_modules( void )
 	vk.modules.vert.ident1[1][0][1] = SHADER_MODULE( vert_tx1_ident1_fog );
 	vk.modules.vert.ident1[1][1][0] = SHADER_MODULE( vert_tx1_ident1_env );
 	vk.modules.vert.ident1[1][1][1] = SHADER_MODULE( vert_tx1_ident1_env_fog );
+
+	vk.modules.vert.ident1_foliage[0][0][0] = SHADER_MODULE( vert_tx0_ident1_foliage );
+	vk.modules.vert.ident1_foliage[0][0][1] = SHADER_MODULE( vert_tx0_ident1_fog_foliage );
+	vk.modules.vert.ident1_foliage[0][1][0] = SHADER_MODULE( vert_tx0_ident1_env_foliage );
+	vk.modules.vert.ident1_foliage[0][1][1] = SHADER_MODULE( vert_tx0_ident1_env_fog_foliage );
+	vk.modules.vert.ident1_foliage[1][0][0] = SHADER_MODULE( vert_tx1_ident1_foliage );
+	vk.modules.vert.ident1_foliage[1][0][1] = SHADER_MODULE( vert_tx1_ident1_fog_foliage );
+	vk.modules.vert.ident1_foliage[1][1][0] = SHADER_MODULE( vert_tx1_ident1_env_foliage );
+	vk.modules.vert.ident1_foliage[1][1][1] = SHADER_MODULE( vert_tx1_ident1_env_fog_foliage );
+
 	for ( i = 0; i < 2; i++ ) {
 		const char *tx[] = { "single", "double" };
 		const char *env[] = { "", "+env" };
@@ -3960,6 +4001,8 @@ static void vk_create_shader_modules( void )
 			for ( k = 0; k < 2; k++ ) {
 				const char *s = va( "%s-texture identity%s%s vertex module", tx[i], env[j], fog[k] );
 				SET_OBJECT_NAME( vk.modules.vert.ident1[i][j][k], s, VK_DEBUG_REPORT_OBJECT_TYPE_SHADER_MODULE_EXT );
+				s = va( "%s-texture identity%s%s foliage vertex module", tx[i], env[j], fog[k] );
+				SET_OBJECT_NAME( vk.modules.vert.ident1_foliage[i][j][k], s, VK_DEBUG_REPORT_OBJECT_TYPE_SHADER_MODULE_EXT );
 			}
 		}
 	}
@@ -3985,6 +4028,16 @@ static void vk_create_shader_modules( void )
 	vk.modules.vert.fixed[1][0][1] = SHADER_MODULE( vert_tx1_fixed_fog );
 	vk.modules.vert.fixed[1][1][0] = SHADER_MODULE( vert_tx1_fixed_env );
 	vk.modules.vert.fixed[1][1][1] = SHADER_MODULE( vert_tx1_fixed_env_fog );
+
+	vk.modules.vert.fixed_foliage[0][0][0] = SHADER_MODULE( vert_tx0_fixed_foliage );
+	vk.modules.vert.fixed_foliage[0][0][1] = SHADER_MODULE( vert_tx0_fixed_fog_foliage );
+	vk.modules.vert.fixed_foliage[0][1][0] = SHADER_MODULE( vert_tx0_fixed_env_foliage );
+	vk.modules.vert.fixed_foliage[0][1][1] = SHADER_MODULE( vert_tx0_fixed_env_fog_foliage );
+	vk.modules.vert.fixed_foliage[1][0][0] = SHADER_MODULE( vert_tx1_fixed_foliage );
+	vk.modules.vert.fixed_foliage[1][0][1] = SHADER_MODULE( vert_tx1_fixed_fog_foliage );
+	vk.modules.vert.fixed_foliage[1][1][0] = SHADER_MODULE( vert_tx1_fixed_env_foliage );
+	vk.modules.vert.fixed_foliage[1][1][1] = SHADER_MODULE( vert_tx1_fixed_env_fog_foliage );
+
 	for ( i = 0; i < 2; i++ ) {
 		const char *tx[] = { "single", "double" };
 		const char *env[] = { "", "+env" };
@@ -3993,6 +4046,8 @@ static void vk_create_shader_modules( void )
 			for ( k = 0; k < 2; k++ ) {
 				const char *s = va( "%s-texture fixed-color%s%s vertex module", tx[i], env[j], fog[k] );
 				SET_OBJECT_NAME( vk.modules.vert.fixed[i][j][k], s, VK_DEBUG_REPORT_OBJECT_TYPE_SHADER_MODULE_EXT );
+				s = va( "%s-texture fixed-color%s%s foliage vertex module", tx[i], env[j], fog[k] );
+				SET_OBJECT_NAME( vk.modules.vert.fixed_foliage[i][j][k], s, VK_DEBUG_REPORT_OBJECT_TYPE_SHADER_MODULE_EXT );
 			}
 		}
 	}
@@ -4081,9 +4136,11 @@ static void vk_create_shader_modules( void )
 	SET_OBJECT_NAME( vk.modules.color_fs, "single-color fragment module", VK_DEBUG_REPORT_OBJECT_TYPE_SHADER_MODULE_EXT );
 
 	vk.modules.fog_vs = SHADER_MODULE( fog_vert_spv );
+	vk.modules.fog_vs_foliage = SHADER_MODULE( fog_vert_foliage );
 	vk.modules.fog_fs = SHADER_MODULE( fog_frag_spv );
 
 	SET_OBJECT_NAME( vk.modules.fog_vs, "fog-only vertex module", VK_DEBUG_REPORT_OBJECT_TYPE_SHADER_MODULE_EXT );
+	SET_OBJECT_NAME( vk.modules.fog_vs_foliage, "instanced foliage fog-only vertex module", VK_DEBUG_REPORT_OBJECT_TYPE_SHADER_MODULE_EXT );
 	SET_OBJECT_NAME( vk.modules.fog_fs, "fog-only fragment module", VK_DEBUG_REPORT_OBJECT_TYPE_SHADER_MODULE_EXT );
 
 	vk.modules.dot_vs = SHADER_MODULE( dot_vert_spv );
@@ -4207,6 +4264,9 @@ static void vk_alloc_persistent_pipelines( void )
 #endif
 					def.state_bits = fog_state;
 					vk.fog_pipelines[ i ][ j ][ k ] = vk_find_pipeline_ext( 0, &def, qtrue );
+					def.foliage = qtrue;
+					vk.fog_foliage_pipelines[ i ][ j ][ k ] = vk_find_pipeline_ext( 0, &def, qfalse );
+					def.foliage = qfalse;
 
 					def.shader_type = TYPE_SIGNLE_TEXTURE;
 					def.state_bits = dlight_state;
@@ -6016,6 +6076,10 @@ void vk_shutdown( refShutdownCode_t code )
 						qvkDestroyShaderModule( vk.device, vk.modules.vert.gen[i][j][k][l], NULL );
 						vk.modules.vert.gen[i][j][k][l] = VK_NULL_HANDLE;
 					}
+					if ( vk.modules.vert.gen_foliage[i][j][k][l] != VK_NULL_HANDLE ) {
+						qvkDestroyShaderModule( vk.device, vk.modules.vert.gen_foliage[i][j][k][l], NULL );
+						vk.modules.vert.gen_foliage[i][j][k][l] = VK_NULL_HANDLE;
+					}
 				}
 			}
 		}
@@ -6048,6 +6112,8 @@ void vk_shutdown( refShutdownCode_t code )
 			for ( k = 0; k < 2; k++ ) {
 				qvkDestroyShaderModule( vk.device, vk.modules.vert.ident1[i][j][k], NULL );
 				vk.modules.vert.ident1[i][j][k] = VK_NULL_HANDLE;
+				qvkDestroyShaderModule( vk.device, vk.modules.vert.ident1_foliage[i][j][k], NULL );
+				vk.modules.vert.ident1_foliage[i][j][k] = VK_NULL_HANDLE;
 			}
 			qvkDestroyShaderModule( vk.device, vk.modules.frag.ident1[i][j], NULL );
 			vk.modules.frag.ident1[i][j] = VK_NULL_HANDLE;
@@ -6059,6 +6125,8 @@ void vk_shutdown( refShutdownCode_t code )
 			for ( k = 0; k < 2; k++ ) {
 				qvkDestroyShaderModule( vk.device, vk.modules.vert.fixed[i][j][k], NULL );
 				vk.modules.vert.fixed[i][j][k] = VK_NULL_HANDLE;
+				qvkDestroyShaderModule( vk.device, vk.modules.vert.fixed_foliage[i][j][k], NULL );
+				vk.modules.vert.fixed_foliage[i][j][k] = VK_NULL_HANDLE;
 			}
 			qvkDestroyShaderModule( vk.device, vk.modules.frag.fixed[i][j], NULL );
 			vk.modules.frag.fixed[i][j] = VK_NULL_HANDLE;
@@ -6078,6 +6146,7 @@ void vk_shutdown( refShutdownCode_t code )
 	qvkDestroyShaderModule( vk.device, vk.modules.color_vs, NULL );
 
 	qvkDestroyShaderModule(vk.device, vk.modules.fog_vs, NULL);
+	qvkDestroyShaderModule(vk.device, vk.modules.fog_vs_foliage, NULL);
 	qvkDestroyShaderModule(vk.device, vk.modules.fog_fs, NULL);
 
 	qvkDestroyShaderModule(vk.device, vk.modules.dot_vs, NULL);
@@ -7089,8 +7158,8 @@ void vk_create_blur_pipeline( uint32_t index, uint32_t width, uint32_t height, q
 }
 
 
-static VkVertexInputBindingDescription bindings[8];
-static VkVertexInputAttributeDescription attribs[8];
+static VkVertexInputBindingDescription bindings[MAX_VK_VERTEX_BINDINGS];
+static VkVertexInputAttributeDescription attribs[MAX_VK_VERTEX_BINDINGS];
 static uint32_t num_binds;
 static uint32_t num_attrs;
 
@@ -7318,6 +7387,116 @@ VkPipeline create_pipeline( const Vk_Pipeline_Def *def, renderPass_t renderPassI
 		default:
 			ri.Error(ERR_DROP, "create_pipeline: unknown shader type %i\n", def->shader_type);
 			return 0;
+	}
+
+	if ( def->foliage ) {
+		switch ( def->shader_type ) {
+			case TYPE_FOG_ONLY:
+				vs_module = &vk.modules.fog_vs_foliage;
+				break;
+
+			case TYPE_SIGNLE_TEXTURE:
+				vs_module = &vk.modules.vert.gen_foliage[0][0][0][0];
+				break;
+			case TYPE_SIGNLE_TEXTURE_ENV:
+				vs_module = &vk.modules.vert.gen_foliage[0][0][1][0];
+				break;
+			case TYPE_SIGNLE_TEXTURE_IDENTITY:
+				vs_module = &vk.modules.vert.ident1_foliage[0][0][0];
+				break;
+			case TYPE_SIGNLE_TEXTURE_IDENTITY_ENV:
+				vs_module = &vk.modules.vert.ident1_foliage[0][1][0];
+				break;
+			case TYPE_SIGNLE_TEXTURE_FIXED_COLOR:
+			case TYPE_SIGNLE_TEXTURE_ENT_COLOR:
+				vs_module = &vk.modules.vert.fixed_foliage[0][0][0];
+				break;
+			case TYPE_SIGNLE_TEXTURE_FIXED_COLOR_ENV:
+			case TYPE_SIGNLE_TEXTURE_ENT_COLOR_ENV:
+				vs_module = &vk.modules.vert.fixed_foliage[0][1][0];
+				break;
+			case TYPE_SIGNLE_TEXTURE_DF:
+				vs_module = &vk.modules.vert.ident1_foliage[0][0][0];
+				break;
+
+			case TYPE_MULTI_TEXTURE_ADD2_IDENTITY:
+			case TYPE_MULTI_TEXTURE_MUL2_IDENTITY:
+				vs_module = &vk.modules.vert.ident1_foliage[1][0][0];
+				break;
+			case TYPE_MULTI_TEXTURE_ADD2_IDENTITY_ENV:
+			case TYPE_MULTI_TEXTURE_MUL2_IDENTITY_ENV:
+				vs_module = &vk.modules.vert.ident1_foliage[1][1][0];
+				break;
+			case TYPE_MULTI_TEXTURE_ADD2_FIXED_COLOR:
+			case TYPE_MULTI_TEXTURE_MUL2_FIXED_COLOR:
+				vs_module = &vk.modules.vert.fixed_foliage[1][0][0];
+				break;
+			case TYPE_MULTI_TEXTURE_ADD2_FIXED_COLOR_ENV:
+			case TYPE_MULTI_TEXTURE_MUL2_FIXED_COLOR_ENV:
+				vs_module = &vk.modules.vert.fixed_foliage[1][1][0];
+				break;
+			case TYPE_MULTI_TEXTURE_MUL2:
+			case TYPE_MULTI_TEXTURE_ADD2_1_1:
+			case TYPE_MULTI_TEXTURE_ADD2:
+				vs_module = &vk.modules.vert.gen_foliage[1][0][0][0];
+				break;
+			case TYPE_MULTI_TEXTURE_MUL2_ENV:
+			case TYPE_MULTI_TEXTURE_ADD2_1_1_ENV:
+			case TYPE_MULTI_TEXTURE_ADD2_ENV:
+				vs_module = &vk.modules.vert.gen_foliage[1][0][1][0];
+				break;
+			case TYPE_MULTI_TEXTURE_MUL3:
+			case TYPE_MULTI_TEXTURE_ADD3_1_1:
+			case TYPE_MULTI_TEXTURE_ADD3:
+				vs_module = &vk.modules.vert.gen_foliage[2][0][0][0];
+				break;
+			case TYPE_MULTI_TEXTURE_MUL3_ENV:
+			case TYPE_MULTI_TEXTURE_ADD3_1_1_ENV:
+			case TYPE_MULTI_TEXTURE_ADD3_ENV:
+				vs_module = &vk.modules.vert.gen_foliage[2][0][1][0];
+				break;
+
+			case TYPE_BLEND2_ADD:
+			case TYPE_BLEND2_MUL:
+			case TYPE_BLEND2_ALPHA:
+			case TYPE_BLEND2_ONE_MINUS_ALPHA:
+			case TYPE_BLEND2_MIX_ALPHA:
+			case TYPE_BLEND2_MIX_ONE_MINUS_ALPHA:
+			case TYPE_BLEND2_DST_COLOR_SRC_ALPHA:
+				vs_module = &vk.modules.vert.gen_foliage[1][1][0][0];
+				break;
+			case TYPE_BLEND2_ADD_ENV:
+			case TYPE_BLEND2_MUL_ENV:
+			case TYPE_BLEND2_ALPHA_ENV:
+			case TYPE_BLEND2_ONE_MINUS_ALPHA_ENV:
+			case TYPE_BLEND2_MIX_ALPHA_ENV:
+			case TYPE_BLEND2_MIX_ONE_MINUS_ALPHA_ENV:
+			case TYPE_BLEND2_DST_COLOR_SRC_ALPHA_ENV:
+				vs_module = &vk.modules.vert.gen_foliage[1][1][1][0];
+				break;
+
+			case TYPE_BLEND3_ADD:
+			case TYPE_BLEND3_MUL:
+			case TYPE_BLEND3_ALPHA:
+			case TYPE_BLEND3_ONE_MINUS_ALPHA:
+			case TYPE_BLEND3_MIX_ALPHA:
+			case TYPE_BLEND3_MIX_ONE_MINUS_ALPHA:
+			case TYPE_BLEND3_DST_COLOR_SRC_ALPHA:
+				vs_module = &vk.modules.vert.gen_foliage[2][1][0][0];
+				break;
+			case TYPE_BLEND3_ADD_ENV:
+			case TYPE_BLEND3_MUL_ENV:
+			case TYPE_BLEND3_ALPHA_ENV:
+			case TYPE_BLEND3_ONE_MINUS_ALPHA_ENV:
+			case TYPE_BLEND3_MIX_ALPHA_ENV:
+			case TYPE_BLEND3_MIX_ONE_MINUS_ALPHA_ENV:
+			case TYPE_BLEND3_DST_COLOR_SRC_ALPHA_ENV:
+				vs_module = &vk.modules.vert.gen_foliage[2][1][1][0];
+				break;
+
+			default:
+				break;
+		}
 	}
 
 	if ( def->fog_stage ) {
@@ -7800,6 +7979,78 @@ VkPipeline create_pipeline( const Vk_Pipeline_Def *def, renderPass_t renderPassI
 		default:
 			ri.Error( ERR_DROP, "%s: invalid shader type - %i", __func__, def->shader_type );
 			break;
+	}
+
+	if ( def->foliage ) {
+		// move per-instance colors from static-VBO bindings to the instance
+		// stream and add the instance origin attribute
+		VkVertexInputBindingDescription new_bindings[MAX_VK_VERTEX_BINDINGS];
+		VkVertexInputAttributeDescription new_attrs[MAX_VK_VERTEX_BINDINGS];
+		uint32_t nb = 0, na = 0, i;
+		qboolean color0 = qfalse, color1 = qfalse, color2 = qfalse;
+
+		for ( i = 0; i < num_attrs; i++ ) {
+			switch ( attribs[i].location ) {
+				case 1:
+					color0 = qtrue;
+					break;
+				case 6:
+					color1 = qtrue;
+					break;
+				case 7:
+					color2 = qtrue;
+					break;
+				default:
+					new_attrs[na++] = attribs[i];
+					break;
+			}
+		}
+
+		for ( i = 0; i < num_binds; i++ ) {
+			const uint32_t b = bindings[i].binding;
+			if ( ( b == 1 && color0 ) || ( b == 6 && color1 ) || ( b == 7 && color2 ) ) {
+				continue;
+			}
+			new_bindings[nb++] = bindings[i];
+		}
+
+		new_bindings[nb].binding = VK_FOLIAGE_INSTANCE_BINDING;
+		new_bindings[nb].stride = sizeof( vkFoliageInstance_t );
+		new_bindings[nb].inputRate = VK_VERTEX_INPUT_RATE_INSTANCE;
+		nb++;
+
+		new_attrs[na].location = 8;
+		new_attrs[na].binding = VK_FOLIAGE_INSTANCE_BINDING;
+		new_attrs[na].format = VK_FORMAT_R32G32B32A32_SFLOAT;
+		new_attrs[na].offset = offsetof( vkFoliageInstance_t, origin );
+		na++;
+
+		if ( color0 ) {
+			new_attrs[na].location = 1;
+			new_attrs[na].binding = VK_FOLIAGE_INSTANCE_BINDING;
+			new_attrs[na].format = VK_FORMAT_R8G8B8A8_UNORM;
+			new_attrs[na].offset = offsetof( vkFoliageInstance_t, color[0] );
+			na++;
+		}
+		if ( color1 ) {
+			new_attrs[na].location = 6;
+			new_attrs[na].binding = VK_FOLIAGE_INSTANCE_BINDING;
+			new_attrs[na].format = VK_FORMAT_R8G8B8A8_UNORM;
+			new_attrs[na].offset = offsetof( vkFoliageInstance_t, color[1] );
+			na++;
+		}
+		if ( color2 ) {
+			new_attrs[na].location = 7;
+			new_attrs[na].binding = VK_FOLIAGE_INSTANCE_BINDING;
+			new_attrs[na].format = VK_FORMAT_R8G8B8A8_UNORM;
+			new_attrs[na].offset = offsetof( vkFoliageInstance_t, color[2] );
+			na++;
+		}
+
+		Com_Memcpy( bindings, new_bindings, nb * sizeof( bindings[0] ) );
+		Com_Memcpy( attribs, new_attrs, na * sizeof( attribs[0] ) );
+		num_binds = nb;
+		num_attrs = na;
 	}
 
 	vertex_input_state.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
@@ -8372,7 +8623,7 @@ void vk_update_debug_color( const vec4_t color ) {
 }
 
 
-static VkBuffer shade_bufs[8];
+static VkBuffer shade_bufs[MAX_VK_VERTEX_BINDINGS];
 static int bind_base;
 static int bind_count;
 
@@ -8475,6 +8726,15 @@ void vk_draw_indexed( uint32_t indexCount, uint32_t firstIndex )
 	vk.stats.draw_calls++;
 	qvkCmdDrawIndexed( vk.cmd->command_buffer, indexCount, 1, firstIndex, 0, 0 );
 }
+
+void vk_draw_indexed_instanced( uint32_t indexCount, uint32_t instanceCount, uint32_t firstIndex, uint32_t baseInstance )
+{
+	if ( !indexCount || !instanceCount )
+		return;
+
+	vk.stats.draw_calls++;
+	qvkCmdDrawIndexed( vk.cmd->command_buffer, indexCount, instanceCount, firstIndex, 0, baseInstance );
+}
 #endif
 
 
@@ -8516,8 +8776,16 @@ void vk_bind_geometry( uint32_t flags )
 
 #ifdef USE_VBO
 	if ( tess.vboIndex ) {
+		const qboolean instanced = VBO_IsInstancedItem( tess.vboIndex );
 
-		shade_bufs[0] = shade_bufs[1] = shade_bufs[2] = shade_bufs[3] = shade_bufs[4] = shade_bufs[5] = shade_bufs[6] = shade_bufs[7] = vk.vbo.vertex_buffer;
+		if ( instanced ) {
+			int i;
+			for ( i = 0; i < MAX_VK_VERTEX_BINDINGS; i++ )
+				shade_bufs[i] = vk.vbo.vertex_buffer;
+			Com_Memset( vk.cmd->vbo_offset, 0, sizeof( vk.cmd->vbo_offset ) );
+		} else {
+			shade_bufs[0] = shade_bufs[1] = shade_bufs[2] = shade_bufs[3] = shade_bufs[4] = shade_bufs[5] = shade_bufs[6] = shade_bufs[7] = vk.vbo.vertex_buffer;
+		}
 
 		if ( flags & TESS_XYZ ) {  // 0
 			vk.cmd->vbo_offset[0] = tess.shader->vboOffset + 0;
@@ -8559,7 +8827,12 @@ void vk_bind_geometry( uint32_t flags )
 			vk_bind_index_attr( 7 );
 		}
 
-		vk_bind_vertex_buffers( bind_base, bind_count, shade_bufs, vk.cmd->vbo_offset + bind_base );
+		if ( instanced ) {
+			vk.cmd->vbo_offset[VK_FOLIAGE_INSTANCE_BINDING] = 0;
+			vk_bind_vertex_buffers( 0, VK_FOLIAGE_INSTANCE_BINDING + 1, shade_bufs, vk.cmd->vbo_offset );
+		} else {
+			vk_bind_vertex_buffers( bind_base, bind_count, shade_bufs, vk.cmd->vbo_offset + bind_base );
+		}
 
 	} else
 #endif // USE_VBO
@@ -8781,8 +9054,12 @@ void vk_draw_geometry( Vk_Depth_Range depth_range, qboolean indexed ) {
 	// issue draw call(s)
 #ifdef USE_VBO
 	if ( tess.vboIndex ) {
-		VBO_RenderIBOItems();
-		VBO_RenderSoftItems();
+		if ( VBO_IsInstancedItem( tess.vboIndex ) ) {
+			VBO_RenderFoliageItems();
+		} else {
+			VBO_RenderIBOItems();
+			VBO_RenderSoftItems();
+		}
 	} else
 #endif
 	if ( indexed ) {

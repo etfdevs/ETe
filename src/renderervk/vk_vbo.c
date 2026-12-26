@@ -58,6 +58,8 @@ typedef struct vbo_item_s {
 	int			soft_offset;   // host-visible, absolute
 	int			num_indexes;
 	int			num_vertexes;
+	int			instance_offset; // index into the static foliage instance table, -1 if not instanced
+	int			num_instances;
 } vbo_item_t;
 
 typedef struct ibo_item_s {
@@ -91,6 +93,123 @@ typedef struct vbo_s {
 static vbo_t world_vbo;
 
 void VBO_Cleanup( void );
+
+qboolean VBO_IsInstancedItem( int itemIndex )
+{
+	if ( itemIndex <= 0 || itemIndex > world_vbo.items_count || world_vbo.items == NULL )
+		return qfalse;
+
+	return world_vbo.items[itemIndex].instance_offset >= 0 ? qtrue : qfalse;
+}
+
+
+/*
+=============
+canInstanceFoliage
+
+Foliage surfaces that can be drawn with instanced rendering: the
+instance color transforms into a single uniform color per instance and the
+texture coordinates do not depend on the translated vertex position.
+=============
+*/
+static qboolean canInstanceFoliage( const srfFoliage_t *foliage, const shader_t *shader )
+{
+	const shaderStage_t *stage;
+	int b;
+
+	if ( foliage->numInstances <= 0 || foliage->numVerts <= 0 || foliage->numIndexes <= 0 )
+		return qfalse;
+
+	if ( foliage->numVerts > SHADER_MAX_VERTEXES || foliage->numIndexes > SHADER_MAX_INDEXES )
+		return qfalse;
+
+	// per-stage instance colors are stored in one instance record (one stage)
+	if ( shader->numUnfoggedPasses != 1 )
+		return qfalse;
+
+	stage = shader->stages[0];
+	if ( stage == NULL || !stage->active || stage->depthFragment )
+		return qfalse;
+
+	for ( b = 0; b < NUM_TEXTURE_BUNDLES; b++ ) {
+		switch ( stage->bundle[b].rgbGen ) {
+			case CGEN_BAD:
+			case CGEN_IDENTITY_LIGHTING:
+			case CGEN_IDENTITY:
+			case CGEN_ENTITY:
+			case CGEN_ONE_MINUS_ENTITY:
+			case CGEN_EXACT_VERTEX:
+			case CGEN_VERTEX:
+			case CGEN_ONE_MINUS_VERTEX:
+			case CGEN_CONST:
+				break;
+			default:
+				return qfalse; // per-vertex lighting, waveform, fog
+		}
+
+		switch ( stage->bundle[b].alphaGen ) {
+			case AGEN_IDENTITY:
+			case AGEN_SKIP:
+			case AGEN_ENTITY:
+			case AGEN_ONE_MINUS_ENTITY:
+			case AGEN_VERTEX:
+			case AGEN_ONE_MINUS_VERTEX:
+			case AGEN_CONST:
+				break;
+			default:
+				return qfalse;
+		}
+
+		switch ( stage->bundle[b].tcGen ) {
+			case TCGEN_BAD:
+			case TCGEN_IDENTITY:
+			case TCGEN_LIGHTMAP:
+			case TCGEN_TEXTURE:
+				break;
+			default:
+				return qfalse; // TCGEN_VECTOR depends on the instance origin
+		}
+	}
+
+	return qtrue;
+}
+
+
+/*
+=============
+initFoliagePipelines
+
+Creates the foliage variants of the stage pipelines. They use the same
+render state and fragment shader as the normal stage pipelines, but take
+the per-instance origin and color from the instance buffer.
+=============
+*/
+static void initFoliagePipelines( shader_t *shader )
+{
+	shaderStage_t *stage = shader->stages[0];
+	Vk_Pipeline_Def def;
+
+	if ( stage == NULL || stage->vk_foliage_pipeline[0] != ~0U )
+		return;
+
+	vk_get_pipeline_def( stage->vk_pipeline[0], &def );
+	def.foliage = qtrue;
+	stage->vk_foliage_pipeline[0] = vk_find_pipeline_ext( 0, &def, qtrue );
+
+	vk_get_pipeline_def( stage->vk_mirror_pipeline[0], &def );
+	def.foliage = qtrue;
+	stage->vk_foliage_mirror_pipeline[0] = vk_find_pipeline_ext( 0, &def, qfalse );
+
+	if ( shader->fogCollapse ) {
+		vk_get_pipeline_def( stage->vk_pipeline[1], &def );
+		def.foliage = qtrue;
+		stage->vk_foliage_pipeline[1] = vk_find_pipeline_ext( 0, &def, qfalse );
+
+		vk_get_pipeline_def( stage->vk_mirror_pipeline[1], &def );
+		def.foliage = qtrue;
+		stage->vk_foliage_mirror_pipeline[1] = vk_find_pipeline_ext( 0, &def, qfalse );
+	}
+}
 
 static qboolean isStaticRGBgen( colorGen_t cgen )
 {
@@ -477,6 +596,33 @@ static void initItem( vbo_item_t *item )
 
 	item->index_offset = -1;
 	item->soft_offset = -1;
+	item->instance_offset = -1;
+	item->num_instances = 0;
+}
+
+
+static void buildFoliageInstances( byte *buffer, int firstInstance, const srfFoliage_t *foliage, const shader_t *shader )
+{
+	vkFoliageInstance_t *dst = (vkFoliageInstance_t *)buffer + firstInstance;
+	const shaderStage_t *stage = shader->stages[0];
+	int o, b;
+
+	for ( o = 0; o < foliage->numInstances; o++, dst++ ) {
+		const foliageInstance_t *src = &foliage->instances[o];
+
+		Com_Memset( dst, 0, sizeof( *dst ) );
+		VectorCopy( src->origin, dst->origin );
+
+		tess.numVertexes = 1;
+		tess.vertexColors[0] = src->color;
+		for ( b = 0; b < VK_FOLIAGE_COLOR_COUNT; b++ ) {
+			if ( stage->tessFlags & ( TESS_RGBA0 << b ) ) {
+				R_ComputeColors( b, &dst->color[b], stage );
+			}
+		}
+	}
+
+	tess.numVertexes = foliage->numVerts;
 }
 
 
@@ -493,11 +639,15 @@ void R_BuildWorldVBO( msurface_t *surf, int surfCount )
 	msurface_t *sf;
 	int ibo_size;
 	int vbo_size;
+	int instance_size;
+	int instanceCursor;
 	int i, n;
 
 	int numStaticSurfaces = 0;
 	int numStaticIndexes = 0;
 	int numStaticVertexes = 0;
+	int numFoliageInstances = 0;
+	int numInstancedFoliageSurfaces = 0;
 
 	if ( !r_vbo->integer )
 		return;
@@ -538,6 +688,19 @@ void R_BuildWorldVBO( msurface_t *surf, int surfCount )
 		foliage = (srfFoliage_t *) sf->data;
 		if ( foliage->surfaceType == SF_FOLIAGE && isStaticShader( sf->shader ) ) {
 			foliage->vboItemIndex = ++numStaticSurfaces;
+			if ( canInstanceFoliage( foliage, sf->shader ) ) {
+				initFoliagePipelines( sf->shader );
+				numStaticVertexes += foliage->numVerts;
+				numStaticIndexes += foliage->numIndexes;
+
+				vbo_size += foliage->numVerts * (sf->shader->svarsSize + sizeof( tess.xyz[0] ) + sizeof( tess.normal[0] ) );
+				sf->shader->numVertexes += foliage->numVerts;
+				sf->shader->numIndexes += foliage->numIndexes;
+				numFoliageInstances += foliage->numInstances;
+				numInstancedFoliageSurfaces++;
+				continue;
+			}
+
 			numStaticVertexes += (foliage->numVerts * foliage->numInstances);
 			numStaticIndexes += (foliage->numIndexes * foliage->numInstances);
 
@@ -571,6 +734,9 @@ void R_BuildWorldVBO( msurface_t *surf, int surfCount )
 	ibo_size = numStaticIndexes * sizeof( tess.indexes[0] );
 	ibo_size = PAD( ibo_size, 32 );
 
+	instance_size = numFoliageInstances * (int)sizeof( vkFoliageInstance_t );
+	instance_size = PAD( instance_size, 32 );
+
 	// 0 item is unused
 	vbo->items = ri.Hunk_Alloc( ( numStaticSurfaces + 1 ) * sizeof( vbo_item_t ), h_low );
 	vbo->items_count = numStaticSurfaces;
@@ -581,14 +747,19 @@ void R_BuildWorldVBO( msurface_t *surf, int surfCount )
 
 	ri.Printf( PRINT_ALL, "...found %i VBO surfaces (%i vertexes, %i indexes)\n",
 		numStaticSurfaces, numStaticVertexes, numStaticIndexes );
+	if ( numInstancedFoliageSurfaces ) {
+		ri.Printf( PRINT_ALL, "...instanced foliage: %i surfaces, %i instances\n",
+			numInstancedFoliageSurfaces, numFoliageInstances );
+	}
 
 	//Com_Printf( S_COLOR_CYAN "VBO size: %i\n", vbo_size );
 	//Com_Printf( S_COLOR_CYAN "IBO size: %i\n", ibo_size );
 
-	// vertex buffer
-	vbo_size += ibo_size;
+	// vertex buffer: foliage instances are stored first (bound as instance
+	// vertex buffer at offset 0), followed by geometry and indexes
+	vbo_size += ibo_size + instance_size;
 	vbo->vbo_buffer = ri.Hunk_AllocateTempMemory( vbo_size );
-	vbo->vbo_offset = 0;
+	vbo->vbo_offset = instance_size;
 	vbo->vbo_size = vbo_size;
 
 	// index buffer
@@ -639,6 +810,7 @@ void R_BuildWorldVBO( msurface_t *surf, int surfCount )
 
 	Com_Memset( &backEnd.viewParms, 0, sizeof( backEnd.viewParms ) );
 	backEnd.currentEntity = &tr.worldEntity;
+	instanceCursor = 0;
 
 	for ( i = 0; i < numStaticSurfaces; i++ )
 	{
@@ -671,10 +843,32 @@ void R_BuildWorldVBO( msurface_t *surf, int surfCount )
 #ifdef USE_TESS_NEEDS_ST2
 		tess.needsST2 = qtrue;
 #endif
-		// tesselate
-		rb_surfaceTable[ *sf->data ]( sf->data ); // VBO_PushData() may be called multiple times there
-		// setup colors and texture coordinates
-		VBO_PushData( i + 1, &tess );
+		if ( foliage->surfaceType == SF_FOLIAGE && canInstanceFoliage( foliage, sf->shader ) ) {
+			vbo_item_t *vi = vbo->items + i + 1;
+
+			vi->instance_offset = instanceCursor;
+			vi->num_instances = foliage->numInstances;
+
+			// shared mesh: only one copy of the model vertices/indexes
+			tess.numIndexes = foliage->numIndexes;
+			tess.numVertexes = foliage->numVerts;
+			Com_Memcpy( tess.indexes, foliage->indexes, foliage->numIndexes * sizeof( tess.indexes[0] ) );
+			Com_Memcpy( tess.xyz, foliage->xyz, foliage->numVerts * sizeof( foliage->xyz[0] ) );
+			Com_Memcpy( tess.normal, foliage->normal, foliage->numVerts * sizeof( foliage->normal[0] ) );
+			Com_Memcpy( tess.texCoords[0], foliage->texCoords, foliage->numVerts * sizeof( foliage->texCoords[0] ) );
+			Com_Memcpy( tess.texCoords[1], foliage->lmTexCoords, foliage->numVerts * sizeof( foliage->lmTexCoords[0] ) );
+			Com_Memset( tess.vertexColors, 0xff, foliage->numVerts * sizeof( tess.vertexColors[0] ) );
+
+			buildFoliageInstances( vbo->vbo_buffer, instanceCursor, foliage, sf->shader );
+			VBO_PushData( i + 1, &tess );
+
+			instanceCursor += foliage->numInstances;
+		} else {
+			// tesselate
+			rb_surfaceTable[ *sf->data ]( sf->data ); // VBO_PushData() may be called multiple times there
+			// setup colors and texture coordinates
+			VBO_PushData( i + 1, &tess );
+		}
 #ifdef USE_VBO_GRID
 		if ( grid->surfaceType == SF_GRID ) {
 			vbo_item_t *vi = vbo->items + i + 1;
@@ -685,6 +879,10 @@ void R_BuildWorldVBO( msurface_t *surf, int surfCount )
 #endif // USE_VBO_GRID
 		tess.numIndexes = 0;
 		tess.numVertexes = 0;
+	}
+
+	if ( instanceCursor != numFoliageInstances ) {
+		ri.Error( ERR_DROP, "Invalid foliage instance count" );
 	}
 
 	ri.Hunk_FreeTempMemory( surfList );
@@ -832,6 +1030,27 @@ void VBO_Flush( void )
 }
 
 
+/*
+=============
+VBO_BeginItem
+
+Switches the current batch to a static VBO item. Instanced foliage and
+regular geometry use different pipelines, so they cannot share a batch.
+=============
+*/
+void VBO_BeginItem( int itemIndex )
+{
+	if ( tess.vboIndex == 0 || ( VBO_IsInstancedItem( tess.vboIndex ) != VBO_IsInstancedItem( itemIndex ) ) ) {
+		RB_EndSurface();
+		RB_BeginSurface( tess.shader, tess.fogNum );
+		// set some dummy parameters for RB_EndSurface
+		tess.numIndexes = 1;
+		tess.numVertexes = 0;
+		VBO_ClearQueue();
+	}
+}
+
+
 static void VBO_AddItemDataToSoftBuffer( int itemIndex )
 {
 	vbo_t *vbo = &world_vbo;
@@ -893,20 +1112,51 @@ void VBO_RenderSoftItems( void )
 }
 
 
+void VBO_RenderFoliageItems( void )
+{
+	const vbo_t *vbo = &world_vbo;
+	int i;
+
+	if ( vbo->items_queue_count == 0 )
+		return;
+
+	vk_bind_index_buffer( vk.vbo.vertex_buffer, tess.shader->iboOffset );
+
+	for ( i = 0; i < vbo->items_queue_count; i++ ) {
+		const vbo_item_t *vi = vbo->items + vbo->items_queue[i];
+
+		if ( vi->num_indexes && vi->num_instances ) {
+			vk_draw_indexed_instanced( vi->num_indexes, vi->num_instances, vi->index_offset, vi->instance_offset );
+		}
+	}
+}
+
+
 void VBO_PrepareQueues( void )
 {
 	vbo_t *vbo = &world_vbo;
 	int i, item_run, index_run, n;
 	const int *a;
 
+	vbo->soft_buffer_indexes = 0;
+	vbo->ibo_items_count = 0;
+
+	if ( vbo->items_queue_count == 0 )
+		return;
+
+	// instanced foliage batches are drawn per foliage surface; all items in
+	// the batch are foliage items (VBO_BeginItem keeps batches homogeneous)
+	if ( tess.vboIndex && VBO_IsInstancedItem( tess.vboIndex ) ) {
+		if ( vbo->items_queue_count > 1 )
+			qsort_int( vbo->items_queue, vbo->items_queue_count - 1 );
+		return;
+	}
+
 	vbo->items_queue[ vbo->items_queue_count ] = 0; // terminate run
 
 	// sort items so we can scan for longest runs
 	if ( vbo->items_queue_count > 1 )
 		qsort_int( vbo->items_queue, vbo->items_queue_count-1 );
-
-	vbo->soft_buffer_indexes = 0;
-	vbo->ibo_items_count = 0;
 
 	a = vbo->items_queue;
 	i = 0;

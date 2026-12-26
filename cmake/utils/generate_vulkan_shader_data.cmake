@@ -8,6 +8,7 @@
 #   VK_SHADER_DATA_FILE        output shader_data.c
 #   VK_SHADER_BINDING_FILE     output shader_binding.c
 #   VK_SHADER_GENERATE_BINDINGS generate shader_binding.c (default OFF)
+#   VK_SHADER_TASKS_FILE       file containing the ;-separated task list
 #   VK_SHADER_TASKS            list of <name>|<input>|<stage>|<defines>|<binding>
 
 foreach(required VK_SHADER_OUTPUT_DIR VK_SHADER_DATA_FILE)
@@ -16,8 +17,12 @@ foreach(required VK_SHADER_OUTPUT_DIR VK_SHADER_DATA_FILE)
     endif()
 endforeach()
 
+if(DEFINED VK_SHADER_TASKS_FILE)
+    file(READ "${VK_SHADER_TASKS_FILE}" VK_SHADER_TASKS)
+endif()
+
 if(NOT DEFINED VK_SHADER_TASKS)
-    message(FATAL_ERROR "generate_vulkan_shader_data.cmake: VK_SHADER_TASKS is not set")
+    message(FATAL_ERROR "generate_vulkan_shader_data.cmake: VK_SHADER_TASKS or VK_SHADER_TASKS_FILE is not set")
 endif()
 
 if(NOT DEFINED VK_SHADER_GENERATE_BINDINGS)

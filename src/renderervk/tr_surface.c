@@ -335,14 +335,7 @@ static void RB_SurfaceTriangles( const srfTriangles_t *srf ) {
 	if ( tess.allowVBO && srf->vboItemIndex ) {
 #endif
 		// transition to vbo render list
-		if ( tess.vboIndex == 0 ) {
-			RB_EndSurface();
-			RB_BeginSurface( tess.shader, tess.fogNum );
-			// set some dummy parameters for RB_EndSurface
-			tess.numIndexes = 1;
-			tess.numVertexes = 0;
-			VBO_ClearQueue();
-		}
+		VBO_BeginItem( srf->vboItemIndex );
 		tess.surfType = SF_TRIANGLES;
 		tess.vboIndex = srf->vboItemIndex;
 		VBO_QueueItem( srf->vboItemIndex );
@@ -434,24 +427,31 @@ void RB_SurfaceFoliage( const srfFoliage_t *srf ) {
 	const foliageInstance_t   *instance;
 
 #ifdef USE_VBO
+	{
+		qboolean allowVBO = tess.allowVBO && srf->vboItemIndex;
 #ifdef USE_LEGACY_DLIGHTS
-	if ( tess.allowVBO && srf->vboItemIndex && !srf->dlightBits ) {
-#else
-	if ( tess.allowVBO && srf->vboItemIndex ) {
+		if ( srf->dlightBits )
+			allowVBO = qfalse;
 #endif
-		// transition to vbo render list
-		if ( tess.vboIndex == 0 ) {
-			RB_EndSurface();
-			RB_BeginSurface( tess.shader, tess.fogNum );
-			// set some dummy parameters for RB_EndSurface
-			tess.numIndexes = 1;
-			tess.numVertexes = 0;
-			VBO_ClearQueue();
+		if ( allowVBO && VBO_IsInstancedItem( srf->vboItemIndex ) ) {
+			// instanced foliage needs a dedicated per-instance lighting
+			// shader; fall back to CPU tessellation in the dynamic light pass
+			// and when wireframe debug rendering is enabled
+#ifdef USE_PMLIGHT
+			if ( tess.dlightPass )
+				allowVBO = qfalse;
+#endif
+			if ( r_showtris->integer )
+				allowVBO = qfalse;
 		}
-		tess.surfType = SF_FOLIAGE;
-		tess.vboIndex = srf->vboItemIndex;
-		VBO_QueueItem( srf->vboItemIndex );
-		return; // no need to tesselate anything
+		if ( allowVBO ) {
+			// transition to vbo render list
+			VBO_BeginItem( srf->vboItemIndex );
+			tess.surfType = SF_FOLIAGE;
+			tess.vboIndex = srf->vboItemIndex;
+			VBO_QueueItem( srf->vboItemIndex );
+			return; // no need to tesselate anything
+		}
 	}
 #endif
 
@@ -1346,14 +1346,7 @@ static void RB_SurfaceFace( const srfSurfaceFace_t *surf ) {
 	if ( tess.allowVBO && surf->vboItemIndex ) {
 #endif
 		// transition to vbo render list
-		if ( tess.vboIndex == 0 ) {
-			RB_EndSurface();
-			RB_BeginSurface( tess.shader, tess.fogNum );
-			// set some dummy parameters for RB_EndSurface
-			tess.numIndexes = 1;
-			tess.numVertexes = 0;
-			VBO_ClearQueue();
-		}
+		VBO_BeginItem( surf->vboItemIndex );
 		tess.surfType = SF_FACE;
 		tess.vboIndex = surf->vboItemIndex;
 		VBO_QueueItem( surf->vboItemIndex );
@@ -1548,14 +1541,7 @@ static void RB_SurfaceGrid( srfGridMesh_t *cv ) {
 	if ( tess.allowVBO && cv->vboItemIndex ) {
 #endif
 		// transition to vbo render list
-		if ( tess.vboIndex == 0 ) {
-			RB_EndSurface();
-			RB_BeginSurface( tess.shader, tess.fogNum );
-			// set some dummy parameters for RB_EndSurface
-			tess.numIndexes = 1;
-			tess.numVertexes = 0;
-			VBO_ClearQueue();
-		}
+		VBO_BeginItem( cv->vboItemIndex );
 		tess.surfType = SF_GRID;
 		tess.vboIndex = cv->vboItemIndex;
 		VBO_QueueItem( cv->vboItemIndex );

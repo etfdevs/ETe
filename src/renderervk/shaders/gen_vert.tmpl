@@ -37,6 +37,12 @@ layout(set = 0, binding = 0) uniform UBO {
 };
 
 layout(location = 0) in vec3 in_position;
+#ifdef USE_FOLIAGE
+layout(location = 8) in vec4 in_foliage_origin;
+#define FOLIAGE_WORLD_POS (in_position + in_foliage_origin.xyz)
+#else
+#define FOLIAGE_WORLD_POS in_position
+#endif
 
 #ifndef USE_ENV
 layout(location = 2) in vec2 in_tex_coord0;
@@ -92,10 +98,10 @@ out gl_PerVertex {
 };
 
 void main() {
-	gl_Position = mvp * vec4(in_position, 1.0);
+	gl_Position = mvp * vec4(FOLIAGE_WORLD_POS, 1.0);
 
 	// eye-plane depth for the runtime glFog path (default GL fog distance)
-	fog_eye_depth = abs(dot(in_position.xyz - eyePos.xyz, glFogView.xyz));
+	fog_eye_depth = abs(dot(FOLIAGE_WORLD_POS - eyePos.xyz, glFogView.xyz));
 
 
 #if defined (USE_CLX_IDENT) || defined (USE_FIXED_COLOR)
@@ -111,7 +117,7 @@ void main() {
 #endif
 
 #ifdef USE_ENV
-	vec3 viewer = normalize(eyePos.xyz - in_position);
+	vec3 viewer = normalize(eyePos.xyz - FOLIAGE_WORLD_POS);
 	float d = dot(in_normal, viewer); 
 	vec2 reflected = in_normal.yz * 2 * d - viewer.yz;
 
@@ -129,8 +135,8 @@ void main() {
 #endif
 
 #ifdef USE_FOG
-	float s = dot(in_position, fogDistanceVector.xyz) + fogDistanceVector.w;
-	float t = dot(in_position, fogDepthVector.xyz) + fogDepthVector.w;
+	float s = dot(FOLIAGE_WORLD_POS, fogDistanceVector.xyz) + fogDistanceVector.w;
+	float t = dot(FOLIAGE_WORLD_POS, fogDepthVector.xyz) + fogDepthVector.w;
 
 	if ( fogEyeT.y == 1.0 ) {
 		if ( t < 0.0 ) {

@@ -764,6 +764,12 @@ static void RB_FogPass( qboolean rebindIndex ) {
 		return;
 	}
 
+#ifdef USE_VBO
+	if ( tess.vboIndex && VBO_IsInstancedItem( tess.vboIndex ) ) {
+		pipeline = vk.fog_foliage_pipelines[tess.shader->fogPass - 1][tess.shader->cullType][tess.shader->polygonOffset];
+	}
+#endif
+
 	// fog parameters
 	vk_bind_pipeline( pipeline );
 	if ( rebindIndex ) {
@@ -1233,9 +1239,16 @@ static void RB_IterateStagesGeneric( const shaderCommands_t *input )
 	int fog_stage;
 	qboolean pushUniform;
 	qboolean glFogActive;
+	qboolean foliage;
 	float glFogMode;
 
 	vk_bind_index();
+
+#ifdef USE_VBO
+	foliage = ( tess.vboIndex && VBO_IsInstancedItem( tess.vboIndex ) ) ? qtrue : qfalse;
+#else
+	foliage = qfalse;
+#endif
 
 	tess_flags = input->shader->tessFlags;
 
@@ -1333,7 +1346,13 @@ static void RB_IterateStagesGeneric( const shaderCommands_t *input )
 			GL_Bind( tr.whiteImage ); // replace diffuse texture with a white one thus effectively render only lightmap
 		}
 
-		if ( backEnd.viewParms.portalView == PV_MIRROR ) {
+		if ( foliage ) {
+			if ( backEnd.viewParms.portalView == PV_MIRROR ) {
+				pipeline = pStage->vk_foliage_mirror_pipeline[fog_stage];
+			} else {
+				pipeline = pStage->vk_foliage_pipeline[fog_stage];
+			}
+		} else if ( backEnd.viewParms.portalView == PV_MIRROR ) {
 			pipeline = pStage->vk_mirror_pipeline[fog_stage];
 		} else {
 			pipeline = pStage->vk_pipeline[fog_stage];

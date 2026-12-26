@@ -263,6 +263,63 @@ function(_vulkan_shader_add_template_variants)
             endif()
         endforeach()
     endforeach()
+
+    # Instanced foliage vertex shader variants (appended at the end so the
+    # existing shader data ordering stays stable).
+    _vulkan_shader_add_task("fog_vert_foliage" "fog.vert" "vert"
+        "-DUSE_FOLIAGE" "-")
+
+    foreach(tx_index RANGE 0 1)
+        list(GET tx_flags ${tx_index} tx_flag)
+        list(GET tx_ids ${tx_index} tx_id)
+        foreach(mode_index RANGE 0 1)
+            list(GET mode_flags ${mode_index} mode_flag)
+            list(GET mode_ids ${mode_index} mode_id)
+            foreach(env_index RANGE 0 1)
+                list(GET env_flags ${env_index} env_flag)
+                list(GET env_ids ${env_index} env_id)
+                foreach(fog_index RANGE 0 1)
+                    list(GET fog_flags ${fog_index} fog_flag)
+                    list(GET fog_ids ${fog_index} fog_id)
+
+                    _vulkan_shader_join_defines(defines "${tx_flag}" "${mode_flag}" "${env_flag}" "${fog_flag}" "-DUSE_FOLIAGE")
+                    _vulkan_shader_add_task(
+                        "vert_${tx_id}_${mode_id}${env_id}${fog_id}_foliage"
+                        "gen_vert.tmpl" "vert" "${defines}"
+                        "-")
+                endforeach()
+            endforeach()
+        endforeach()
+    endforeach()
+
+    foreach(tx_index RANGE 0 2)
+        list(GET tx_flags ${tx_index} tx_flag)
+        list(GET tx_ids ${tx_index} tx_id)
+        list(GET cl_flags ${tx_index} cl_flag)
+        list(GET cl_ids ${tx_index} cl_id)
+        foreach(env_index RANGE 0 1)
+            list(GET env_flags ${env_index} env_flag)
+            list(GET env_ids ${env_index} env_id)
+            foreach(fog_index RANGE 0 1)
+                list(GET fog_flags ${fog_index} fog_flag)
+                list(GET fog_ids ${fog_index} fog_id)
+
+                _vulkan_shader_join_defines(defines "${tx_flag}" "${env_flag}" "${fog_flag}" "-DUSE_FOLIAGE")
+                _vulkan_shader_add_task(
+                    "vert_${tx_id}${env_id}${fog_id}_foliage"
+                    "gen_vert.tmpl" "vert" "${defines}"
+                    "-")
+
+                if(NOT tx_index EQUAL 0)
+                    _vulkan_shader_join_defines(defines "${tx_flag}" "${cl_flag}" "${env_flag}" "${fog_flag}" "-DUSE_FOLIAGE")
+                    _vulkan_shader_add_task(
+                        "vert_${tx_id}_${cl_id}${env_id}${fog_id}_foliage"
+                        "gen_vert.tmpl" "vert" "${defines}"
+                        "-")
+                endif()
+            endforeach()
+        endforeach()
+    endforeach()
 endfunction()
 
 # Register the shader build step for target and make it consume the
@@ -294,6 +351,11 @@ function(add_vulkan_shader_generation target)
     _vulkan_shader_add_individual_variants()
     _vulkan_shader_add_template_variants()
     get_property(tasks GLOBAL PROPERTY VULKAN_SHADER_TASKS)
+
+    # Pass the task list through a file: the list is too long for a single
+    # Windows command line when every foliage variant is enabled.
+    set(tasks_file "${output_dir}/shader_tasks.txt")
+    file(GENERATE OUTPUT "${tasks_file}" CONTENT "${tasks}")
 
     set(spv_files "")
     foreach(task IN LISTS tasks)
@@ -339,9 +401,9 @@ function(add_vulkan_shader_generation target)
             "-DVK_SHADER_DATA_FILE=${data_file}"
             "-DVK_SHADER_BINDING_FILE=${binding_file}"
             "-DVK_SHADER_GENERATE_BINDINGS=${USE_VULKAN_SHADER_BINDINGS}"
-            "-DVK_SHADER_TASKS=${tasks}"
+            "-DVK_SHADER_TASKS_FILE=${tasks_file}"
             -P "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/generate_vulkan_shader_data.cmake"
-        DEPENDS ${spv_files}
+        DEPENDS ${spv_files} "${tasks_file}"
         COMMENT "Generating Vulkan shader data"
         VERBATIM
     )

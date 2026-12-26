@@ -3317,6 +3317,10 @@ static void InitShader( const char *name, int lightmapIndex ) {
 
 	for ( i = 0 ; i < MAX_SHADER_STAGES ; i++ ) {
 		stages[i].bundle[0].texMods = texMods[i];
+#ifdef USE_VULKAN
+		stages[i].vk_foliage_pipeline[0] = stages[i].vk_foliage_pipeline[1] = ~0U;
+		stages[i].vk_foliage_mirror_pipeline[0] = stages[i].vk_foliage_mirror_pipeline[1] = ~0U;
+#endif
 	}
 
 #ifdef USE_PMLIGHT

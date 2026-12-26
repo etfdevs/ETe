@@ -398,6 +398,8 @@ typedef struct {
 
 	uint32_t		vk_pipeline[2]; // normal,fogged
 	uint32_t		vk_mirror_pipeline[2];
+	uint32_t		vk_foliage_pipeline[2]; // instanced foliage, normal,fogged
+	uint32_t		vk_foliage_mirror_pipeline[2];
 
 	uint32_t		vk_pipeline_df; // depthFragment
 	uint32_t		vk_mirror_pipeline_df;
@@ -2474,6 +2476,8 @@ extern void VBO_Cleanup( void );
 extern void VBO_QueueItem( int itemIndex );
 extern void VBO_ClearQueue( void );
 extern void VBO_Flush( void );
+extern void VBO_BeginItem( int itemIndex );
+extern qboolean VBO_IsInstancedItem( int itemIndex );
 #endif
 
 #endif //TR_LOCAL_H
