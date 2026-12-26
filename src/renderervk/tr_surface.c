@@ -436,13 +436,10 @@ void RB_SurfaceFoliage( const srfFoliage_t *srf ) {
 		if ( allowVBO && VBO_IsInstancedItem( srf->vboItemIndex ) ) {
 			// instanced foliage needs a dedicated per-instance lighting
 			// shader; fall back to CPU tessellation in the dynamic light pass
-			// and when wireframe debug rendering is enabled
 #ifdef USE_PMLIGHT
 			if ( tess.dlightPass )
 				allowVBO = qfalse;
 #endif
-			if ( r_showtris->integer )
-				allowVBO = qfalse;
 		}
 		if ( allowVBO ) {
 			// transition to vbo render list

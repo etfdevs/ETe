@@ -6,6 +6,12 @@ layout(push_constant) uniform Transform {
 };
 
 layout(location = 0) in vec3 in_position;
+#ifdef USE_FOLIAGE
+layout(location = 8) in vec4 in_foliage_origin;
+#define FOLIAGE_WORLD_POS (in_position + in_foliage_origin.xyz)
+#else
+#define FOLIAGE_WORLD_POS in_position
+#endif
 //layout(location = 1) in vec4 in_color;
 //layout(location = 2) in vec2 in_tex_coord0;
 //layout(location = 3) in vec2 in_tex_coord1;
@@ -19,7 +25,7 @@ out gl_PerVertex {
 };
 
 void main() {
-	gl_Position = mvp * vec4(in_position, 1.0);
+	gl_Position = mvp * vec4(FOLIAGE_WORLD_POS, 1.0);
 
 	//frag_color = in_color;
 	//frag_tex_coord0 = in_tex_coord0;

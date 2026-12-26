@@ -306,16 +306,27 @@ static void DrawTris( const shaderCommands_t *input ) {
 #ifdef USE_VBO
 	if ( tess.vboIndex ) {
 		vec4_t iboColor, softColor;
+		qboolean instanced = VBO_IsInstancedItem( tess.vboIndex );
 
 		// green for IBO items
 		Vector4Set( iboColor, 0.25f, 1.0f, 0.25f, alpha ? tr.trisColor[3] : 1.0f );
 		// cyan for soft-index items
 		Vector4Set( softColor, 0.25f, 1.0f, 0.55f, alpha ? tr.trisColor[3] : 1.0f );
 
+		if ( instanced ) {
+			pipeline = vk.tris_foliage_debug_pipelines[cull][mirror][mode][alpha];
+		}
 		vk_bind_pipeline( pipeline );
 		vk_bind_geometry( TESS_XYZ );
 		if ( !vk_prepare_geometry_draw( depth_range ) )
 			return;
+
+		if ( instanced ) {
+			// instanced foliage uses the device-local static VBO indexes
+			vk_update_debug_color( iboColor );
+			VBO_RenderFoliageItems();
+			return;
+		}
 
 		vk_update_debug_color( iboColor );
 		VBO_RenderIBOItems();

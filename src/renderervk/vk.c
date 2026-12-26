@@ -4131,8 +4131,10 @@ static void vk_create_shader_modules( void )
 
 	vk.modules.color_fs = SHADER_MODULE( color_frag_spv );
 	vk.modules.color_vs = SHADER_MODULE( color_vert_spv );
+	vk.modules.color_vs_foliage = SHADER_MODULE( color_vert_foliage );
 
 	SET_OBJECT_NAME( vk.modules.color_vs, "single-color vertex module", VK_DEBUG_REPORT_OBJECT_TYPE_SHADER_MODULE_EXT );
+	SET_OBJECT_NAME( vk.modules.color_vs_foliage, "instanced foliage single-color vertex module", VK_DEBUG_REPORT_OBJECT_TYPE_SHADER_MODULE_EXT );
 	SET_OBJECT_NAME( vk.modules.color_fs, "single-color fragment module", VK_DEBUG_REPORT_OBJECT_TYPE_SHADER_MODULE_EXT );
 
 	vk.modules.fog_vs = SHADER_MODULE( fog_vert_spv );
@@ -4367,6 +4369,10 @@ static void vk_alloc_persistent_pipelines( void )
 							def.state_bits |= alpha_state_bit;
 
 						vk.tris_debug_pipelines[cull][mirror][mode][alpha] = vk_find_pipeline_ext( 0, &def, qfalse );
+
+						def.foliage = qtrue;
+						vk.tris_foliage_debug_pipelines[cull][mirror][mode][alpha] = vk_find_pipeline_ext( 0, &def, qfalse );
+						def.foliage = qfalse;
 					}
 				}
 			}
@@ -6144,6 +6150,7 @@ void vk_shutdown( refShutdownCode_t code )
 
 	qvkDestroyShaderModule( vk.device, vk.modules.color_fs, NULL );
 	qvkDestroyShaderModule( vk.device, vk.modules.color_vs, NULL );
+	qvkDestroyShaderModule( vk.device, vk.modules.color_vs_foliage, NULL );
 
 	qvkDestroyShaderModule(vk.device, vk.modules.fog_vs, NULL);
 	qvkDestroyShaderModule(vk.device, vk.modules.fog_vs_foliage, NULL);
@@ -7417,6 +7424,14 @@ VkPipeline create_pipeline( const Vk_Pipeline_Def *def, renderPass_t renderPassI
 				break;
 			case TYPE_SIGNLE_TEXTURE_DF:
 				vs_module = &vk.modules.vert.ident1_foliage[0][0][0];
+				break;
+
+			case TYPE_COLOR_BLACK:
+			case TYPE_COLOR_WHITE:
+			case TYPE_COLOR_GREEN:
+			case TYPE_COLOR_RED:
+			case TYPE_COLOR_DEBUG:
+				vs_module = &vk.modules.color_vs_foliage;
 				break;
 
 			case TYPE_MULTI_TEXTURE_ADD2_IDENTITY:

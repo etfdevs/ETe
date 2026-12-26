@@ -268,6 +268,8 @@ function(_vulkan_shader_add_template_variants)
     # existing shader data ordering stays stable).
     _vulkan_shader_add_task("fog_vert_foliage" "fog.vert" "vert"
         "-DUSE_FOLIAGE" "-")
+    _vulkan_shader_add_task("color_vert_foliage" "color.vert" "vert"
+        "-DUSE_FOLIAGE" "vk.modules.color_vs_foliage")
 
     foreach(tx_index RANGE 0 1)
         list(GET tx_flags ${tx_index} tx_flag)

@@ -610,6 +610,7 @@ typedef struct {
 
 		VkShaderModule color_fs;
 		VkShaderModule color_vs;
+		VkShaderModule color_vs_foliage;
 
 		VkShaderModule bloom_fs;
 		VkShaderModule blur_fs;
@@ -677,6 +678,7 @@ typedef struct {
 	// dim 2 is r_trisMode 0 vs 1
 	// dim 3 is r_trisColor full opaque vs alpha value is < 1.f
 	uint32_t tris_debug_pipelines[3][2][2][2];
+	uint32_t tris_foliage_debug_pipelines[3][2][2][2];
 
 #if 0
 	uint32_t tris_debug_pipeline;
