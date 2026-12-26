@@ -1028,6 +1028,89 @@ static void LerpMeshVertexes(md3Surface_t *surf, float backlerp)
 	}
 }
 
+#ifdef USE_VULKAN
+static const vkMd3CacheSurface_t *RB_MD3StaticCacheLookup( const model_t *mod, const md3Surface_t *surface ) {
+	int lod;
+
+	if ( mod == NULL || mod->type != MOD_MESH ) {
+		return NULL;
+	}
+
+	for ( lod = 0; lod < MD3_MAX_LODS; lod++ ) {
+		md3Header_t *hdr = mod->model.md3[lod];
+		vkMd3CacheSurface_t *cache = mod->vkMd3Cache[lod];
+		md3Surface_t *s;
+		int i;
+
+		if ( hdr == NULL || cache == NULL ) {
+			continue;
+		}
+
+		s = (md3Surface_t *)( (byte *)hdr + hdr->ofsSurfaces );
+		for ( i = 0; i < hdr->numSurfaces; i++, s = (md3Surface_t *)( (byte *)s + s->ofsEnd ) ) {
+			if ( s == surface ) {
+				return &cache[i];
+			}
+		}
+	}
+
+	return NULL;
+}
+
+/*
+=============
+RB_SurfaceMeshStatic
+=============
+*/
+static qboolean RB_SurfaceMeshStatic( md3Surface_t *surface ) {
+	const trRefEntity_t *ent = backEnd.currentEntity;
+	const model_t *mod;
+	const vkMd3CacheSurface_t *cache;
+
+	if ( !r_vkStaticMd3->integer || !vk.md3StaticEnabled || !tess.shader->vkMd3Static ) {
+		return qfalse;
+	}
+	if ( tess.fogNum != 0 || backEnd.projection2D || r_showtris->integer ||
+		r_shownormals->integer || r_lightmap->integer ) {
+		return qfalse;
+	}
+#ifdef USE_PMLIGHT
+	if ( tess.dlightPass ) {
+		return qfalse;
+	}
+#endif
+#ifdef USE_LEGACY_DLIGHTS
+	if ( tess.dlightBits ) {
+		return qfalse;
+	}
+#endif
+	if ( ent == NULL || surface->numFrames != 1 ) {
+		return qfalse;
+	}
+
+	mod = R_GetModelByHandle( ent->e.hModel );
+	cache = RB_MD3StaticCacheLookup( mod, surface );
+	if ( cache == NULL || cache->num_vertices <= 0 || cache->num_indexes <= 0 ) {
+		return qfalse;
+	}
+
+	if ( tess.numSkinDraws > 0 || tess.numMd3Draws >= MAX_VK_MD3_DRAWS ) {
+		RB_EndSurface();
+		RB_BeginSurface( tess.shader, tess.fogNum );
+	}
+
+	tess.md3Draws[tess.numMd3Draws].normals = (const md3XyzNormal_t *)( (const byte *)surface + surface->ofsXyzNormals );
+	tess.md3Draws[tess.numMd3Draws].vertex_offset = cache->vertex_offset;
+	tess.md3Draws[tess.numMd3Draws].st0_offset = cache->st0_offset;
+	tess.md3Draws[tess.numMd3Draws].index_offset = cache->index_offset;
+	tess.md3Draws[tess.numMd3Draws].num_vertices = cache->num_vertices;
+	tess.md3Draws[tess.numMd3Draws].num_indexes = cache->num_indexes;
+	tess.numMd3Draws++;
+
+	return qtrue;
+}
+#endif
+
 /*
 =============
 RB_SurfaceMesh
@@ -1051,6 +1134,16 @@ static void RB_SurfaceMesh(md3Surface_t *surface) {
 
 #ifdef USE_VBO
 	VBO_Flush();
+#endif
+
+#ifdef USE_VULKAN
+	if ( RB_SurfaceMeshStatic( surface ) ) {
+		return;
+	}
+	if ( tess.numMd3Draws > 0 ) {
+		RB_EndSurface();
+		RB_BeginSurface( tess.shader, tess.fogNum );
+	}
 #endif
 
 	RB_CHECKOVERFLOW( surface->numVerts, surface->numTriangles * 3 );

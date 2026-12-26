@@ -402,6 +402,7 @@ typedef struct {
 	uint32_t		vk_foliage_mirror_pipeline[2];
 	uint32_t		vk_skin_pipeline; // GPU-skinned MDM, unfogged
 	uint32_t		vk_skin_mirror_pipeline;
+	uint32_t		vkMd3TessFlags; // unoptimized vertex attributes for static MD3 path
 
 	uint32_t		vk_pipeline_df; // depthFragment
 	uint32_t		vk_mirror_pipeline_df;
@@ -498,6 +499,7 @@ typedef struct shader_s {
 #endif
 	qboolean	fogCollapse;
 	qboolean	vkSkinnable; // MDM surfaces can be skinned in the vertex shader
+	qboolean	vkMd3Static; // single-frame MD3 surfaces can use the static model cache
 	int			tessFlags;
 
 #ifdef USE_VBO
@@ -1204,6 +1206,17 @@ typedef union {
 	iqmData_t *iqm;				// only if type == MOD_IQM
 } model_u;
 
+#ifdef USE_VULKAN
+// Per MD3 surface geometry cached in the static model buffer.
+typedef struct {
+	uint32_t	vertex_offset; // start of the vec4 xyz array
+	uint32_t	st0_offset;    // start of the vec2 texture coord array
+	uint32_t	index_offset;  // start of the uint32 index array
+	int			num_vertices;
+	int			num_indexes;
+} vkMd3CacheSurface_t;
+#endif
+
 typedef struct model_s {
 	char		name[MAX_QPATH];
 	modtype_t	type;
@@ -1220,6 +1233,10 @@ typedef struct model_s {
 
 	// MDM/MDS: per surface, first vertex in the Vulkan skin buffer (-1 = CPU)
 	int *vkSkinFirstVertex;
+#ifdef USE_VULKAN
+	// MD3: per LOD and surface, cached static geometry (NULL if not cached)
+	vkMd3CacheSurface_t *vkMd3Cache[MD3_MAX_LODS];
+#endif
 } model_t;
 
 
@@ -1621,6 +1638,7 @@ extern cvar_t	*r_renderHeight;
 extern cvar_t	*r_renderScale;
 extern cvar_t	*r_vkPipelineCache;
 extern cvar_t	*r_vkGpuSkin;
+extern cvar_t	*r_vkStaticMd3;
 #endif
 
 //extern cvar_t	*r_dlightBacks;			// dlight non-facing surfaces for continuity
@@ -1891,6 +1909,16 @@ typedef struct {
 	int			first_index;
 	int			num_indexes;
 } vkSkinDraw_t;
+
+#define MAX_VK_MD3_DRAWS 32
+typedef struct {
+	const md3XyzNormal_t	*normals; // frame 0 compressed xyz/normals for static color generation
+	uint32_t	vertex_offset;
+	uint32_t	st0_offset;
+	uint32_t	index_offset;
+	int			num_vertices;
+	int			num_indexes;
+} vkMd3Draw_t;
 #endif
 
 typedef struct shaderCommands_s
@@ -1933,6 +1961,8 @@ typedef struct shaderCommands_s
 	Vk_Depth_Range depthRange;
 	vkSkinDraw_t skinDraws[MAX_VK_SKIN_DRAWS];
 	int numSkinDraws;
+	vkMd3Draw_t md3Draws[MAX_VK_MD3_DRAWS];
+	int numMd3Draws;
 #endif
 
 	// info extracted from current shader

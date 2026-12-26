@@ -497,6 +497,7 @@ void RB_BeginSurface( shader_t *shader, int fogNum ) {
 	tess.numVertexes = 0;
 #ifdef USE_VULKAN
 	tess.numSkinDraws = 0;
+	tess.numMd3Draws = 0;
 #endif
 	tess.shader = state;
 	tess.fogNum = fogNum;
@@ -1314,6 +1315,108 @@ static void VK_SkinStageColor( const shaderStage_t *pStage, vec4_t color, int *m
 	color[3] = a;
 }
 
+static color4ub_t s_md3Colors[NUM_TEXTURE_BUNDLES][SHADER_MAX_VERTEXES];
+
+/*
+** VK_Md3StageColors
+**
+** Mirrors R_ComputeColors() for the static single-frame MD3 path, using the
+** cached frame-0 normals for diffuse lighting and the current entity color.
+*/
+static qboolean VK_Md3StageColors( const shaderStage_t *pStage, int bundleIndex,
+	const md3XyzNormal_t *normals, int numVertexes, color4ub_t *dest ) {
+	const textureBundle_t *bundle = &pStage->bundle[bundleIndex];
+	const trRefEntity_t *ent = backEnd.currentEntity;
+	color4ub_t base;
+	int i;
+
+	if ( dest == NULL || numVertexes <= 0 ) {
+		return qfalse;
+	}
+
+	base.u32 = 0xffffffffu;
+	switch ( bundle->rgbGen ) {
+		case CGEN_IDENTITY:
+			base.u32 = 0xffffffffu;
+			break;
+		case CGEN_BAD:
+		case CGEN_IDENTITY_LIGHTING:
+			base.rgba[0] = base.rgba[1] = base.rgba[2] = base.rgba[3] = (byte)tr.identityLightByte;
+			break;
+		case CGEN_CONST:
+			base = bundle->constantColor;
+			break;
+		case CGEN_ENTITY:
+			if ( ent ) {
+				base = ent->e.shader;
+			}
+			break;
+		case CGEN_ONE_MINUS_ENTITY:
+			if ( ent ) {
+				for ( i = 0; i < 4; i++ ) {
+					base.rgba[i] = (byte)( 255 - ent->e.shader.rgba[i] );
+				}
+			}
+			break;
+		case CGEN_LIGHTING_DIFFUSE:
+			base.u32 = 0xffffffffu;
+			break;
+		default:
+			return qfalse;
+	}
+
+	switch ( bundle->alphaGen ) {
+		case AGEN_SKIP:
+			break;
+		case AGEN_IDENTITY:
+			base.rgba[3] = 255;
+			break;
+		case AGEN_CONST:
+			base.rgba[3] = bundle->constantColor.rgba[3];
+			break;
+		case AGEN_ENTITY:
+			if ( ent ) {
+				base.rgba[3] = ent->e.shader.rgba[3];
+			}
+			break;
+		case AGEN_ONE_MINUS_ENTITY:
+			if ( ent ) {
+				base.rgba[3] = (byte)( 255 - ent->e.shader.rgba[3] );
+			}
+			break;
+		default:
+			return qfalse;
+	}
+
+	if ( bundle->rgbGen == CGEN_LIGHTING_DIFFUSE ) {
+		if ( normals == NULL || ent == NULL ) {
+			return qfalse;
+		}
+		for ( i = 0; i < numVertexes; i++ ) {
+			vec3_t normal;
+			int dp;
+
+			R_LatLongToNormal( normal, normals[i].normal );
+			dp = Q_ftol( ENTITY_LIGHT_STEPS * DotProduct( normal, ent->lightDir ) );
+			if ( dp <= 0 ) {
+				dest[i].u32 = (uint32_t)ent->entityLightInt[0];
+			} else if ( dp >= ENTITY_LIGHT_STEPS ) {
+				dest[i].u32 = (uint32_t)ent->entityLightInt[ENTITY_LIGHT_STEPS - 1];
+			} else {
+				dest[i].u32 = (uint32_t)ent->entityLightInt[dp];
+			}
+			dest[i].rgba[3] = base.rgba[3];
+		}
+	} else {
+		uint32_t *out = (uint32_t *)dest;
+		for ( i = 0; i < numVertexes; i++ ) {
+			out[i] = base.u32;
+		}
+	}
+
+	return qtrue;
+}
+
 static void RB_IterateStagesGeneric( const shaderCommands_t *input, qboolean fogCollapse )
 #else
 static void RB_IterateStagesGeneric( const shaderCommands_t *input )
@@ -1330,13 +1433,21 @@ static void RB_IterateStagesGeneric( const shaderCommands_t *input )
 	qboolean glFogActive;
 	qboolean foliage;
 	qboolean skin;
+	qboolean md3;
 	float glFogMode;
 	vec4_t skinColor;
 	int skinMode;
-
-	vk_bind_index();
+	VkBuffer saved_index_buffer = VK_NULL_HANDLE;
+	uint32_t saved_index_offset = 0;
 
 	skin = ( tess.numSkinDraws > 0 ) ? qtrue : qfalse;
+	md3 = ( tess.numMd3Draws > 0 ) ? qtrue : qfalse;
+
+	if ( !md3 || tess.numIndexes > 0 ) {
+		vk_bind_index();
+		saved_index_buffer = vk.cmd->curr_index_buffer;
+		saved_index_offset = vk.cmd->curr_index_offset;
+	}
 
 #ifdef USE_VBO
 	foliage = ( tess.vboIndex && VBO_IsInstancedItem( tess.vboIndex ) ) ? qtrue : qfalse;
@@ -1456,6 +1567,43 @@ static void RB_IterateStagesGeneric( const shaderCommands_t *input )
 				vk_bind_skin_uniform( draw->bone_offset );
 				vk_draw_skin_geometry( draw->num_indexes, draw->first_index, draw->first_vertex, tess.depthRange );
 			}
+		} else if ( md3 && fog_stage == 0 ) {
+			if ( backEnd.viewParms.portalView == PV_MIRROR ) {
+				pipeline = pStage->vk_mirror_pipeline[0];
+			} else {
+				pipeline = pStage->vk_pipeline[0];
+			}
+
+			vk_bind_pipeline( pipeline );
+			for ( i = 0; i < tess.numMd3Draws; i++ ) {
+				const vkMd3Draw_t *draw = &tess.md3Draws[i];
+				const color4ub_t *colors[3] = { NULL, NULL, NULL };
+				uint32_t md3_flags = pStage->vkMd3TessFlags;
+				int b;
+
+				for ( b = 0; b < NUM_TEXTURE_BUNDLES; b++ ) {
+					if ( md3_flags & ( TESS_RGBA0 << b ) ) {
+						if ( !VK_Md3StageColors( pStage, b, draw->normals, draw->num_vertices, s_md3Colors[b] ) ) {
+							md3_flags = 0;
+							break;
+						}
+						colors[b] = s_md3Colors[b];
+					}
+				}
+
+				if ( !md3_flags || !vk_bind_md3_geometry( md3_flags, draw->vertex_offset, draw->st0_offset, colors, draw->num_vertices ) ) {
+					continue;
+				}
+				vk_draw_md3_geometry( draw->num_indexes, draw->index_offset, tess.depthRange );
+			}
+
+			if ( tess.numIndexes > 0 && tess.numVertexes > 0 ) {
+				if ( saved_index_buffer != VK_NULL_HANDLE ) {
+					vk_bind_index_buffer( saved_index_buffer, saved_index_offset );
+				}
+				vk_bind_geometry( pStage->vkMd3TessFlags );
+				vk_draw_geometry( tess.depthRange, qtrue );
+			}
 		} else {
 			if ( foliage ) {
 				if ( backEnd.viewParms.portalView == PV_MIRROR ) {
@@ -1533,7 +1681,7 @@ static void RB_IterateStagesGeneric( const shaderCommands_t *input )
 	if ( pushUniform ) {
 		VK_PushUniform( &uniform );
 	}
-	if ( tess_flags && !skin ) // fog-only shaders?
+	if ( tess_flags && !skin && !md3 ) // fog-only shaders?
 		vk_bind_geometry( tess_flags );
 #endif
 }
@@ -1920,7 +2068,7 @@ void RB_EndSurface( void ) {
 
 	if ( input->numIndexes == 0
 #ifdef USE_VULKAN
-		&& input->numSkinDraws == 0
+		&& input->numSkinDraws == 0 && input->numMd3Draws == 0
 #endif
 		) {
 		//VBO_UnBind();
@@ -1985,6 +2133,7 @@ void RB_EndSurface( void ) {
 	tess.numVertexes = 0;
 #ifdef USE_VULKAN
 	tess.numSkinDraws = 0;
+	tess.numMd3Draws = 0;
 #endif
 
 #ifdef USE_VBO

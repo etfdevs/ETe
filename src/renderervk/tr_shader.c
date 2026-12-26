@@ -3452,6 +3452,95 @@ static void ComputeVkSkinnable( void )
 
 	shader.vkSkinnable = qtrue;
 }
+
+/*
+====================
+VkMd3ColorGenSupported
+
+Returns true when VK_Md3StageColors() can reproduce this bundle's vertex
+colors for the static single-frame MD3 path.
+====================
+*/
+static qboolean VkMd3ColorGenSupported( const textureBundle_t *bundle )
+{
+	switch ( bundle->rgbGen ) {
+		case CGEN_BAD:
+		case CGEN_IDENTITY_LIGHTING:
+		case CGEN_IDENTITY:
+		case CGEN_ENTITY:
+		case CGEN_ONE_MINUS_ENTITY:
+		case CGEN_LIGHTING_DIFFUSE:
+		case CGEN_CONST:
+			break;
+		default:
+			return qfalse;
+	}
+
+	switch ( bundle->alphaGen ) {
+		case AGEN_IDENTITY:
+		case AGEN_SKIP:
+		case AGEN_ENTITY:
+		case AGEN_ONE_MINUS_ENTITY:
+		case AGEN_CONST:
+			break;
+		default:
+			return qfalse;
+	}
+
+	return qtrue;
+}
+
+/*
+====================
+ComputeVkStaticMd3
+
+Marks shaders whose MD3 stages can be rendered from the cached static
+single-frame geometry. The static path keeps the normal stage pipelines and
+only requires entity-independent geometry/texture coordinates; per-entity
+vertex colors are generated from the cached frame-0 normals.
+====================
+*/
+static void ComputeVkStaticMd3( void )
+{
+	const int allowed = TESS_XYZ | TESS_RGBA0 | TESS_RGBA1 | TESS_RGBA2 |
+		TESS_ST0 | TESS_ST1 | TESS_ST2 | TESS_ENT0 | TESS_ENT1 | TESS_ENT2;
+	int i, b;
+
+	shader.vkMd3Static = qfalse;
+
+	if ( !vk.md3StaticEnabled || !stages[0].active || shader.isSky || shader.numDeforms ||
+		shader.entityMergable || shader.lightmapIndex >= 0 || shader.sort == SS_PORTAL ||
+		shader.sort == SS_ENVIRONMENT || shader.sort == SS_FOG || shader.sort == SS_STENCIL_SHADOW ||
+		( shader.tessFlags & ~TESS_XYZ ) != 0 ) {
+		return;
+	}
+
+	for ( i = 0; i < shader.numUnfoggedPasses; i++ ) {
+		shaderStage_t *pStage = &stages[i];
+
+		if ( !pStage->active || pStage->depthFragment ||
+			pStage->numTexBundles < 1 || pStage->numTexBundles > NUM_TEXTURE_BUNDLES ||
+			( pStage->tessFlags & ~allowed ) != 0 ) {
+			return;
+		}
+
+		for ( b = 0; b < pStage->numTexBundles; b++ ) {
+			const textureBundle_t *bundle = &pStage->bundle[b];
+
+			if ( bundle->tcGen != TCGEN_TEXTURE || bundle->numTexMods != 0 || bundle->isLightmap ||
+				!VkMd3ColorGenSupported( bundle ) ) {
+				return;
+			}
+		}
+
+		// the later redundant-stage optimization clears tessFlags bits that
+		// rely on persisted vertex-buffer bindings; the static MD3 path binds
+		// attributes per draw, so preserve the full pipeline requirements
+		pStage->vkMd3TessFlags = pStage->tessFlags | TESS_XYZ;
+	}
+
+	shader.vkMd3Static = qtrue;
+}
 #endif
 
 
@@ -4000,6 +4089,8 @@ static shader_t *FinishShader( void ) {
 			}
 		}
 	}
+
+	ComputeVkStaticMd3();
 #endif // USE_VULKAN
 
 #ifdef USE_PMLIGHT

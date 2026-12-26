@@ -1461,7 +1461,7 @@ static qboolean RB_MDM_SurfaceAnimGPU( mdmSurface_t *surface, const mdmHeader_t 
 		return qfalse;
 	}
 #endif
-	if ( !ent || tess.numVertexes != 0 ) {
+	if ( !ent || tess.numVertexes != 0 || tess.numMd3Draws != 0 ) {
 		return qfalse;
 	}
 	if ( !tess.xstages || !tess.xstages[0] || !tess.xstages[0]->vk_skin_pipeline ) {
@@ -1633,7 +1633,7 @@ void RB_MDM_SurfaceAnim( mdmSurface_t *surface ) {
 		return;
 	}
 	// a CPU-skinned surface cannot share a batch with GPU-skinned ones
-	if ( tess.numSkinDraws > 0 ) {
+	if ( tess.numSkinDraws > 0 || tess.numMd3Draws > 0 ) {
 		RB_EndSurface();
 		RB_BeginSurface( tess.shader, tess.fogNum );
 	}

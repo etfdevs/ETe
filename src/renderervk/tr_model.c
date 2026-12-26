@@ -405,6 +405,9 @@ model_t *R_AllocModel( void ) {
 	mod = ri.Hunk_Alloc( sizeof( *tr.models[tr.numModels] ), h_low );
 	mod->index = tr.numModels;
 	mod->vkSkinFirstVertex = NULL;
+#ifdef USE_VULKAN
+	Com_Memset( mod->vkMd3Cache, 0, sizeof( mod->vkMd3Cache ) );
+#endif
 	tr.models[tr.numModels] = mod;
 	tr.numModels++;
 
@@ -907,6 +910,130 @@ static qboolean R_LoadMDC( model_t *mod, int lod, void *buffer, int fileSize, co
 // done.
 //-------------------------------------------------------------------------------
 
+#ifdef USE_VULKAN
+/*
+=================
+R_LoadMD3StaticCache
+
+Uploads single-frame MD3 surface geometry (frame 0 positions, texture
+coordinates and triangle indices) to the static model buffer so those
+surfaces can be drawn without per-frame CPU tessellation/upload. Surfaces
+which do not fit or are not single-frame stay on the CPU path.
+=================
+*/
+static void R_LoadMD3StaticCache( model_t *mod, int lod, md3Header_t *hdr ) {
+	md3Surface_t *surf, *s;
+	vkMd3CacheSurface_t *cache;
+	byte *block;
+	int i, j;
+	int size;
+
+	if ( !vk.md3StaticEnabled || hdr->numFrames != 1 || hdr->numSurfaces <= 0 ) {
+		return;
+	}
+
+	cache = ri.Hunk_Alloc( sizeof( *cache ) * hdr->numSurfaces, h_low );
+	Com_Memset( cache, 0, sizeof( *cache ) * hdr->numSurfaces );
+	mod->vkMd3Cache[lod] = cache;
+
+	size = 0;
+	for ( i = 0, surf = (md3Surface_t *)( (byte *)hdr + hdr->ofsSurfaces ); i < hdr->numSurfaces; i++, surf = (md3Surface_t *)( (byte *)surf + surf->ofsEnd ) ) {
+		qboolean ok = ( surf->numFrames == 1 && surf->numVerts > 0 && surf->numVerts < SHADER_MAX_VERTEXES &&
+			surf->numTriangles > 0 && surf->numTriangles < SHADER_MAX_INDEXES / 3 ) ? qtrue : qfalse;
+
+		if ( ok ) {
+			const md3Triangle_t *tri = (const md3Triangle_t *)( (const byte *)surf + surf->ofsTriangles );
+			for ( j = 0; j < surf->numTriangles; j++ ) {
+				if ( tri[j].indexes[0] >= (uint32_t)surf->numVerts ||
+					tri[j].indexes[1] >= (uint32_t)surf->numVerts ||
+					tri[j].indexes[2] >= (uint32_t)surf->numVerts ) {
+					ok = qfalse;
+					break;
+				}
+			}
+		}
+		if ( !ok ) {
+			continue;
+		}
+
+		size = PAD( size, 16 );
+		cache[i].vertex_offset = (uint32_t)size;
+		size += surf->numVerts * (int)sizeof( vec4_t );
+		cache[i].st0_offset = (uint32_t)size;
+		size += surf->numVerts * (int)sizeof( vec2_t );
+		size = PAD( size, 4 );
+		cache[i].index_offset = (uint32_t)size;
+		size += surf->numTriangles * 3 * (int)sizeof( glIndex_t );
+		cache[i].num_vertices = surf->numVerts;
+		cache[i].num_indexes = surf->numTriangles * 3;
+	}
+
+	if ( size <= 0 ) {
+		return;
+	}
+
+	block = ri.Hunk_AllocateTempMemory( size );
+	if ( block == NULL ) {
+		Com_Memset( cache, 0, sizeof( *cache ) * hdr->numSurfaces );
+		return;
+	}
+
+	for ( i = 0, surf = (md3Surface_t *)( (byte *)hdr + hdr->ofsSurfaces ); i < hdr->numSurfaces; i++, surf = (md3Surface_t *)( (byte *)surf + surf->ofsEnd ) ) {
+		vec4_t *xyzs;
+		vec2_t *st0;
+		glIndex_t *indices;
+		const md3XyzNormal_t *srcXyz;
+		const md3St_t *srcSt;
+		const md3Triangle_t *srcTri;
+
+		if ( cache[i].num_vertices <= 0 ) {
+			continue;
+		}
+
+		xyzs = (vec4_t *)( block + cache[i].vertex_offset );
+		st0 = (vec2_t *)( block + cache[i].st0_offset );
+		indices = (glIndex_t *)( block + cache[i].index_offset );
+		srcXyz = (const md3XyzNormal_t *)( (const byte *)surf + surf->ofsXyzNormals );
+		srcSt = (const md3St_t *)( (const byte *)surf + surf->ofsSt );
+		srcTri = (const md3Triangle_t *)( (const byte *)surf + surf->ofsTriangles );
+
+		for ( j = 0; j < surf->numVerts; j++ ) {
+			xyzs[j][0] = (float)srcXyz[j].xyz[0] * MD3_XYZ_SCALE;
+			xyzs[j][1] = (float)srcXyz[j].xyz[1] * MD3_XYZ_SCALE;
+			xyzs[j][2] = (float)srcXyz[j].xyz[2] * MD3_XYZ_SCALE;
+			xyzs[j][3] = 0.0f;
+			st0[j][0] = srcSt[j].st[0];
+			st0[j][1] = srcSt[j].st[1];
+		}
+
+		for ( j = 0; j < surf->numTriangles; j++ ) {
+			indices[3 * j + 0] = (glIndex_t)srcTri[j].indexes[0];
+			indices[3 * j + 1] = (glIndex_t)srcTri[j].indexes[1];
+			indices[3 * j + 2] = (glIndex_t)srcTri[j].indexes[2];
+		}
+	}
+
+	{
+		uint32_t base = 0;
+
+		if ( VK_UploadMd3Cache( block, size, &base ) ) {
+			for ( i = 0, s = (md3Surface_t *)( (byte *)hdr + hdr->ofsSurfaces ); i < hdr->numSurfaces; i++, s = (md3Surface_t *)( (byte *)s + s->ofsEnd ) ) {
+				if ( cache[i].num_vertices > 0 ) {
+					cache[i].vertex_offset += base;
+					cache[i].st0_offset += base;
+					cache[i].index_offset += base;
+				}
+			}
+		} else {
+			Com_Memset( cache, 0, sizeof( *cache ) * hdr->numSurfaces );
+		}
+	}
+
+	ri.Hunk_FreeTempMemory( block );
+}
+#endif
+
+
 /*
 =================
 R_LoadMD3
@@ -1162,6 +1289,10 @@ static qboolean R_LoadMD3( model_t *mod, int lod, void *buffer, int fileSize, co
 		// find the next surface
 		surf = ( md3Surface_t * )( (byte *)surf + surf->ofsEnd );
 	}
+
+#ifdef USE_VULKAN
+	R_LoadMD3StaticCache( mod, lod, hdr );
+#endif
 
 	return qtrue;
 }
@@ -1894,6 +2025,9 @@ void R_ModelInit( void ) {
 	model_t     *mod;
 
 	VK_ResetSkinBuffer();
+#ifdef USE_VULKAN
+	VK_ResetMd3Cache();
+#endif
 
 	// leave a space for NULL model
 	tr.numModels = 0;

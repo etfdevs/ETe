@@ -385,6 +385,13 @@ void vk_bind_skin_uniform( uint32_t offset );
 void vk_skin_set_stage_params( const vec4_t color, int mode );
 void vk_draw_skin_geometry( uint32_t numIndexes, uint32_t firstIndex, int firstVertex, Vk_Depth_Range depth_range );
 
+// Static MD3 geometry cache
+void VK_ResetMd3Cache( void );
+qboolean VK_UploadMd3Cache( const void *data, int size, uint32_t *base_offset );
+qboolean vk_bind_md3_geometry( uint32_t flags, uint32_t vertex_offset, uint32_t st0_offset,
+	const color4ub_t *colors[3], int num_vertices );
+void vk_draw_md3_geometry( uint32_t numIndexes, uint32_t indexOffset, Vk_Depth_Range depth_range );
+
 uint32_t vk_tess_index( uint32_t numIndexes, const void *src );
 void vk_bind_index_buffer( VkBuffer buffer, uint32_t offset );
 #ifdef USE_VBO
@@ -603,7 +610,7 @@ typedef struct {
 		VkDeviceMemory	buffer_memory;
 	} vbo;
 
-	// GPU skinning: static MDM vertices and frame-local bone blocks
+	// GPU skinning: static MDM/MDS vertices and frame-local bone blocks
 	qboolean gpuSkinEnabled;
 	struct {
 		VkBuffer		buffer;
@@ -612,6 +619,15 @@ typedef struct {
 		int				max_vertices;
 		int				num_vertices;
 	} skin;
+
+	// Static single-frame MD3 geometry cache
+	qboolean md3StaticEnabled;
+	struct {
+		VkBuffer		buffer;
+		VkDeviceMemory	memory;
+		VkDeviceSize	size;
+		VkDeviceSize	offset;
+	} md3;
 
 	// host visible memory that holds vertex, index and uniform data
 	VkDeviceMemory geometry_buffer_memory;
@@ -627,6 +643,8 @@ typedef struct {
 		uint32_t draw_calls_max;
 		uint32_t skin_draws;
 		uint32_t skin_indexes;
+		uint32_t md3_draws;
+		uint32_t md3_indexes;
 		uint64_t upload_bytes;
 		uint32_t upload_batches;
 		uint32_t upload_waits;

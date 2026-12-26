@@ -3964,6 +3964,210 @@ void vk_draw_skin_geometry( uint32_t numIndexes, uint32_t firstIndex, int firstV
 }
 
 
+#define VK_MD3_STATIC_BUFFER_SIZE (16 * 1024 * 1024)
+
+static qboolean vk_create_md3_buffer( void )
+{
+	VkBufferCreateInfo desc;
+	VkMemoryRequirements req;
+	VkMemoryAllocateInfo alloc_info;
+	uint32_t memory_type_bits;
+	uint32_t memory_type;
+
+	if ( vk.md3.buffer != VK_NULL_HANDLE )
+		return qtrue;
+
+	Com_Memset( &desc, 0, sizeof( desc ) );
+	desc.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+	desc.size = VK_MD3_STATIC_BUFFER_SIZE;
+	desc.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT;
+	desc.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+	VK_CHECK( qvkCreateBuffer( vk.device, &desc, NULL, &vk.md3.buffer ) );
+
+	qvkGetBufferMemoryRequirements( vk.device, vk.md3.buffer, &req );
+	memory_type_bits = req.memoryTypeBits;
+	memory_type = find_memory_type2( memory_type_bits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, NULL );
+	if ( memory_type == ~0U ) {
+		memory_type = find_memory_type2( memory_type_bits,
+			VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, NULL );
+	}
+	if ( memory_type == ~0U ) {
+		qvkDestroyBuffer( vk.device, vk.md3.buffer, NULL );
+		vk.md3.buffer = VK_NULL_HANDLE;
+		ri.Printf( PRINT_WARNING, "Vulkan: no memory for static MD3 cache, MD3 models stay on CPU\n" );
+		return qfalse;
+	}
+
+	Com_Memset( &alloc_info, 0, sizeof( alloc_info ) );
+	alloc_info.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+	alloc_info.allocationSize = req.size;
+	alloc_info.memoryTypeIndex = memory_type;
+	VK_CHECK( qvkAllocateMemory( vk.device, &alloc_info, NULL, &vk.md3.memory ) );
+	VK_CHECK( qvkBindBufferMemory( vk.device, vk.md3.buffer, vk.md3.memory, 0 ) );
+
+	vk.md3.size = VK_MD3_STATIC_BUFFER_SIZE;
+	vk.md3.offset = 0;
+	SET_OBJECT_NAME( vk.md3.buffer, "static MD3 buffer", VK_DEBUG_REPORT_OBJECT_TYPE_BUFFER_EXT );
+	SET_OBJECT_NAME( vk.md3.memory, "static MD3 memory", VK_DEBUG_REPORT_OBJECT_TYPE_DEVICE_MEMORY_EXT );
+	return qtrue;
+}
+
+
+void VK_ResetMd3Cache( void )
+{
+	if ( vk.md3.buffer == VK_NULL_HANDLE || vk.device == VK_NULL_HANDLE ) {
+		return;
+	}
+	vk_wait_idle();
+	vk.md3.offset = 0;
+}
+
+
+qboolean VK_UploadMd3Cache( const void *data, int size, uint32_t *base_offset )
+{
+	VkDeviceSize offset, uploadDone;
+	VkBufferCopy copy;
+
+	if ( !vk.md3StaticEnabled || vk.md3.buffer == VK_NULL_HANDLE || data == NULL || size <= 0 || vk.restartPending ) {
+		return qfalse;
+	}
+
+	offset = PAD( vk.md3.offset, 16 );
+	if ( offset + (VkDeviceSize)size > vk.md3.size ) {
+		ri.Printf( PRINT_DEVELOPER, "Vulkan: static MD3 cache full, remaining MD3 models stay on CPU\n" );
+		return qfalse;
+	}
+
+	uploadDone = 0;
+	while ( uploadDone < (VkDeviceSize)size ) {
+		VkDeviceSize uploadSize;
+
+		if ( vk.staging_buffer.size == 0 ) {
+			vk_alloc_staging_buffer( vk.defaults.staging_size );
+		}
+
+		uploadSize = (VkDeviceSize)size - uploadDone;
+		if ( uploadSize > vk.staging_buffer.size ) {
+			uploadSize = vk.staging_buffer.size;
+		}
+
+		vk_upload_ensure_space( uploadSize );
+		if ( vk.restartPending ) {
+			return qfalse;
+		}
+
+		Com_Memcpy( vk.staging_buffer.ptr + vk.staging_buffer.offset,
+			(const byte *)data + uploadDone, (size_t)uploadSize );
+
+		copy.srcOffset = vk.staging_buffer.offset;
+		copy.dstOffset = offset + uploadDone;
+		copy.size = uploadSize;
+		qvkCmdCopyBuffer( vk.upload_command_buffer, vk.staging_buffer.handle, vk.md3.buffer, 1, &copy );
+
+		vk.staging_buffer.offset += uploadSize;
+		vk.stats.upload_bytes += uploadSize;
+		uploadDone += uploadSize;
+	}
+
+	vk.md3.offset = offset + (VkDeviceSize)size;
+	*base_offset = (uint32_t)offset;
+	return qtrue;
+}
+
+
+static qboolean vk_upload_attr_stream( int binding, const void *src, uint32_t item_size, int count )
+{
+	uint32_t offset = (uint32_t)PAD( vk.cmd->vertex_buffer_offset, 32 );
+	uint32_t size = (uint32_t)count * item_size;
+
+	if ( offset + size > vk.geometry_buffer_size ) {
+		vk.geometry_buffer_size_new = log2pad( offset + size, 1 );
+		return qfalse;
+	}
+
+	vk.cmd->buf_offset[binding] = offset;
+	Com_Memcpy( vk.cmd->vertex_buffer_ptr + offset, src, size );
+	vk.cmd->vertex_buffer_offset = (VkDeviceSize)offset + size;
+	return qtrue;
+}
+
+
+qboolean vk_bind_md3_geometry( uint32_t flags, uint32_t vertex_offset, uint32_t st0_offset,
+	const color4ub_t *colors[3], int num_vertices )
+{
+	VkBuffer bufs[MAX_VK_VERTEX_BINDINGS];
+	VkDeviceSize offsets[MAX_VK_VERTEX_BINDINGS];
+	const uint32_t allowed = TESS_XYZ | TESS_RGBA0 | TESS_RGBA1 | TESS_RGBA2 |
+		TESS_ST0 | TESS_ST1 | TESS_ST2 | TESS_ENT0 | TESS_ENT1 | TESS_ENT2;
+	const int color_binding[3] = { 1, 6, 7 };
+	int first = -1, last = -1, i;
+
+	if ( !vk.md3StaticEnabled || vk.md3.buffer == VK_NULL_HANDLE || vk.cmd == NULL ||
+		vk.cmd->vertex_buffer_ptr == NULL || vk.geometry_buffer_size_new || num_vertices <= 0 ||
+		( flags & ~allowed ) != 0 ) {
+		return qfalse;
+	}
+
+	for ( i = 0; i < MAX_VK_VERTEX_BINDINGS; i++ ) {
+		bufs[i] = vk.cmd->vertex_buffer;
+		offsets[i] = 0;
+	}
+
+#define VK_MD3_SET_BINDING( b, buf, off ) do { \
+	if ( first < 0 || (b) < first ) first = (b); \
+	if ( (b) > last ) last = (b); \
+	bufs[(b)] = (buf); \
+	offsets[(b)] = (off); \
+} while ( 0 )
+
+	VK_MD3_SET_BINDING( 0, vk.md3.buffer, vertex_offset );
+
+	if ( flags & TESS_ST0 ) {
+		VK_MD3_SET_BINDING( 2, vk.md3.buffer, st0_offset );
+	}
+	if ( flags & TESS_ST1 ) {
+		VK_MD3_SET_BINDING( 3, vk.md3.buffer, st0_offset );
+	}
+	if ( flags & TESS_ST2 ) {
+		VK_MD3_SET_BINDING( 4, vk.md3.buffer, st0_offset );
+	}
+
+	for ( i = 0; i < 3; i++ ) {
+		if ( flags & ( TESS_RGBA0 << i ) ) {
+			if ( colors == NULL || colors[i] == NULL ) {
+				return qfalse;
+			}
+			if ( !vk_upload_attr_stream( color_binding[i], colors[i], sizeof( color4ub_t ), num_vertices ) ) {
+				return qfalse;
+			}
+			VK_MD3_SET_BINDING( color_binding[i], vk.cmd->vertex_buffer, vk.cmd->buf_offset[color_binding[i]] );
+		}
+	}
+
+#undef VK_MD3_SET_BINDING
+
+	vk_bind_vertex_buffers( first, last - first + 1, bufs + first, offsets + first );
+	return qtrue;
+}
+
+
+void vk_draw_md3_geometry( uint32_t numIndexes, uint32_t indexOffset, Vk_Depth_Range depth_range )
+{
+	if ( !vk.md3StaticEnabled || vk.md3.buffer == VK_NULL_HANDLE || numIndexes == 0 ) {
+		return;
+	}
+	if ( !vk_prepare_geometry_draw( depth_range ) ) {
+		return;
+	}
+
+	vk_bind_index_buffer( vk.md3.buffer, indexOffset );
+	vk.stats.draw_calls++;
+	vk.stats.md3_draws++;
+	vk.stats.md3_indexes += numIndexes;
+	qvkCmdDrawIndexed( vk.cmd->command_buffer, numIndexes, 1, 0, 0, 0 );
+}
+
+
 #ifdef USE_VBO
 static void vk_release_vbo( void )
 {
@@ -5998,6 +6202,11 @@ void vk_initialize( void )
 		vk.gpuSkinEnabled = qtrue;
 	}
 
+	vk.md3StaticEnabled = qfalse;
+	if ( vk_create_md3_buffer() ) {
+		vk.md3StaticEnabled = qtrue;
+	}
+
 	vk_create_shader_modules();
 
 	{
@@ -6276,6 +6485,18 @@ void vk_shutdown( refShutdownCode_t code )
 	vk.skin.max_vertices = 0;
 	vk.skin.num_vertices = 0;
 	vk.gpuSkinEnabled = qfalse;
+
+	if ( vk.md3.buffer != VK_NULL_HANDLE ) {
+		qvkDestroyBuffer( vk.device, vk.md3.buffer, NULL );
+		vk.md3.buffer = VK_NULL_HANDLE;
+	}
+	if ( vk.md3.memory != VK_NULL_HANDLE ) {
+		qvkFreeMemory( vk.device, vk.md3.memory, NULL );
+		vk.md3.memory = VK_NULL_HANDLE;
+	}
+	vk.md3.size = 0;
+	vk.md3.offset = 0;
+	vk.md3StaticEnabled = qfalse;
 
 	vk_destroy_samplers();
 
@@ -9752,6 +9973,8 @@ void vk_begin_frame( void )
 	vk.stats.draw_calls = 0;
 	vk.stats.skin_draws = 0;
 	vk.stats.skin_indexes = 0;
+	vk.stats.md3_draws = 0;
+	vk.stats.md3_indexes = 0;
 }
 
 
@@ -9944,7 +10167,7 @@ void vk_end_frame( void )
 		submit_info.pWaitDstStageMask = wait_stages;
 		if ( uploadSubmitted ) {
 			waits[1] = vk.upload_semaphore;
-			wait_stages[1] = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+			wait_stages[1] = VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_VERTEX_INPUT_BIT;
 			submit_info.waitSemaphoreCount = 2;
 		}
 		submit_info.signalSemaphoreCount = 1;
