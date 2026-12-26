@@ -1218,7 +1218,7 @@ typedef struct model_s {
 	qhandle_t shadowShader;
 	float shadowParms[ 6 ];         // x, y, width, height, depth, z offset
 
-	// MDM: per surface, first vertex in the Vulkan skin buffer (-1 = CPU)
+	// MDM/MDS: per surface, first vertex in the Vulkan skin buffer (-1 = CPU)
 	int *vkSkinFirstVertex;
 } model_t;
 

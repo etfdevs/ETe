@@ -283,7 +283,7 @@ typedef struct {
 	uint32_t pad;
 } vkFoliageInstance_t;
 
-// GPU skinning: MDM vertices in a static buffer filled at model load.
+// GPU skinning: MDM/MDS vertices in a static buffer filled at model load.
 // Up to 8 weights per vertex (the Axis player body has vertices with 5).
 #define VK_SKIN_MAX_WEIGHTS 8
 #define VK_SKIN_MAX_BONES 128

@@ -1224,6 +1224,155 @@ static void R_CalcBones( const mdsHeader_t *header, const refEntity_t *refent, i
 #define DBG_SHOWTIME    ;
 #endif
 
+#ifdef USE_VULKAN
+static int RB_MDSSkinFirstVertex( const mdsSurface_t *surface, const mdsHeader_t *header ) {
+	const model_t *mod = R_GetModelByHandle( backEnd.currentEntity->e.hModel );
+	const mdsSurface_t *s;
+	int i;
+
+	if ( !mod || mod->type != MOD_MDS || mod->model.mds != header || !mod->vkSkinFirstVertex ) {
+		return -1;
+	}
+
+	s = (const mdsSurface_t *)( (const byte *)header + header->ofsSurfaces );
+	for ( i = 0; i < header->numSurfaces; i++, s = (const mdsSurface_t *)( (const byte *)s + s->ofsEnd ) ) {
+		if ( s == surface ) {
+			return mod->vkSkinFirstVertex[i];
+		}
+	}
+
+	return -1;
+}
+
+/*
+==============
+RB_MDS_SurfaceAnimGPU
+
+Adds a GPU-skinned draw for this MDS surface to the current shader batch,
+mirroring RB_MDM_SurfaceAnimGPU.
+==============
+*/
+static qboolean RB_MDS_SurfaceAnimGPU( mdsSurface_t *surface, const mdsHeader_t *header, const int *boneList ) {
+	const trRefEntity_t *ent = backEnd.currentEntity;
+	vkSkinUniform_t *skinBlock;
+	uint32_t boneOffset;
+	int firstVertex;
+	int i, baseIndex, numIdx, numTriIdx, numVerts;
+	const int *tri;
+	glIndex_t *pIdx;
+	int p0, p1, p2;
+
+	if ( !r_vkGpuSkin->integer || !vk.gpuSkinEnabled || !tess.shader->vkSkinnable ||
+		tess.fogNum != 0 || backEnd.projection2D || r_bonesDebug->integer ||
+		r_showtris->integer || r_shownormals->integer || r_lightmap->integer )
+	{
+		return qfalse;
+	}
+#ifdef USE_PMLIGHT
+	if ( tess.dlightPass ) {
+		return qfalse;
+	}
+#endif
+#ifdef USE_LEGACY_DLIGHTS
+	if ( tess.dlightBits ) {
+		return qfalse;
+	}
+#endif
+	if ( !ent || tess.numVertexes != 0 ) {
+		return qfalse;
+	}
+	if ( !tess.xstages || !tess.xstages[0] || !tess.xstages[0]->vk_skin_pipeline ) {
+		return qfalse;
+	}
+
+	firstVertex = RB_MDSSkinFirstVertex( surface, header );
+	if ( firstVertex < 0 ) {
+		return qfalse;
+	}
+
+	// keep GPU and CPU geometry from sharing a batch; restart the batch on overflow
+	if ( tess.numSkinDraws >= MAX_VK_SKIN_DRAWS ||
+		tess.numIndexes + surface->numTriangles * 3 > SHADER_MAX_INDEXES ) {
+		RB_EndSurface();
+		RB_BeginSurface( tess.shader, tess.fogNum );
+	}
+
+	skinBlock = VK_AllocSkinUniform( &boneOffset );
+	if ( skinBlock == NULL ) {
+		return qfalse;
+	}
+
+	VectorCopy( ent->lightDir, skinBlock->lightDir );
+	skinBlock->lightDir[3] = 0.0f;
+	Com_Memcpy( skinBlock->lightTable, ent->entityLightInt, sizeof( skinBlock->lightTable ) );
+
+	for ( i = 0; i < surface->numBoneReferences; i++ ) {
+		const mdsBoneFrame_t *b = &bones[boneList[i]];
+		vec4_t *rows = &skinBlock->boneRows[3 * i];
+		int r;
+
+		for ( r = 0; r < 3; r++ ) {
+			rows[r][0] = b->matrix[r][0];
+			rows[r][1] = b->matrix[r][1];
+			rows[r][2] = b->matrix[r][2];
+			rows[r][3] = b->translation[r];
+		}
+	}
+
+	// triangle list with LOD collapse, using local skin-buffer vertex indices
+	baseIndex = tess.numIndexes;
+	pIdx = &tess.indexes[baseIndex];
+	tri = (const int *)( (const byte *)surface + surface->ofsTriangles );
+	numTriIdx = surface->numTriangles * 3;
+	numVerts = surface->numVerts;
+	numIdx = 0;
+
+	if ( render_count == numVerts ) {
+		for ( i = 0; i < numTriIdx; i++ ) {
+			pIdx[i] = (glIndex_t)tri[i];
+		}
+		numIdx = numTriIdx;
+	} else {
+		const int *cmap = (const int *)( (const byte *)surface + surface->ofsCollapseMap );
+
+		for ( i = 0; i < render_count; i++ ) {
+			collapse[i] = i;
+		}
+		for ( ; i < numVerts; i++ ) {
+			collapse[i] = collapse[cmap[i]];
+		}
+
+		for ( i = 0; i < numTriIdx; i += 3 ) {
+			p0 = collapse[tri[i]];
+			p1 = collapse[tri[i + 1]];
+			p2 = collapse[tri[i + 2]];
+
+			if ( p0 == p1 || p1 == p2 || p2 == p0 ) {
+				continue;
+			}
+
+			pIdx[numIdx++] = (glIndex_t)p0;
+			pIdx[numIdx++] = (glIndex_t)p1;
+			pIdx[numIdx++] = (glIndex_t)p2;
+		}
+	}
+
+	if ( numIdx == 0 ) {
+		return qtrue;
+	}
+
+	tess.numIndexes = baseIndex + numIdx;
+
+	tess.skinDraws[tess.numSkinDraws].bone_offset = boneOffset;
+	tess.skinDraws[tess.numSkinDraws].first_vertex = firstVertex;
+	tess.skinDraws[tess.numSkinDraws].first_index = baseIndex;
+	tess.skinDraws[tess.numSkinDraws].num_indexes = numIdx;
+	tess.numSkinDraws++;
+
+	return qtrue;
+}
+#endif
+
 /*
 ==============
 RB_SurfaceAnim
@@ -1288,6 +1437,17 @@ void RB_SurfaceAnim( mdsSurface_t *surface ) {
 	if ( render_count > surface->numVerts ) {
 		render_count = surface->numVerts;
 	}
+
+#ifdef USE_VULKAN
+	if ( RB_MDS_SurfaceAnimGPU( surface, header, boneList ) ) {
+		return;
+	}
+	// a CPU-skinned surface cannot share a batch with GPU-skinned ones
+	if ( tess.numSkinDraws > 0 ) {
+		RB_EndSurface();
+		RB_BeginSurface( tess.shader, tess.fogNum );
+	}
+#endif
 
 	tess.surfType = SF_MDS;
 

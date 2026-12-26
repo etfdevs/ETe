@@ -2091,7 +2091,7 @@ static void R_Register( void )
 
 	r_vkGpuSkin = ri.Cvar_Get( "r_vkGpuSkin", "1", CVAR_ARCHIVE_ND );
 	ri.Cvar_CheckRange( r_vkGpuSkin, "0", "1", CV_INTEGER );
-	ri.Cvar_SetDescription( r_vkGpuSkin, "Skin MDM skeletal model surfaces in the vertex shader instead of tessellating them on the CPU" );
+	ri.Cvar_SetDescription( r_vkGpuSkin, "Skin MDM/MDS skeletal model surfaces in the vertex shader instead of tessellating them on the CPU" );
 
 	r_fbo = ri.Cvar_Get( "r_fbo", R_FBO_DEFAULT, CVAR_ARCHIVE_ND | CVAR_LATCH );
 #ifdef USE_SDL3
