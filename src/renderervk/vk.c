@@ -914,6 +914,13 @@ fail_swapchain:
 		qvkDestroySwapchainKHR( vk.device, vk.swapchain, NULL );
 		vk.swapchain = VK_NULL_HANDLE;
 	}
+	for ( i = 0; i < MAX_SWAPCHAIN_IMAGES; i++ ) {
+		vk.swapchain_images[i] = VK_NULL_HANDLE;
+		vk.swapchain_image_views[i] = VK_NULL_HANDLE;
+		vk.swapchain_rendering_finished[i] = VK_NULL_HANDLE;
+		vk.swapchain_images_inited[i] = qfalse;
+	}
+	vk.swapchain_image_count = 0;
 	*swapchain = VK_NULL_HANDLE;
 	return res;
 }
