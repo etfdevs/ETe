@@ -10102,6 +10102,8 @@ void vk_begin_frame( void )
 	vk.stats.skin_indexes = 0;
 	vk.stats.md3_draws = 0;
 	vk.stats.md3_indexes = 0;
+	vk.stats.md3_gpu_draws = 0;
+	vk.stats.md3_gpu_indexes = 0;
 }
 
 
