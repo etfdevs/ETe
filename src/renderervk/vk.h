@@ -48,7 +48,8 @@
 #define VK_DESC_TEXTURE1     2
 #define VK_DESC_TEXTURE2     3
 #define VK_DESC_FOG_COLLAPSE 4
-#define VK_DESC_COUNT        5
+#define VK_DESC_SKIN         5
+#define VK_DESC_COUNT        6
 
 #define VK_DESC_TEXTURE_BASE VK_DESC_TEXTURE0
 #define VK_DESC_FOG_ONLY     VK_DESC_TEXTURE1
@@ -198,6 +199,7 @@ typedef struct {
 		byte alpha;
 	} color;
 	qboolean foliage; // instanced foliage vertex layout/shader variant
+	qboolean skin; // GPU-skinned MDM vertex layout/shader
 } Vk_Pipeline_Def;
 
 typedef struct VK_Pipeline {
@@ -229,6 +231,7 @@ typedef struct {
 	int32_t acff;
 	uint32_t color;
 	int32_t foliage;
+	int32_t skin;
 } Vk_Pipeline_Key;
 
 // this structure must be in sync with shader uniforms!
@@ -279,6 +282,31 @@ typedef struct {
 	color4ub_t color[VK_FOLIAGE_COLOR_COUNT];
 	uint32_t pad;
 } vkFoliageInstance_t;
+
+// GPU skinning: MDM vertices in a static buffer filled at model load.
+// Up to 8 weights per vertex (the Axis player body has vertices with 5).
+#define VK_SKIN_MAX_WEIGHTS 8
+#define VK_SKIN_MAX_BONES 128
+#define VK_SKIN_LIGHT_TABLE_SIZE 64
+
+typedef struct {
+	float uv[2];
+	float normal[3];
+	byte bones[4];
+	float weights[4];
+	float offsets[4][3];
+	byte bones2[4];
+	float weights2[4];
+	float offsets2[4][3];
+} vkSkinVertex_t;
+
+// Per-draw block bound at descriptor set 5 (dynamic uniform buffer):
+// std140-compatible layout, must match skin_vert.tmpl.
+typedef struct {
+	vec4_t lightDir;
+	uint32_t lightTable[VK_SKIN_LIGHT_TABLE_SIZE];
+	vec4_t boneRows[3 * VK_SKIN_MAX_BONES];
+} vkSkinUniform_t;
 
 //
 // Initialization.
@@ -349,6 +377,14 @@ qboolean vk_alloc_vbo( const byte *vbo_data, int vbo_size );
 void vk_update_mvp( const float *m );
 void vk_update_debug_color( const vec4_t color );
 
+// GPU skinning (MDM)
+void VK_ResetSkinBuffer( void );
+int VK_WriteSkinVertices( const vkSkinVertex_t *verts, int count );
+vkSkinUniform_t *VK_AllocSkinUniform( uint32_t *offset );
+void vk_bind_skin_uniform( uint32_t offset );
+void vk_skin_set_stage_params( const vec4_t color, int mode );
+void vk_draw_skin_geometry( uint32_t numIndexes, uint32_t firstIndex, int firstVertex, Vk_Depth_Range depth_range );
+
 uint32_t vk_tess_index( uint32_t numIndexes, const void *src );
 void vk_bind_index_buffer( VkBuffer buffer, uint32_t offset );
 #ifdef USE_VBO
@@ -389,6 +425,7 @@ typedef struct vk_tess_s {
 	VkDeviceSize vertex_buffer_offset;
 
 	VkDescriptorSet uniform_descriptor;
+	VkDescriptorSet skin_descriptor;
 	uint32_t		uniform_read_offset;
 	VkDeviceSize	buf_offset[MAX_VK_VERTEX_BINDINGS];
 	VkDeviceSize	vbo_offset[MAX_VK_VERTEX_BINDINGS];
@@ -398,8 +435,8 @@ typedef struct vk_tess_s {
 
 	struct {
 		uint32_t		start, end;
-		VkDescriptorSet	current[5]; // 0:uniform, 1:color0, 2:color1, 3:color2, 4:fog
-		uint32_t		offset[1]; // 0 (uniform)
+		VkDescriptorSet	current[VK_DESC_COUNT]; // 0:uniform, 1:color0, 2:color1, 3:color2, 4:fog, 5:skin
+		uint32_t		offset[VK_DESC_COUNT]; // dynamic offsets for uniform/skin sets
 	} descriptor_set;
 
 	Vk_Depth_Range		depth_range;
@@ -557,6 +594,7 @@ typedef struct {
 	} storage;
 
 	uint32_t uniform_item_size;
+	uint32_t skin_uniform_size;
 	uint32_t uniform_alignment;
 	uint32_t storage_alignment;
 
@@ -564,6 +602,16 @@ typedef struct {
 		VkBuffer vertex_buffer;
 		VkDeviceMemory	buffer_memory;
 	} vbo;
+
+	// GPU skinning: static MDM vertices and frame-local bone blocks
+	qboolean gpuSkinEnabled;
+	struct {
+		VkBuffer		buffer;
+		VkDeviceMemory	memory;
+		byte			*mapped;
+		int				max_vertices;
+		int				num_vertices;
+	} skin;
 
 	// host visible memory that holds vertex, index and uniform data
 	VkDeviceMemory geometry_buffer_memory;
@@ -577,6 +625,8 @@ typedef struct {
 		uint32_t push_size_max;
 		uint32_t draw_calls;
 		uint32_t draw_calls_max;
+		uint32_t skin_draws;
+		uint32_t skin_indexes;
 		uint64_t upload_bytes;
 		uint32_t upload_batches;
 		uint32_t upload_waits;
@@ -611,6 +661,7 @@ typedef struct {
 		VkShaderModule color_fs;
 		VkShaderModule color_vs;
 		VkShaderModule color_vs_foliage;
+		VkShaderModule skin_vs;
 
 		VkShaderModule bloom_fs;
 		VkShaderModule blur_fs;

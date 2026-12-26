@@ -495,6 +495,9 @@ void RB_BeginSurface( shader_t *shader, int fogNum ) {
 
 	tess.numIndexes = 0;
 	tess.numVertexes = 0;
+#ifdef USE_VULKAN
+	tess.numSkinDraws = 0;
+#endif
 	tess.shader = state;
 	tess.fogNum = fogNum;
 
@@ -1236,6 +1239,81 @@ static qboolean VK_SetGLFogParams( vkUniform_t *u ) {
 ** RB_IterateStagesGeneric
 */
 #ifdef USE_VULKAN
+/*
+** VK_SkinStageColor
+**
+** Mirrors R_ComputeColors() for the shader color/alpha modes supported by
+** the GPU skinning path. The result is uploaded into each skin draw's
+** uniform block and evaluated per vertex in skin_vert.tmpl.
+*/
+static void VK_SkinStageColor( const shaderStage_t *pStage, vec4_t color, int *mode ) {
+	const textureBundle_t *bundle = &pStage->bundle[0];
+	const trRefEntity_t *ent = backEnd.currentEntity;
+	float r, g, b, a;
+
+	switch ( bundle->rgbGen ) {
+		case CGEN_LIGHTING_DIFFUSE:
+			*mode = 1;
+			r = g = b = 1.0f;
+			a = 1.0f;
+			break;
+		case CGEN_IDENTITY:
+			*mode = 0;
+			r = g = b = 1.0f;
+			a = 1.0f;
+			break;
+		case CGEN_IDENTITY_LIGHTING:
+			*mode = 0;
+			r = g = b = (float)tr.identityLightByte / 255.0f;
+			a = r;
+			break;
+		case CGEN_CONST:
+			*mode = 0;
+			r = bundle->constantColor.rgba[0] / 255.0f;
+			g = bundle->constantColor.rgba[1] / 255.0f;
+			b = bundle->constantColor.rgba[2] / 255.0f;
+			a = bundle->constantColor.rgba[3] / 255.0f;
+			break;
+		case CGEN_ENTITY:
+			*mode = 0;
+			if ( ent ) {
+				r = ent->e.shader.rgba[0] / 255.0f;
+				g = ent->e.shader.rgba[1] / 255.0f;
+				b = ent->e.shader.rgba[2] / 255.0f;
+				a = ent->e.shader.rgba[3] / 255.0f;
+			} else {
+				r = g = b = a = 1.0f;
+			}
+			break;
+		default:
+			*mode = 0;
+			r = g = b = a = 1.0f;
+			break;
+	}
+
+	switch ( bundle->alphaGen ) {
+		case AGEN_IDENTITY:
+			a = 1.0f;
+			break;
+		case AGEN_CONST:
+			a = bundle->constantColor.rgba[3] / 255.0f;
+			break;
+		case AGEN_ENTITY:
+			if ( ent ) {
+				a = ent->e.shader.rgba[3] / 255.0f;
+			}
+			break;
+		case AGEN_SKIP:
+		default:
+			break;
+	}
+
+	color[0] = r;
+	color[1] = g;
+	color[2] = b;
+	color[3] = a;
+}
+
 static void RB_IterateStagesGeneric( const shaderCommands_t *input, qboolean fogCollapse )
 #else
 static void RB_IterateStagesGeneric( const shaderCommands_t *input )
@@ -1251,9 +1329,14 @@ static void RB_IterateStagesGeneric( const shaderCommands_t *input )
 	qboolean pushUniform;
 	qboolean glFogActive;
 	qboolean foliage;
+	qboolean skin;
 	float glFogMode;
+	vec4_t skinColor;
+	int skinMode;
 
 	vk_bind_index();
+
+	skin = ( tess.numSkinDraws > 0 ) ? qtrue : qfalse;
 
 #ifdef USE_VBO
 	foliage = ( tess.vboIndex && VBO_IsInstancedItem( tess.vboIndex ) ) ? qtrue : qfalse;
@@ -1357,29 +1440,47 @@ static void RB_IterateStagesGeneric( const shaderCommands_t *input )
 			GL_Bind( tr.whiteImage ); // replace diffuse texture with a white one thus effectively render only lightmap
 		}
 
-		if ( foliage ) {
+		if ( skin && fog_stage == 0 ) {
 			if ( backEnd.viewParms.portalView == PV_MIRROR ) {
-				pipeline = pStage->vk_foliage_mirror_pipeline[fog_stage];
+				pipeline = pStage->vk_skin_mirror_pipeline;
 			} else {
-				pipeline = pStage->vk_foliage_pipeline[fog_stage];
+				pipeline = pStage->vk_skin_pipeline;
 			}
-		} else if ( backEnd.viewParms.portalView == PV_MIRROR ) {
-			pipeline = pStage->vk_mirror_pipeline[fog_stage];
-		} else {
-			pipeline = pStage->vk_pipeline[fog_stage];
-		}
 
-		vk_bind_pipeline( pipeline );
-		vk_bind_geometry( tess_flags );
-		vk_draw_geometry( tess.depthRange, qtrue );
-
-		if ( pStage->depthFragment ) {
-			if ( backEnd.viewParms.portalView == PV_MIRROR )
-				pipeline = pStage->vk_mirror_pipeline_df;
-			else
-				pipeline = pStage->vk_pipeline_df;
+			VK_SkinStageColor( pStage, skinColor, &skinMode );
 			vk_bind_pipeline( pipeline );
+			vk_skin_set_stage_params( skinColor, skinMode );
+			for ( i = 0; i < tess.numSkinDraws; i++ ) {
+				const vkSkinDraw_t *draw = &tess.skinDraws[i];
+
+				vk_bind_skin_uniform( draw->bone_offset );
+				vk_draw_skin_geometry( draw->num_indexes, draw->first_index, draw->first_vertex, tess.depthRange );
+			}
+		} else {
+			if ( foliage ) {
+				if ( backEnd.viewParms.portalView == PV_MIRROR ) {
+					pipeline = pStage->vk_foliage_mirror_pipeline[fog_stage];
+				} else {
+					pipeline = pStage->vk_foliage_pipeline[fog_stage];
+				}
+			} else if ( backEnd.viewParms.portalView == PV_MIRROR ) {
+				pipeline = pStage->vk_mirror_pipeline[fog_stage];
+			} else {
+				pipeline = pStage->vk_pipeline[fog_stage];
+			}
+
+			vk_bind_pipeline( pipeline );
+			vk_bind_geometry( tess_flags );
 			vk_draw_geometry( tess.depthRange, qtrue );
+
+			if ( pStage->depthFragment ) {
+				if ( backEnd.viewParms.portalView == PV_MIRROR )
+					pipeline = pStage->vk_mirror_pipeline_df;
+				else
+					pipeline = pStage->vk_pipeline_df;
+				vk_bind_pipeline( pipeline );
+				vk_draw_geometry( tess.depthRange, qtrue );
+			}
 		}
 #else
 		R_ComputeColors( 0, tess.svars.colors[0].rgba, pStage );
@@ -1432,7 +1533,7 @@ static void RB_IterateStagesGeneric( const shaderCommands_t *input )
 	if ( pushUniform ) {
 		VK_PushUniform( &uniform );
 	}
-	if ( tess_flags ) // fog-only shaders?
+	if ( tess_flags && !skin ) // fog-only shaders?
 		vk_bind_geometry( tess_flags );
 #endif
 }
@@ -1817,7 +1918,11 @@ void RB_EndSurface( void ) {
 
 	input = &tess;
 
-	if ( input->numIndexes == 0 ) {
+	if ( input->numIndexes == 0
+#ifdef USE_VULKAN
+		&& input->numSkinDraws == 0
+#endif
+		) {
 		//VBO_UnBind();
 		return;
 	}
@@ -1878,6 +1983,9 @@ void RB_EndSurface( void ) {
 	// clear shader so we can tell we don't have any unclosed surfaces
 	tess.numIndexes = 0;
 	tess.numVertexes = 0;
+#ifdef USE_VULKAN
+	tess.numSkinDraws = 0;
+#endif
 
 #ifdef USE_VBO
 	tess.vboIndex = 0;

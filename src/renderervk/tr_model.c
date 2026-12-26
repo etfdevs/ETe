@@ -404,6 +404,7 @@ model_t *R_AllocModel( void ) {
 
 	mod = ri.Hunk_Alloc( sizeof( *tr.models[tr.numModels] ), h_low );
 	mod->index = tr.numModels;
+	mod->vkSkinFirstVertex = NULL;
 	tr.models[tr.numModels] = mod;
 	tr.numModels++;
 
@@ -1375,6 +1376,79 @@ static qboolean R_LoadMDS( model_t *mod, void *buffer, int fileSize, const char 
 
 /*
 =================
+R_LoadMDMSkinVertices
+
+Uploads each MDM surface to the Vulkan skin buffer for vertex shader
+skinning. Surfaces with more than VK_SKIN_MAX_WEIGHTS weights or too many
+bone references stay on the CPU path (-1).
+=================
+*/
+static void R_LoadMDMSkinVertices( model_t *mod ) {
+	mdmHeader_t *mdm = mod->model.mdm;
+	mdmSurface_t *surf = (mdmSurface_t *)( (byte *)mdm + mdm->ofsSurfaces );
+	vkSkinVertex_t *out;
+	int i, j, k, b;
+
+	if ( !vk.gpuSkinEnabled ) {
+		return;
+	}
+
+	mod->vkSkinFirstVertex = ri.Hunk_Alloc( sizeof( int ) * MAX( mdm->numSurfaces, 1 ), h_low );
+
+	for ( i = 0; i < mdm->numSurfaces; i++, surf = (mdmSurface_t *)( (byte *)surf + surf->ofsEnd ) ) {
+		mdmVertex_t *v = (mdmVertex_t *)( (byte *)surf + surf->ofsVerts );
+		int *boneRef = (int *)( (byte *)surf + surf->ofsBoneReferences );
+		qboolean ok = ( surf->numBoneReferences > 0 && surf->numBoneReferences <= VK_SKIN_MAX_BONES ) ? qtrue : qfalse;
+
+		mod->vkSkinFirstVertex[i] = -1;
+		out = ri.Hunk_AllocateTempMemory( sizeof( *out ) * MAX( surf->numVerts, 1 ) );
+		if ( out == NULL ) {
+			continue;
+		}
+		Com_Memset( out, 0, sizeof( *out ) * MAX( surf->numVerts, 1 ) );
+
+		for ( j = 0; j < surf->numVerts && ok; j++ ) {
+			if ( v->numWeights < 1 || v->numWeights > VK_SKIN_MAX_WEIGHTS ) {
+				ok = qfalse;
+				break;
+			}
+
+			out[j].uv[0] = v->texCoords[0];
+			out[j].uv[1] = v->texCoords[1];
+			VectorCopy( v->normal, out[j].normal );
+
+			for ( k = 0; k < v->numWeights; k++ ) {
+				for ( b = 0; b < surf->numBoneReferences && boneRef[b] != v->weights[k].boneIndex; b++ ) {
+				}
+				if ( b == surf->numBoneReferences ) {
+					ok = qfalse;
+					break;
+				}
+				if ( k < 4 ) {
+					out[j].bones[k] = (byte)b;
+					out[j].weights[k] = v->weights[k].boneWeight;
+					VectorCopy( v->weights[k].offset, out[j].offsets[k] );
+				} else {
+					out[j].bones2[k - 4] = (byte)b;
+					out[j].weights2[k - 4] = v->weights[k].boneWeight;
+					VectorCopy( v->weights[k].offset, out[j].offsets2[k - 4] );
+				}
+			}
+
+			v = (mdmVertex_t *)&v->weights[v->numWeights];
+		}
+
+		if ( ok && surf->numVerts > 0 ) {
+			mod->vkSkinFirstVertex[i] = VK_WriteSkinVertices( out, surf->numVerts );
+		}
+
+		ri.Hunk_FreeTempMemory( out );
+	}
+}
+
+
+/*
+=================
 R_LoadMDM
 =================
 */
@@ -1619,6 +1693,8 @@ static qboolean R_LoadMDM( model_t *mod, void *buffer, int fileSize, const char 
 		surf = ( mdmSurface_t * )( (byte *)surf + surf->ofsEnd );
 	}
 
+	R_LoadMDMSkinVertices( mod );
+
 	return qtrue;
 }
 
@@ -1741,6 +1817,8 @@ R_ModelInit
 */
 void R_ModelInit( void ) {
 	model_t     *mod;
+
+	VK_ResetSkinBuffer();
 
 	// leave a space for NULL model
 	tr.numModels = 0;

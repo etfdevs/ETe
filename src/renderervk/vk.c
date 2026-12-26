@@ -2626,7 +2626,7 @@ typedef struct {
 
 #define VK_PIPELINE_KEYS_FILE "et_vk_pipeline_keys.bin"
 #define VK_PIPELINE_KEYS_MAGIC 0x44504b56u // "VKPD"
-#define VK_PIPELINE_KEYS_VERSION 2u
+#define VK_PIPELINE_KEYS_VERSION 3u
 
 typedef struct {
 	uint32_t magic;
@@ -2662,6 +2662,7 @@ static void vk_pipeline_def_to_key( const Vk_Pipeline_Def *def, Vk_Pipeline_Key 
 	key->acff = def->acff;
 	key->color = (uint32_t)def->color.rgb | ( (uint32_t)def->color.alpha << 8 );
 	key->foliage = def->foliage ? 1 : 0;
+	key->skin = def->skin ? 1 : 0;
 }
 
 
@@ -2692,6 +2693,8 @@ static qboolean vk_key_to_pipeline_def( const Vk_Pipeline_Key *key, Vk_Pipeline_
 		return qfalse;
 	if ( key->foliage < 0 || key->foliage > 1 )
 		return qfalse;
+	if ( key->skin < 0 || key->skin > 1 )
+		return qfalse;
 
 	Com_Memset( def, 0, sizeof( *def ) );
 	def->shader_type = (Vk_Shader_Type)key->shader_type;
@@ -2709,6 +2712,7 @@ static qboolean vk_key_to_pipeline_def( const Vk_Pipeline_Key *key, Vk_Pipeline_
 	def->color.rgb = (byte)( key->color & 0xFF );
 	def->color.alpha = (byte)( ( key->color >> 8 ) & 0xFF );
 	def->foliage = key->foliage ? qtrue : qfalse;
+	def->skin = key->skin ? qtrue : qfalse;
 	return qtrue;
 }
 
@@ -2933,7 +2937,7 @@ static void vk_load_pipeline_keys( void ) {
 	vk.numPipelineKeys = 0;
 	for ( i = 0; i < count; i++ ) {
 		Vk_Pipeline_Def def;
-		if ( !vk_key_to_pipeline_def( &keys[i], &def ) ) {
+		if ( !vk_key_to_pipeline_def( &keys[i], &def ) || ( def.skin && !vk.gpuSkinEnabled ) ) {
 			skipped = qtrue;
 			continue;
 		}
@@ -2955,6 +2959,8 @@ static void vk_preload_pipeline_defs( void ) {
 	for ( i = 0; i < vk.numPipelineKeys; i++ ) {
 		Vk_Pipeline_Def def;
 		if ( !vk_key_to_pipeline_def( &vk.pipelineKeys[i], &def ) )
+			continue;
+		if ( def.skin && !vk.gpuSkinEnabled )
 			continue;
 		vk_find_pipeline_ext( 0, &def, qtrue );
 	}
@@ -3398,6 +3404,30 @@ void vk_update_uniform_descriptor( VkDescriptorSet descriptor, VkBuffer buffer )
 }
 
 
+static void vk_update_skin_descriptor( VkDescriptorSet descriptor, VkBuffer buffer )
+{
+	VkDescriptorBufferInfo info;
+	VkWriteDescriptorSet desc;
+
+	info.buffer = buffer;
+	info.offset = 0;
+	info.range = sizeof( vkSkinUniform_t );
+
+	desc.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+	desc.dstSet = descriptor;
+	desc.dstBinding = 0;
+	desc.dstArrayElement = 0;
+	desc.descriptorCount = 1;
+	desc.pNext = NULL;
+	desc.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
+	desc.pImageInfo = NULL;
+	desc.pBufferInfo = &info;
+	desc.pTexelBufferView = NULL;
+
+	qvkUpdateDescriptorSets( vk.device, 1, &desc, 0, NULL );
+}
+
+
 static VkSampler vk_find_sampler( const Vk_Sampler_Def *def ) {
 	VkSamplerAddressMode address_mode;
 	VkSamplerCreateInfo desc;
@@ -3618,10 +3648,13 @@ void vk_init_descriptors( void )
 		alloc.pSetLayouts = &vk.set_layout_uniform;
 
 		VK_CHECK( qvkAllocateDescriptorSets( vk.device, &alloc, &vk.tess[i].uniform_descriptor ) );
+		VK_CHECK( qvkAllocateDescriptorSets( vk.device, &alloc, &vk.tess[i].skin_descriptor ) );
 
 		vk_update_uniform_descriptor( vk.tess[ i ].uniform_descriptor, vk.tess[ i ].vertex_buffer );
+		vk_update_skin_descriptor( vk.tess[ i ].skin_descriptor, vk.tess[ i ].vertex_buffer );
 
 		SET_OBJECT_NAME( vk.tess[ i ].uniform_descriptor, va( "uniform descriptor %i", i ), VK_DEBUG_REPORT_OBJECT_TYPE_DESCRIPTOR_SET_EXT );
+		SET_OBJECT_NAME( vk.tess[ i ].skin_descriptor, va( "skin descriptor %i", i ), VK_DEBUG_REPORT_OBJECT_TYPE_DESCRIPTOR_SET_EXT );
 	}
 
 	if ( vk.color_image_view )
@@ -3773,6 +3806,161 @@ static void vk_create_storage_buffer( uint32_t size )
 	SET_OBJECT_NAME( vk.storage.buffer, "storage buffer", VK_DEBUG_REPORT_OBJECT_TYPE_BUFFER_EXT );
 	SET_OBJECT_NAME( vk.storage.descriptor, "storage buffer", VK_DEBUG_REPORT_OBJECT_TYPE_DESCRIPTOR_SET_EXT );
 	SET_OBJECT_NAME( vk.storage.memory, "storage buffer memory", VK_DEBUG_REPORT_OBJECT_TYPE_DEVICE_MEMORY_EXT );
+}
+
+
+#define VK_SKIN_BUFFER_SIZE (16 * 1024 * 1024)
+
+static void vk_bind_vertex_buffers( uint32_t base, uint32_t count, const VkBuffer *buffers, const VkDeviceSize *offsets );
+
+static qboolean vk_create_skin_buffer( void )
+{
+	VkBufferCreateInfo desc;
+	VkMemoryRequirements req;
+	VkMemoryAllocateInfo alloc_info;
+	uint32_t memory_type_bits;
+	uint32_t memory_type;
+
+	if ( vk.skin.buffer != VK_NULL_HANDLE )
+		return qtrue;
+
+	Com_Memset( &desc, 0, sizeof( desc ) );
+	desc.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+	desc.size = VK_SKIN_BUFFER_SIZE;
+	desc.usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
+	desc.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+	VK_CHECK( qvkCreateBuffer( vk.device, &desc, NULL, &vk.skin.buffer ) );
+
+	qvkGetBufferMemoryRequirements( vk.device, vk.skin.buffer, &req );
+	memory_type_bits = req.memoryTypeBits;
+	memory_type = find_memory_type2( memory_type_bits,
+		VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, NULL );
+	if ( memory_type == ~0U ) {
+		memory_type = find_memory_type2( memory_type_bits,
+			VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, NULL );
+	}
+	if ( memory_type == ~0U ) {
+		qvkDestroyBuffer( vk.device, vk.skin.buffer, NULL );
+		vk.skin.buffer = VK_NULL_HANDLE;
+		ri.Printf( PRINT_WARNING, "Vulkan: no host-visible memory for skin buffer, MDM skinning stays on CPU\n" );
+		return qfalse;
+	}
+
+	Com_Memset( &alloc_info, 0, sizeof( alloc_info ) );
+	alloc_info.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+	alloc_info.allocationSize = req.size;
+	alloc_info.memoryTypeIndex = memory_type;
+	VK_CHECK( qvkAllocateMemory( vk.device, &alloc_info, NULL, &vk.skin.memory ) );
+	VK_CHECK( qvkBindBufferMemory( vk.device, vk.skin.buffer, vk.skin.memory, 0 ) );
+	if ( qvkMapMemory( vk.device, vk.skin.memory, 0, VK_WHOLE_SIZE, 0, (void **)&vk.skin.mapped ) != VK_SUCCESS ) {
+		qvkDestroyBuffer( vk.device, vk.skin.buffer, NULL );
+		qvkFreeMemory( vk.device, vk.skin.memory, NULL );
+		vk.skin.buffer = VK_NULL_HANDLE;
+		vk.skin.memory = VK_NULL_HANDLE;
+		vk.skin.mapped = NULL;
+		return qfalse;
+	}
+
+	vk.skin.max_vertices = VK_SKIN_BUFFER_SIZE / sizeof( vkSkinVertex_t );
+	vk.skin.num_vertices = 0;
+	SET_OBJECT_NAME( vk.skin.buffer, "skin vertex buffer", VK_DEBUG_REPORT_OBJECT_TYPE_BUFFER_EXT );
+	SET_OBJECT_NAME( vk.skin.memory, "skin vertex memory", VK_DEBUG_REPORT_OBJECT_TYPE_DEVICE_MEMORY_EXT );
+	return qtrue;
+}
+
+
+void VK_ResetSkinBuffer( void )
+{
+	if ( vk.skin.mapped == NULL ) {
+		return;
+	}
+	if ( vk.device != VK_NULL_HANDLE ) {
+		vk_wait_idle();
+	}
+	vk.skin.num_vertices = 0;
+}
+
+
+int VK_WriteSkinVertices( const vkSkinVertex_t *verts, int count )
+{
+	int first;
+
+	if ( !vk.gpuSkinEnabled || vk.skin.mapped == NULL || count <= 0 ) {
+		return -1;
+	}
+	if ( vk.skin.num_vertices + count > vk.skin.max_vertices ) {
+		ri.Printf( PRINT_DEVELOPER, "Vulkan: skin vertex buffer full, remaining MDM surfaces stay on CPU\n" );
+		return -1;
+	}
+	first = vk.skin.num_vertices;
+	Com_Memcpy( (vkSkinVertex_t *)vk.skin.mapped + first, verts, sizeof( *verts ) * count );
+	vk.skin.num_vertices += count;
+	return first;
+}
+
+
+vkSkinUniform_t *VK_AllocSkinUniform( uint32_t *offset_out )
+{
+	uint32_t offset;
+
+	if ( !vk.gpuSkinEnabled || vk.cmd == NULL || vk.cmd->vertex_buffer_ptr == NULL ) {
+		return NULL;
+	}
+	offset = (uint32_t)PAD( vk.cmd->vertex_buffer_offset, (VkDeviceSize)vk.uniform_alignment );
+	if ( offset + vk.skin_uniform_size > vk.geometry_buffer_size ) {
+		vk.geometry_buffer_size_new = log2pad( offset + vk.skin_uniform_size, 1 );
+		return NULL;
+	}
+	vk.cmd->vertex_buffer_offset = (VkDeviceSize)offset + vk.skin_uniform_size;
+	*offset_out = offset;
+	return (vkSkinUniform_t *)( vk.cmd->vertex_buffer_ptr + offset );
+}
+
+
+void vk_bind_skin_uniform( uint32_t offset )
+{
+	vk_reset_descriptor( VK_DESC_SKIN );
+	vk_update_descriptor( VK_DESC_SKIN, vk.cmd->skin_descriptor );
+	vk_update_descriptor_offset( VK_DESC_SKIN, offset );
+}
+
+
+void vk_skin_set_stage_params( const vec4_t color, int mode )
+{
+	float data[8];
+
+	data[0] = color[0];
+	data[1] = color[1];
+	data[2] = color[2];
+	data[3] = color[3];
+	data[4] = (float)mode;
+	data[5] = 0.0f;
+	data[6] = 0.0f;
+	data[7] = 0.0f;
+
+	// offsets match skin_vert.tmpl: mvp at 0, debug color at 64, skin at 80
+	qvkCmdPushConstants( vk.cmd->command_buffer, vk.pipeline_layout, VK_SHADER_STAGE_VERTEX_BIT, 80, sizeof( data ), data );
+	vk.stats.push_size += sizeof( data );
+}
+
+
+void vk_draw_skin_geometry( uint32_t numIndexes, uint32_t firstIndex, int firstVertex, Vk_Depth_Range depth_range )
+{
+	VkDeviceSize offset;
+
+	if ( !vk.gpuSkinEnabled || vk.skin.buffer == VK_NULL_HANDLE || numIndexes == 0 ) {
+		return;
+	}
+	if ( !vk_prepare_geometry_draw( depth_range ) ) {
+		return;
+	}
+
+	offset = (VkDeviceSize)firstVertex * sizeof( vkSkinVertex_t );
+	vk_bind_vertex_buffers( 0, 1, &vk.skin.buffer, &offset );
+	vk.stats.draw_calls++;
+	vk.stats.skin_draws++;
+	vk.stats.skin_indexes += numIndexes;
+	qvkCmdDrawIndexed( vk.cmd->command_buffer, numIndexes, 1, firstIndex, 0, 0 );
 }
 
 
@@ -4132,10 +4320,12 @@ static void vk_create_shader_modules( void )
 	vk.modules.color_fs = SHADER_MODULE( color_frag_spv );
 	vk.modules.color_vs = SHADER_MODULE( color_vert_spv );
 	vk.modules.color_vs_foliage = SHADER_MODULE( color_vert_foliage );
+	vk.modules.skin_vs = SHADER_MODULE( skin_vert );
 
 	SET_OBJECT_NAME( vk.modules.color_vs, "single-color vertex module", VK_DEBUG_REPORT_OBJECT_TYPE_SHADER_MODULE_EXT );
 	SET_OBJECT_NAME( vk.modules.color_vs_foliage, "instanced foliage single-color vertex module", VK_DEBUG_REPORT_OBJECT_TYPE_SHADER_MODULE_EXT );
 	SET_OBJECT_NAME( vk.modules.color_fs, "single-color fragment module", VK_DEBUG_REPORT_OBJECT_TYPE_SHADER_MODULE_EXT );
+	SET_OBJECT_NAME( vk.modules.skin_vs, "GPU-skinned MDM vertex module", VK_DEBUG_REPORT_OBJECT_TYPE_SHADER_MODULE_EXT );
 
 	vk.modules.fog_vs = SHADER_MODULE( fog_vert_spv );
 	vk.modules.fog_vs_foliage = SHADER_MODULE( fog_vert_foliage );
@@ -5429,6 +5619,7 @@ void vk_initialize( void )
 	vk.cmd = vk.tess + 0;
 	vk.uniform_alignment = props.limits.minUniformBufferOffsetAlignment;
 	vk.uniform_item_size = PAD( sizeof( vkUniform_t ), (size_t)vk.uniform_alignment );
+	vk.skin_uniform_size = PAD( sizeof( vkSkinUniform_t ), (size_t)vk.uniform_alignment );
 
 	// for flare visibility tests
 	vk.storage_alignment = MAX( props.limits.minStorageBufferOffsetAlignment, sizeof( uint32_t ) );
@@ -5697,7 +5888,7 @@ void vk_initialize( void )
 		pool_size[0].descriptorCount = MAX_DRAWIMAGES + 1 + 1 + 1 + VK_NUM_BLOOM_PASSES * 2 + VK_DESCRIPTOR_POOL_HEADROOM; // color, screenmap, bloom descriptors and replaced images
 
 		pool_size[1].type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
-		pool_size[1].descriptorCount = NUM_COMMAND_BUFFERS;
+		pool_size[1].descriptorCount = NUM_COMMAND_BUFFERS * 2;
 
 		//pool_size[2].type = VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT;
 		//pool_size[2].descriptorCount = NUM_COMMAND_BUFFERS;
@@ -5737,7 +5928,7 @@ void vk_initialize( void )
 
 		push_range.stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
 		push_range.offset = 0;
-		push_range.size = 80; // mat4 mvp + vec4 debug color
+		push_range.size = 112; // mat4 mvp + vec4 debug color + vec4 skin color + vec4 skin params
 
 		// standard pipelines
 		set_layouts[0] = vk.set_layout_uniform; // fog/dlight parameters
@@ -5745,6 +5936,7 @@ void vk_initialize( void )
 		set_layouts[2] = vk.set_layout_sampler; // lightmap / fog-only
 		set_layouts[3] = vk.set_layout_sampler; // blend
 		set_layouts[4] = vk.set_layout_sampler; // collapsed fog texture
+		set_layouts[5] = vk.set_layout_uniform; // GPU skinning bones/lighting block
 		desc.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
 		desc.pNext = NULL;
 		desc.flags = 0;
@@ -5800,6 +5992,11 @@ void vk_initialize( void )
 	vk.geometry_buffer_size_new = 0;
 
 	vk_create_storage_buffer( MAX_FLARES * vk.storage_alignment );
+
+	vk.gpuSkinEnabled = qfalse;
+	if ( vk.maxBoundDescriptorSets >= VK_DESC_COUNT && vk_create_skin_buffer() ) {
+		vk.gpuSkinEnabled = qtrue;
+	}
 
 	vk_create_shader_modules();
 
@@ -6067,6 +6264,19 @@ void vk_shutdown( refShutdownCode_t code )
 
 	vk_release_geometry_buffers();
 
+	if ( vk.skin.buffer != VK_NULL_HANDLE ) {
+		qvkDestroyBuffer( vk.device, vk.skin.buffer, NULL );
+		vk.skin.buffer = VK_NULL_HANDLE;
+	}
+	if ( vk.skin.memory != VK_NULL_HANDLE ) {
+		qvkFreeMemory( vk.device, vk.skin.memory, NULL );
+		vk.skin.memory = VK_NULL_HANDLE;
+	}
+	vk.skin.mapped = NULL;
+	vk.skin.max_vertices = 0;
+	vk.skin.num_vertices = 0;
+	vk.gpuSkinEnabled = qfalse;
+
 	vk_destroy_samplers();
 
 	vk_destroy_sync_primitives();
@@ -6151,6 +6361,7 @@ void vk_shutdown( refShutdownCode_t code )
 	qvkDestroyShaderModule( vk.device, vk.modules.color_fs, NULL );
 	qvkDestroyShaderModule( vk.device, vk.modules.color_vs, NULL );
 	qvkDestroyShaderModule( vk.device, vk.modules.color_vs_foliage, NULL );
+	qvkDestroyShaderModule( vk.device, vk.modules.skin_vs, NULL );
 
 	qvkDestroyShaderModule(vk.device, vk.modules.fog_vs, NULL);
 	qvkDestroyShaderModule(vk.device, vk.modules.fog_vs_foliage, NULL);
@@ -7166,7 +7377,7 @@ void vk_create_blur_pipeline( uint32_t index, uint32_t width, uint32_t height, q
 
 
 static VkVertexInputBindingDescription bindings[MAX_VK_VERTEX_BINDINGS];
-static VkVertexInputAttributeDescription attribs[MAX_VK_VERTEX_BINDINGS];
+static VkVertexInputAttributeDescription attribs[16];
 static uint32_t num_binds;
 static uint32_t num_attrs;
 
@@ -7178,13 +7389,18 @@ static void push_bind( uint32_t binding, uint32_t stride )
 	num_binds++;
 }
 
-static void push_attr( uint32_t location, uint32_t binding, VkFormat format )
+static void push_attr_offset( uint32_t location, uint32_t binding, VkFormat format, uint32_t offset )
 {
 	attribs[ num_attrs ].location = location;
 	attribs[ num_attrs ].binding = binding;
 	attribs[ num_attrs ].format = format;
-	attribs[ num_attrs ].offset = 0;
+	attribs[ num_attrs ].offset = offset;
 	num_attrs++;
+}
+
+static void push_attr( uint32_t location, uint32_t binding, VkFormat format )
+{
+	push_attr_offset( location, binding, format, 0 );
 }
 
 
@@ -7514,6 +7730,16 @@ VkPipeline create_pipeline( const Vk_Pipeline_Def *def, renderPass_t renderPassI
 		}
 	}
 
+	if ( def->skin ) {
+		if ( def->fog_stage || ( def->shader_type != TYPE_SIGNLE_TEXTURE &&
+			def->shader_type != TYPE_SIGNLE_TEXTURE_IDENTITY &&
+			def->shader_type != TYPE_SIGNLE_TEXTURE_FIXED_COLOR &&
+			def->shader_type != TYPE_SIGNLE_TEXTURE_ENT_COLOR ) ) {
+			return VK_NULL_HANDLE;
+		}
+		vs_module = &vk.modules.skin_vs;
+	}
+
 	if ( def->fog_stage ) {
 		switch ( def->shader_type ) {
 			case TYPE_FOG_ONLY:
@@ -7752,6 +7978,23 @@ VkPipeline create_pipeline( const Vk_Pipeline_Def *def, renderPass_t renderPassI
 	// Vertex input
 	//
 	num_binds = num_attrs = 0;
+	if ( def->skin ) {
+		push_bind( 0, sizeof( vkSkinVertex_t ) );
+		push_attr_offset( 0, 0, VK_FORMAT_R32G32_SFLOAT, (uint32_t)offsetof( vkSkinVertex_t, uv ) );
+		push_attr_offset( 1, 0, VK_FORMAT_R32G32B32_SFLOAT, (uint32_t)offsetof( vkSkinVertex_t, normal ) );
+		push_attr_offset( 2, 0, VK_FORMAT_R8G8B8A8_UINT, (uint32_t)offsetof( vkSkinVertex_t, bones ) );
+		push_attr_offset( 3, 0, VK_FORMAT_R32G32B32A32_SFLOAT, (uint32_t)offsetof( vkSkinVertex_t, weights ) );
+		push_attr_offset( 4, 0, VK_FORMAT_R32G32B32_SFLOAT, (uint32_t)offsetof( vkSkinVertex_t, offsets[0] ) );
+		push_attr_offset( 5, 0, VK_FORMAT_R32G32B32_SFLOAT, (uint32_t)offsetof( vkSkinVertex_t, offsets[1] ) );
+		push_attr_offset( 6, 0, VK_FORMAT_R32G32B32_SFLOAT, (uint32_t)offsetof( vkSkinVertex_t, offsets[2] ) );
+		push_attr_offset( 7, 0, VK_FORMAT_R32G32B32_SFLOAT, (uint32_t)offsetof( vkSkinVertex_t, offsets[3] ) );
+		push_attr_offset( 8, 0, VK_FORMAT_R8G8B8A8_UINT, (uint32_t)offsetof( vkSkinVertex_t, bones2 ) );
+		push_attr_offset( 9, 0, VK_FORMAT_R32G32B32A32_SFLOAT, (uint32_t)offsetof( vkSkinVertex_t, weights2 ) );
+		push_attr_offset( 10, 0, VK_FORMAT_R32G32B32_SFLOAT, (uint32_t)offsetof( vkSkinVertex_t, offsets2[0] ) );
+		push_attr_offset( 11, 0, VK_FORMAT_R32G32B32_SFLOAT, (uint32_t)offsetof( vkSkinVertex_t, offsets2[1] ) );
+		push_attr_offset( 12, 0, VK_FORMAT_R32G32B32_SFLOAT, (uint32_t)offsetof( vkSkinVertex_t, offsets2[2] ) );
+		push_attr_offset( 13, 0, VK_FORMAT_R32G32B32_SFLOAT, (uint32_t)offsetof( vkSkinVertex_t, offsets2[3] ) );
+	} else
 	switch ( def->shader_type ) {
 
 		case TYPE_FOG_ONLY:
@@ -8946,7 +9189,7 @@ void vk_update_descriptor_offset( int index, uint32_t offset )
 
 void vk_bind_descriptor_sets( void )
 {
-	uint32_t offsets[2], offset_count;
+	uint32_t offsets[VK_DESC_COUNT], offset_count;
 	uint32_t start, end, count, i;
 
 	start = vk.cmd->descriptor_set.start;
@@ -8956,8 +9199,10 @@ void vk_bind_descriptor_sets( void )
 	end = vk.cmd->descriptor_set.end;
 
 	offset_count = 0;
-	if ( /*start == VK_DESC_STORAGE || */ start == VK_DESC_UNIFORM ) { // uniform offset or storage offset
-		offsets[ offset_count++ ] = vk.cmd->descriptor_set.offset[ start ];
+	for ( i = start; i <= end; i++ ) {
+		if ( i == VK_DESC_UNIFORM || i == VK_DESC_SKIN ) {
+			offsets[ offset_count++ ] = vk.cmd->descriptor_set.offset[ i ];
+		}
 	}
 
 	count = end - start + 1;
@@ -9505,6 +9750,8 @@ void vk_begin_frame( void )
 	// other stats
 	vk.stats.push_size = 0;
 	vk.stats.draw_calls = 0;
+	vk.stats.skin_draws = 0;
+	vk.stats.skin_indexes = 0;
 }
 
 
@@ -9537,8 +9784,10 @@ static void vk_resize_geometry_buffer( void )
 	// the recreated geometry buffer has fresh, uninitialized uniform memory
 	VK_ResetGLFogState();
 
-	for ( i = 0; i < NUM_COMMAND_BUFFERS; i++ )
+	for ( i = 0; i < NUM_COMMAND_BUFFERS; i++ ) {
 		vk_update_uniform_descriptor( vk.tess[ i ].uniform_descriptor, vk.tess[ i ].vertex_buffer );
+		vk_update_skin_descriptor( vk.tess[ i ].skin_descriptor, vk.tess[ i ].vertex_buffer );
+	}
 
 	ri.Printf( PRINT_DEVELOPER, "...geometry buffer resized to %iK\n", (int)( vk.geometry_buffer_size / 1024 ) );
 }
@@ -10138,9 +10387,9 @@ qboolean vk_bloom( void )
 		vk.cmd->depth_range = DEPTH_RANGE_COUNT;
 
 		// restore clobbered descriptor sets
-		for ( i = 0; i < VK_NUM_BLOOM_PASSES; i++ ) {
+		for ( i = 0; i < VK_DESC_COUNT; i++ ) {
 			if ( vk.cmd->descriptor_set.current[i] != VK_NULL_HANDLE ) {
-				if ( i == VK_DESC_UNIFORM /*|| i == VK_DESC_STORAGE*/ )
+				if ( i == VK_DESC_UNIFORM || i == VK_DESC_SKIN )
 					qvkCmdBindDescriptorSets( vk.cmd->command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, vk.pipeline_layout, i, 1, &vk.cmd->descriptor_set.current[i], 1, &vk.cmd->descriptor_set.offset[i] );
 				else
 					qvkCmdBindDescriptorSets( vk.cmd->command_buffer, VK_PIPELINE_BIND_POINT_GRAPHICS, vk.pipeline_layout, i, 1, &vk.cmd->descriptor_set.current[i], 0, NULL );

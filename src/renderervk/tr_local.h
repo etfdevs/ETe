@@ -400,6 +400,8 @@ typedef struct {
 	uint32_t		vk_mirror_pipeline[2];
 	uint32_t		vk_foliage_pipeline[2]; // instanced foliage, normal,fogged
 	uint32_t		vk_foliage_mirror_pipeline[2];
+	uint32_t		vk_skin_pipeline; // GPU-skinned MDM, unfogged
+	uint32_t		vk_skin_mirror_pipeline;
 
 	uint32_t		vk_pipeline_df; // depthFragment
 	uint32_t		vk_mirror_pipeline_df;
@@ -495,6 +497,7 @@ typedef struct shader_s {
 	int			lightingBundle;
 #endif
 	qboolean	fogCollapse;
+	qboolean	vkSkinnable; // MDM surfaces can be skinned in the vertex shader
 	int			tessFlags;
 
 #ifdef USE_VBO
@@ -1214,6 +1217,9 @@ typedef struct model_s {
 
 	qhandle_t shadowShader;
 	float shadowParms[ 6 ];         // x, y, width, height, depth, z offset
+
+	// MDM: per surface, first vertex in the Vulkan skin buffer (-1 = CPU)
+	int *vkSkinFirstVertex;
 } model_t;
 
 
@@ -1614,6 +1620,7 @@ extern cvar_t	*r_renderWidth;
 extern cvar_t	*r_renderHeight;
 extern cvar_t	*r_renderScale;
 extern cvar_t	*r_vkPipelineCache;
+extern cvar_t	*r_vkGpuSkin;
 #endif
 
 //extern cvar_t	*r_dlightBacks;			// dlight non-facing surfaces for continuity
@@ -1876,6 +1883,16 @@ typedef struct stageVars
 	vec2_t		*texcoordPtr[NUM_TEXTURE_BUNDLES];
 } stageVars_t;
 
+#ifdef USE_VULKAN
+#define MAX_VK_SKIN_DRAWS 32
+typedef struct {
+	uint32_t	bone_offset;
+	int			first_vertex;
+	int			first_index;
+	int			num_indexes;
+} vkSkinDraw_t;
+#endif
+
 typedef struct shaderCommands_s
 {
 //#pragma pack(push,16)
@@ -1914,6 +1931,8 @@ typedef struct shaderCommands_s
 
 #ifdef USE_VULKAN
 	Vk_Depth_Range depthRange;
+	vkSkinDraw_t skinDraws[MAX_VK_SKIN_DRAWS];
+	int numSkinDraws;
 #endif
 
 	// info extracted from current shader

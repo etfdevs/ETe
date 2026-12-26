@@ -3388,6 +3388,73 @@ static void DetectNeeds( void )
 }
 
 
+#ifdef USE_VULKAN
+/*
+====================
+ComputeVkSkinnable
+
+Marks shaders whose MDM surfaces can be skinned in the vertex shader.
+The skinned vertices exist only on the GPU, so every active stage must be
+representable by the skin vertex shader: one texture bundle, no texMods or
+deforms, texture-coordinate generation from the stored UVs, and constant or
+entity/diffuse color generation. Fog-volume passes and multi-texture stages
+fall back to CPU tessellation at draw time.
+====================
+*/
+static void ComputeVkSkinnable( void )
+{
+	int i;
+
+	shader.vkSkinnable = qfalse;
+
+	if ( !vk.gpuSkinEnabled || !stages[0].active || shader.isSky || shader.numDeforms ||
+		shader.entityMergable || shader.lightmapIndex >= 0 || shader.sort == SS_PORTAL ||
+		shader.sort == SS_ENVIRONMENT || shader.sort == SS_FOG || shader.sort == SS_STENCIL_SHADOW ) {
+		return;
+	}
+
+	for ( i = 0; i < shader.numUnfoggedPasses; i++ ) {
+		const shaderStage_t *pStage = &stages[i];
+
+		if ( !pStage->active || pStage->depthFragment || pStage->mtEnv || pStage->mtEnv3 ||
+			pStage->numTexBundles != 1 || pStage->bundle[1].image[0] != NULL ||
+			pStage->bundle[0].numTexMods != 0 || pStage->bundle[0].tcGen != TCGEN_TEXTURE ) {
+			return;
+		}
+
+		switch ( pStage->bundle[0].rgbGen ) {
+			case CGEN_LIGHTING_DIFFUSE:
+			case CGEN_IDENTITY:
+			case CGEN_IDENTITY_LIGHTING:
+			case CGEN_CONST:
+				break;
+			case CGEN_ENTITY:
+				if ( pStage->bundle[0].alphaGen != AGEN_SKIP &&
+					pStage->bundle[0].alphaGen != AGEN_IDENTITY &&
+					pStage->bundle[0].alphaGen != AGEN_ENTITY ) {
+					return;
+				}
+				break;
+			default:
+				return;
+		}
+
+		switch ( pStage->bundle[0].alphaGen ) {
+			case AGEN_SKIP:
+			case AGEN_IDENTITY:
+			case AGEN_CONST:
+			case AGEN_ENTITY:
+				break;
+			default:
+				return;
+		}
+	}
+
+	shader.vkSkinnable = qtrue;
+}
+#endif
+
+
 /*
 =========================
 FinishShader
@@ -3610,6 +3677,10 @@ static shader_t *FinishShader( void ) {
 	} else if ( shader.contentFlags & CONTENTS_FOG ) {
 		shader.fogPass = FP_LE;
 	}
+
+#ifdef USE_VULKAN
+	ComputeVkSkinnable();
+#endif
 
 #ifdef USE_VULKAN
 
@@ -3878,6 +3949,16 @@ static shader_t *FinishShader( void ) {
 			def.mirror = qtrue;
 			pStage->vk_mirror_pipeline[0] = vk_find_pipeline_ext( 0, &def, qfalse );
 
+			if ( shader.vkSkinnable && !pStage->depthFragment ) {
+				def.skin = qtrue;
+				def.mirror = qfalse;
+				pStage->vk_skin_pipeline = vk_find_pipeline_ext( 0, &def, qtrue );
+				def.mirror = qtrue;
+				pStage->vk_skin_mirror_pipeline = vk_find_pipeline_ext( 0, &def, qfalse );
+				def.skin = qfalse;
+				def.mirror = qfalse;
+			}
+
 			if ( pStage->depthFragment ) {
 				def.mirror = qfalse;
 				def.shader_type = TYPE_SIGNLE_TEXTURE_DF;
@@ -3908,6 +3989,15 @@ static shader_t *FinishShader( void ) {
 				shader.fogCollapse = qtrue;
 			}
 #endif
+		}
+	}
+
+	if ( shader.vkSkinnable ) {
+		for ( i = 0; i < shader.numUnfoggedPasses; i++ ) {
+			if ( !stages[i].active || !stages[i].vk_skin_pipeline ) {
+				shader.vkSkinnable = qfalse;
+				break;
+			}
 		}
 	}
 #endif // USE_VULKAN

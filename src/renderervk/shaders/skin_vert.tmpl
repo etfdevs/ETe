@@ -1,0 +1,112 @@
+#version 450
+
+// GPU-skinned MDM vertex shader.  The skin buffer vertex holds the model-space
+// bind pose offsets and up to 8 weights; the surface's bones are read from
+// descriptor set 5 as 3 vec4 rows per bone (matrix rows + translation).
+// The entity lighting table is uploaded with the bones; stage color and mode
+// are per-stage push constants (offsets match vk_skin_set_stage_params).
+
+layout(push_constant) uniform Transform {
+	mat4 mvp;
+	vec4 debug_color; // reserved for the shared debug-color range
+	vec4 stageColor;
+	vec4 skinParams; // x: 0 = solid stageColor, 1 = diffuse light table
+};
+
+layout(set = 0, binding = 0) uniform UBO {
+	vec4 eyePos;
+	vec4 lightPos;
+	vec4 lightColor;
+	vec4 lightVector;
+	vec4 fogDistanceVector;
+	vec4 fogDepthVector;
+	vec4 fogEyeT;
+	vec4 fogColor;
+	vec4 glFogColor;
+	vec4 glFogParams;
+	vec4 glFogView;
+};
+
+layout(set = 5, binding = 0) uniform SkinBlock {
+	vec4 lightDir;
+	uvec4 lightTable[16];
+	vec4 boneRows[3 * 128];
+} skin;
+
+layout(location = 0) in vec2 inUV;
+layout(location = 1) in vec3 inNormal;
+layout(location = 2) in uvec4 inBones;
+layout(location = 3) in vec4 inWeights;
+layout(location = 4) in vec3 inOffset0;
+layout(location = 5) in vec3 inOffset1;
+layout(location = 6) in vec3 inOffset2;
+layout(location = 7) in vec3 inOffset3;
+layout(location = 8) in uvec4 inBones2;
+layout(location = 9) in vec4 inWeights2;
+layout(location = 10) in vec3 inOffset4;
+layout(location = 11) in vec3 inOffset5;
+layout(location = 12) in vec3 inOffset6;
+layout(location = 13) in vec3 inOffset7;
+
+layout(location = 0) out vec4 frag_color0;
+layout(location = 1) out vec2 frag_tex_coord0;
+layout(location = 7) out float fog_eye_depth;
+
+vec3 BonePoint( uint b, vec3 offset ) {
+	uint base = 3u * b;
+	vec4 p = vec4( offset, 1.0 );
+
+	return vec3(
+		dot( skin.boneRows[ base + 0u ], p ),
+		dot( skin.boneRows[ base + 1u ], p ),
+		dot( skin.boneRows[ base + 2u ], p ) );
+}
+
+uint LightBits( int idx ) {
+	uvec4 v = skin.lightTable[ idx >> 2 ];
+	return v[ idx & 3 ];
+}
+
+void main() {
+	vec3 pos =
+		inWeights.x * BonePoint( inBones.x, inOffset0 ) +
+		inWeights.y * BonePoint( inBones.y, inOffset1 ) +
+		inWeights.z * BonePoint( inBones.z, inOffset2 ) +
+		inWeights.w * BonePoint( inBones.w, inOffset3 );
+
+	if ( inWeights2.x != 0.0 ) {
+		pos +=
+			inWeights2.x * BonePoint( inBones2.x, inOffset4 ) +
+			inWeights2.y * BonePoint( inBones2.y, inOffset5 ) +
+			inWeights2.z * BonePoint( inBones2.z, inOffset6 ) +
+			inWeights2.w * BonePoint( inBones2.w, inOffset7 );
+	}
+
+	uint base = 3u * inBones.x;
+	vec3 normal = vec3(
+		dot( skin.boneRows[ base + 0u ].xyz, inNormal ),
+		dot( skin.boneRows[ base + 1u ].xyz, inNormal ),
+		dot( skin.boneRows[ base + 2u ].xyz, inNormal ) );
+
+	vec4 color;
+	if ( skinParams.x > 0.5 ) {
+		// Q_ftol() rounds to nearest; only positive table entries are used
+		int dp = int( floor( 64.0 * dot( normal, skin.lightDir.xyz ) + 0.5 ) );
+		uint bits;
+		if ( dp <= 0 ) {
+			bits = LightBits( 0 );
+		} else if ( dp >= 64 ) {
+			bits = LightBits( 63 );
+		} else {
+			bits = LightBits( dp );
+		}
+		color = vec4( unpackUnorm4x8( bits ).rgb, stageColor.a );
+	} else {
+		color = stageColor;
+	}
+
+	frag_color0 = color;
+	frag_tex_coord0 = inUV;
+	gl_Position = mvp * vec4( pos, 1.0 );
+	fog_eye_depth = abs( dot( pos - eyePos.xyz, glFogView.xyz ) );
+}

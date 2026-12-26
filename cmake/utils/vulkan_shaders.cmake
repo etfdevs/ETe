@@ -322,6 +322,10 @@ function(_vulkan_shader_add_template_variants)
             endforeach()
         endforeach()
     endforeach()
+
+    # GPU-skinned MDM vertex shader (appended after the foliage batch so
+    # existing shader data ordering stays stable).
+    _vulkan_shader_add_task("skin_vert" "skin_vert.tmpl" "vert" "" "-")
 endfunction()
 
 # Register the shader build step for target and make it consume the

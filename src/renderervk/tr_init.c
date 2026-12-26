@@ -91,6 +91,7 @@ cvar_t	*r_renderHeight;
 cvar_t	*r_renderScale;
 cvar_t	*r_ext_supersample;
 cvar_t	*r_vkPipelineCache;
+cvar_t	*r_vkGpuSkin;
 #endif // USE_VULKAN
 
 //cvar_t	*r_dlightBacks;
@@ -1670,6 +1671,9 @@ static void VkInfo_f( void )
 	ri.Printf(PRINT_ALL, "max_vertex_usage: %iKb\n", (int)((vk.stats.vertex_buffer_max + 1023) / 1024) );
 	ri.Printf(PRINT_ALL, "max_push_size: %ib\n", vk.stats.push_size_max );
 	ri.Printf(PRINT_ALL, "max_draw_calls: %i\n", vk.stats.draw_calls_max );
+	ri.Printf(PRINT_ALL, "gpu skin: %s, draws: %u, indexes: %u, vertices: %i/%i\n",
+		vk.gpuSkinEnabled ? "on" : "off", vk.stats.skin_draws, vk.stats.skin_indexes,
+		vk.skin.num_vertices, vk.skin.max_vertices );
 	ri.Printf(PRINT_ALL, "upload_batches: %i, upload_bytes: %iKb, upload_waits: %i\n",
 		vk.stats.upload_batches, (int)((vk.stats.upload_bytes + 1023) / 1024), vk.stats.upload_waits );
 	ri.Printf(PRINT_ALL, "deferred_frees: %i, pending: %i, pending_max: %i\n",
@@ -2084,6 +2088,10 @@ static void R_Register( void )
 	r_vkPipelineCache = ri.Cvar_Get( "r_vkPipelineCache", "1", CVAR_ARCHIVE_ND );
 	ri.Cvar_CheckRange( r_vkPipelineCache, "0", "1", CV_INTEGER );
 	ri.Cvar_SetDescription( r_vkPipelineCache, "Cache compiled Vulkan pipelines in fs_homepath between runs, reducing startup time and shader compilation stutter" );
+
+	r_vkGpuSkin = ri.Cvar_Get( "r_vkGpuSkin", "1", CVAR_ARCHIVE_ND );
+	ri.Cvar_CheckRange( r_vkGpuSkin, "0", "1", CV_INTEGER );
+	ri.Cvar_SetDescription( r_vkGpuSkin, "Skin MDM skeletal model surfaces in the vertex shader instead of tessellating them on the CPU" );
 
 	r_fbo = ri.Cvar_Get( "r_fbo", R_FBO_DEFAULT, CVAR_ARCHIVE_ND | CVAR_LATCH );
 #ifdef USE_SDL3
