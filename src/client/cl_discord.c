@@ -23,7 +23,7 @@ In addition, the Wolf: ET Source Code is also subject to certain additional term
 
 If you have questions concerning this license or the applicable additional terms, you may contact in writing id Software LLC, c/o ZeniMax Media Inc., Suite 120, Rockville, Maryland 20850 USA.
 
-===========================================================================
+==========================================================================
 */
 // cl_discord.c
 
@@ -33,32 +33,72 @@ If you have questions concerning this license or the applicable additional terms
 #include "cl_discord.h"
 
 // The engine-side part of bg_public.h defines pmtype_t but not the pmove
-// flags, which normally only the game modules need. Keep the protocol value
-// local so the client can detect follow-mode spectators.
+// flags, which normally only the game modules need. Keep the protocol values
+// local so the client can detect follow-mode and ETF spectators.
 #ifndef PMF_FOLLOW
 #define PMF_FOLLOW 4096
 #endif
+#define ETF_PMF_CHASE 0x8000
+#define ETF_PM_LIMITEDSPECTATOR 3
+#define ETF_PM_ADMINSPECTATOR 4
+
+// Discord RPC string field limits (including the terminating null byte)
+#define DISCORD_FIELD_MAX	128
+#define DISCORD_KEY_MAX		32
+
+// ETF uses a different player configstring range than regular ET
+#define DISCORD_ETF_CS_PLAYERS	800
 
 static void *discordlib = NULL;
 
 static void (*discordRegister)(const char* applicationId, const char* command);
-static void (*discordRegisterSteamGame)(const char* applicationId, const char* steamId);
-
 static void (*discordInitialize)(const char* applicationId,
                                        DiscordEventHandlers* handlers,
                                        int autoRegister,
                                        const char* optionalSteamId);
-
 static void (*discordShutdown)(void);
 static void (*discordRunCallbacks)(void);
 static void (*discordUpdatePresence)(const DiscordRichPresence* presence);
 static void (*discordClearPresence)(void);
 static void (*discordRespond)(const char* userid, /* DISCORD_REPLY_ */ int reply);
-static void (*discordUpdateHandlers)(DiscordEventHandlers* handlers);
 
 // This is the discord appid for Enemy Territory (ETe)
 static const char* discord_appid = "556373888875888640";
-//static const char* discord_appid_etf = "556373888875888640";
+
+cvar_t* cl_discordRichPresenceSharePassword;
+
+typedef struct discordState_s {
+	char hostName[MAX_CVAR_VALUE_STRING];
+	char mapName[MAX_QPATH];
+	char gameDir[MAX_QPATH];
+	qboolean isETF;
+	qboolean needPassword;
+	int gametype;
+	int maxPlayers;
+} discordState_t;
+
+static discordState_t s_state;
+
+typedef struct discordCounts_s {
+	int playerCount;
+	int redTeam, blueTeam, yellowTeam, greenTeam;
+} discordCounts_t;
+
+typedef struct discordPresence_s {
+	DiscordRichPresence presence;
+	char state[DISCORD_FIELD_MAX];
+	char details[DISCORD_FIELD_MAX];
+	char largeImageKey[DISCORD_KEY_MAX];
+	char largeImageText[DISCORD_FIELD_MAX];
+	char smallImageKey[DISCORD_KEY_MAX];
+	char smallImageText[DISCORD_FIELD_MAX];
+	char partyId[DISCORD_FIELD_MAX];
+	char joinSecret[DISCORD_FIELD_MAX];
+} discordPresence_t;
+
+static discordPresence_t s_presence;
+static qboolean s_havePresence = qfalse;
+static DiscordEventHandlers s_handlers;
 
 typedef struct statusIcon_s {
 	const char *string;
@@ -93,7 +133,6 @@ static const statusIcon_t mapIcons[] = {
 	{"etf_smooth", "etf_smooth"},
 	{"etf_stag", "etf_stag"},
 	{"etf_well", "etf_well"},
-	//{"etf_egypt", "etf_egypt"},
 	{"etf_entropy", "etf_entropy"},
 	{"etf_spring", "etf_spring"},
 	{"etf_xpress", "etf_xpress"}
@@ -112,21 +151,125 @@ static const statusIcon_t gameTypes[] = {
 };
 static const size_t numGameTypes = ARRAY_LEN(gameTypes);
 
+/*
+==================
+Discord_Utf8CharSize
+
+Returns the length of the UTF-8 character at s, or 0 if it is invalid.
+==================
+*/
+static size_t Discord_Utf8CharSize( const unsigned char *s )
+{
+	unsigned char c = s[0];
+
+	if ( c < 0x80 ) {
+		return 1;
+	}
+	if ( ( c & 0xE0 ) == 0xC0 ) {
+		return ( s[1] && ( s[1] & 0xC0 ) == 0x80 ) ? 2 : 0;
+	}
+	if ( ( c & 0xF0 ) == 0xE0 ) {
+		return ( s[1] && s[2] && ( s[1] & 0xC0 ) == 0x80 && ( s[2] & 0xC0 ) == 0x80 ) ? 3 : 0;
+	}
+	if ( ( c & 0xF8 ) == 0xF0 ) {
+		return ( s[1] && s[2] && s[3] && ( s[1] & 0xC0 ) == 0x80 &&
+			( s[2] & 0xC0 ) == 0x80 && ( s[3] & 0xC0 ) == 0x80 ) ? 4 : 0;
+	}
+	return 0;
+}
+
+/*
+==================
+Discord_CleanString
+
+Copies a string for use in Discord presence fields: strips ET color codes and
+control characters, preserves UTF-8, and truncates on a character boundary.
+==================
+*/
+static void Discord_CleanString( const char *src, char *dst, size_t dstSize )
+{
+	const unsigned char *s = (const unsigned char *)src;
+	size_t out = 0;
+
+	if ( !dst || dstSize == 0 ) {
+		return;
+	}
+	if ( !s ) {
+		dst[0] = '\0';
+		return;
+	}
+
+	while ( *s ) {
+		size_t charLen;
+
+		if ( Q_IsColorString( (const char *)s ) ) {
+			s += 2;
+			continue;
+		}
+		if ( *s < 0x20 || *s == 0x7F ) {
+			s++;
+			continue;
+		}
+
+		charLen = Discord_Utf8CharSize( s );
+		if ( charLen == 0 ) {
+			s++;
+			continue;
+		}
+		if ( out + charLen >= dstSize ) {
+			break;
+		}
+
+		memcpy( dst + out, s, charLen );
+		out += charLen;
+		s += charLen;
+	}
+	dst[out] = '\0';
+}
+
+static void Discord_CopyField( char *dst, size_t dstSize, const char *src )
+{
+	Discord_CleanString( src, dst, dstSize );
+}
+
+static void Discord_FormatLine( char *dst, size_t dstSize, const char *prefix, const char *value )
+{
+	size_t len = 0;
+
+	if ( !dst || dstSize == 0 ) {
+		return;
+	}
+	dst[0] = '\0';
+
+	if ( prefix ) {
+		len = strlen( prefix );
+		if ( len >= dstSize ) {
+			len = dstSize - 1;
+		}
+		memcpy( dst, prefix, len );
+		dst[len] = '\0';
+	}
+
+	if ( value && value[0] && len + 1 < dstSize ) {
+		Discord_CleanString( value, dst + len, dstSize - len );
+	}
+}
+
 static const char* GetMapName(void) {
-	if (cls.state == CA_DISCONNECTED || cls.state == CA_CONNECTING)
+	if (cls.state <= CA_DISCONNECTED || cls.state == CA_CONNECTING)
 	{
 		return "menu";
 	}
-	return cl.discord.mapName;
+	return s_state.mapName;
 }
 
 static const char* GetServerName(void) {
-	return cl.discord.hostName;
+	return s_state.hostName;
 }
 
 static const char* GetMapIcon(void) {
 	const char* mapname = GetMapName();
-	int i;
+	size_t i;
 
 	for (i = 0; i < numMapIcons; i++)
 	{
@@ -136,7 +279,7 @@ static const char* GetMapIcon(void) {
 		}
 	}
 
-	return cl.discord.isETF ? unknownMapIcon_etf : unknownMapIcon;
+	return s_state.isETF ? unknownMapIcon_etf : unknownMapIcon;
 }
 
 static qboolean IsSpectating(void) {
@@ -144,21 +287,18 @@ static qboolean IsSpectating(void) {
 		return qfalse;
 	if ((cl.snap.ps.pm_flags & PMF_FOLLOW))
 		return qtrue;
-	if (cl.discord.isETF && (cl.snap.ps.pm_flags & 0x8000)) // CHASE
+	if (s_state.isETF && (cl.snap.ps.pm_flags & ETF_PMF_CHASE))
 		return qtrue;
 	if (cl.snap.ps.pm_type == PM_SPECTATOR)
 		return qtrue;
-	if (cl.discord.isETF && (cl.snap.ps.pm_type == 3 || cl.snap.ps.pm_type == 4)) // multiple spectator states
+	if (s_state.isETF && (cl.snap.ps.pm_type == ETF_PM_LIMITEDSPECTATOR ||
+		cl.snap.ps.pm_type == ETF_PM_ADMINSPECTATOR))
 		return qtrue;
 	return qfalse;
 }
 
 static const char* GetState(void) {
 	if (cls.state == CA_ACTIVE && cl.snap.valid) {
-		//if (cl_discordRichPresence->integer > 1 && (cmd.buttons & BUTTON_TALK))
-		//	return "chatting";
-		//else if (cl_afkName || (cls.realtime - cls.afkTime) >= (5 * 60000)) //5 minutes?
-		//	return "idle";
 		if (IsSpectating())
 			return "spectating";
 		else
@@ -176,114 +316,464 @@ static const char* GetState(void) {
 
 static const char* GetGameType(qboolean imageKey)
 {
-	if (cl.discord.isETF) {
+	if (s_state.isETF) {
 		return imageKey ? gameType_etf.icon : gameType_etf.string;
 	}
 	else {
-		return imageKey ? gameTypes[cl.discord.gametype].icon : gameTypes[cl.discord.gametype].string;
+		int index = s_state.gametype;
+
+		if (index < 0 || index >= (int)numGameTypes)
+			index = 0;
+
+		return imageKey ? gameTypes[index].icon : gameTypes[index].string;
 	}
-
-
-	//if (cl.discord.gametype > GT_FFA)
-	//	return imageKey ? gameTypes[cl.discord.gametype].icon : gameTypes[cl.discord.gametype].string;
-
-	//return imageKey ? GetState() : gameTypes[cl.discord.gametype].string;
 }
 
-cvar_t* cl_discordRichPresenceSharePassword;
-static const char* joinSecret(void)
+/*
+==================
+Discord_CountPlayers
+
+Reads player configstrings on demand instead of reparsing them on every
+configstring update.
+==================
+*/
+static void Discord_CountPlayers( discordCounts_t *counts )
 {
-	if (clc.demoplaying)
-		return NULL;
+	int start, end, i;
 
-	if (cls.state >= CA_LOADING && cls.state <= CA_ACTIVE)
-	{
-		const char* password = Cvar_VariableString("password");
+	Com_Memset( counts, 0, sizeof( *counts ) );
 
-		if (cl_discordRichPresenceSharePassword->integer && cl.discord.needPassword && strlen(password)) {
-			return va("%s %s %s", cls.servername, cl.discord.gameDir, password);
-		}
-		else {
-			return va("%s %s \"\"", cls.servername, cl.discord.gameDir);
-		}
+	start = s_state.isETF ? DISCORD_ETF_CS_PLAYERS : CS_PLAYERS;
+	end = start + MAX_CLIENTS;
+	if ( start < 0 || end > MAX_CONFIGSTRINGS ) {
+		return;
 	}
 
-	return NULL;
+	for ( i = start; i < end; i++ ) {
+		const char *s;
+		int offset = cl.gameState.stringOffsets[i];
+		int team;
+
+		if ( offset <= 0 || offset >= cl.gameState.dataCount ) {
+			continue;
+		}
+
+		s = cl.gameState.stringData + offset;
+		if ( !s[0] ) {
+			continue;
+		}
+
+		counts->playerCount++;
+
+		team = atoi( Info_ValueForKey( s, "t" ) );
+		switch ( team ) {
+		case 1:
+			counts->redTeam++;
+			break;
+		case 2:
+			counts->blueTeam++;
+			break;
+		case 3:
+			if ( s_state.isETF ) {
+				counts->yellowTeam++;
+			}
+			break;
+		case 4:
+			if ( s_state.isETF ) {
+				counts->greenTeam++;
+			}
+			break;
+		default:
+			break;
+		}
+	}
 }
 
-static const char* PartyID(void)
+static void Discord_FormatServerState( char *out, size_t outSize, const discordCounts_t *counts )
 {
-	if (clc.demoplaying)
-		return NULL;
+	if ( !out || outSize == 0 ) {
+		return;
+	}
 
-	if (cls.state >= CA_LOADING && cls.state <= CA_ACTIVE)
+	if ( cls.state == CA_ACTIVE ) {
+		if ( clc.demoplaying ) {
+			Discord_CopyField( out, outSize, GetGameType( qfalse ) );
+			return;
+		}
+
+		if ( s_state.isETF && ( counts->yellowTeam || counts->greenTeam ) ) {
+			Com_sprintf( out, (int)outSize, "%s | %dv%d %dv%d", GetGameType( qfalse ),
+				counts->redTeam, counts->blueTeam, counts->yellowTeam, counts->greenTeam );
+		} else {
+			Com_sprintf( out, (int)outSize, "%s | %dv%d", GetGameType( qfalse ),
+				counts->redTeam, counts->blueTeam );
+		}
+		return;
+	}
+
+	if ( cls.state <= CA_DISCONNECTED || cls.state == CA_CINEMATIC ) {
+		out[0] = '\0';
+		return;
+	}
+
+	Discord_CopyField( out, outSize, GetState() );
+}
+
+static void Discord_FormatServerDetails( char *out, size_t outSize )
+{
+	if ( !out || outSize == 0 ) {
+		return;
+	}
+	out[0] = '\0';
+
+	if ( cls.state == CA_ACTIVE ) {
+		if ( clc.demoplaying ) {
+			Discord_FormatLine( out, outSize, "Playing demo - ", GetServerName() );
+			return;
+		}
+
+		if ( com_sv_running->integer ) {
+			if ( Q_stricmp( Cvar_VariableString( "sv_hostname" ), "ETHost" ) ) {
+				Discord_FormatLine( out, outSize, "Playing offline - ", GetServerName() );
+			} else {
+				Q_strncpyz( out, "Playing offline", (int)outSize );
+			}
+			return;
+		}
+
+		if ( IsSpectating() ) {
+			Discord_FormatLine( out, outSize, "Spectating on ", GetServerName() );
+			return;
+		}
+
+		Discord_FormatLine( out, outSize, "Playing on ", GetServerName() );
+		return;
+	}
+
+	if ( cls.state > CA_DISCONNECTED && cls.state < CA_ACTIVE ) {
+		out[0] = '\0';
+		return;
+	}
+
+	if ( cls.state <= CA_DISCONNECTED || cls.state == CA_CINEMATIC ) {
+		Q_strncpyz( out, "In Menu", (int)outSize );
+	}
+}
+
+static int Discord_HexVal( char c )
+{
+	if ( c >= '0' && c <= '9' ) {
+		return c - '0';
+	}
+	if ( c >= 'a' && c <= 'f' ) {
+		return c - 'a' + 10;
+	}
+	if ( c >= 'A' && c <= 'F' ) {
+		return c - 'A' + 10;
+	}
+	return -1;
+}
+
+typedef struct discordBuilder_s {
+	char *buf;
+	size_t size;
+	size_t len;
+	qboolean overflow;
+} discordBuilder_t;
+
+static void Discord_BuilderInit( discordBuilder_t *b, char *buf, size_t size )
+{
+	b->buf = buf;
+	b->size = size;
+	b->len = 0;
+	b->overflow = qfalse;
+	if ( buf && size ) {
+		buf[0] = '\0';
+	}
+}
+
+static void Discord_BuilderAppendRaw( discordBuilder_t *b, const char *s )
+{
+	size_t len = strlen( s );
+
+	if ( b->overflow || b->len + len + 1 > b->size ) {
+		b->overflow = qtrue;
+		return;
+	}
+	memcpy( b->buf + b->len, s, len );
+	b->len += len;
+	b->buf[b->len] = '\0';
+}
+
+static void Discord_BuilderAppendEncoded( discordBuilder_t *b, const char *s )
+{
+	static const char hex[] = "0123456789ABCDEF";
+	const unsigned char *p = (const unsigned char *)s;
+
+	if ( b->overflow ) {
+		return;
+	}
+
+	while ( p && *p ) {
+		unsigned char c = *p++;
+		qboolean safe = ( c >= 'a' && c <= 'z' ) || ( c >= 'A' && c <= 'Z' ) ||
+			( c >= '0' && c <= '9' ) || c == '-' || c == '_' || c == '.';
+
+		if ( safe ) {
+			if ( b->len + 1 + 1 > b->size ) {
+				b->overflow = qtrue;
+				return;
+			}
+			b->buf[b->len++] = (char)c;
+		} else {
+			if ( b->len + 3 + 1 > b->size ) {
+				b->overflow = qtrue;
+				return;
+			}
+			b->buf[b->len++] = '%';
+			b->buf[b->len++] = hex[c >> 4];
+			b->buf[b->len++] = hex[c & 0xF];
+		}
+	}
+	b->buf[b->len] = '\0';
+}
+
+static void Discord_BuildPartyId( char *out, size_t outSize )
+{
+	size_t len;
+
+	if ( !out || outSize == 0 ) {
+		return;
+	}
+	out[0] = '\0';
+
+	if ( clc.demoplaying || cls.state < CA_LOADING || cls.state > CA_ACTIVE || !cls.servername[0] ) {
+		return;
+	}
+
+	Discord_CleanString( cls.servername, out, outSize );
+	len = strlen( out );
+	if ( len + 1 < outSize ) {
+		out[len++] = 'x';
+		out[len] = '\0';
+	}
+}
+
+static qboolean Discord_BuildJoinSecret( char *out, size_t outSize )
+{
+	const char *password = "";
+	discordBuilder_t builder;
+	int attempt;
+
+	if ( !out || outSize == 0 ) {
+		return qfalse;
+	}
+	out[0] = '\0';
+
+	if ( clc.demoplaying || cls.state < CA_LOADING || cls.state > CA_ACTIVE || !cls.servername[0] ) {
+		return qfalse;
+	}
+
+	if ( cl_discordRichPresenceSharePassword && cl_discordRichPresenceSharePassword->integer && s_state.needPassword ) {
+		password = Cvar_VariableString( "password" );
+		if ( !password ) {
+			password = "";
+		}
+	}
+
+	for ( attempt = 0; attempt < 2; attempt++ ) {
+		Discord_BuilderInit( &builder, out, outSize );
+		Discord_BuilderAppendRaw( &builder, "\\ip\\" );
+		Discord_BuilderAppendEncoded( &builder, cls.servername );
+		Discord_BuilderAppendRaw( &builder, "\\game\\" );
+		Discord_BuilderAppendEncoded( &builder, s_state.gameDir );
+		if ( password[0] ) {
+			Discord_BuilderAppendRaw( &builder, "\\pass\\" );
+			Discord_BuilderAppendEncoded( &builder, password );
+		}
+
+		if ( !builder.overflow ) {
+			return qtrue;
+		}
+		// Retry without the password if it does not fit in the secret field
+		password = "";
+	}
+
+	out[0] = '\0';
+	return qfalse;
+}
+
+static qboolean Discord_IsSafeAddress( const char *addr )
+{
+	const unsigned char *s = (const unsigned char *)addr;
+
+	if ( !addr || !addr[0] || addr[0] == '-' ) {
+		return qfalse;
+	}
+
+	for ( ; *s; s++ ) {
+		if ( *s <= 0x20 || *s == 0x7F || *s == '"' || *s == '\'' || *s == ';' || *s == '\\' ) {
+			return qfalse;
+		}
+	}
+	return qtrue;
+}
+
+static qboolean Discord_SecretValue( const char *info, const char *key, char *out, size_t outSize )
+{
+	const char *s = info;
+	size_t keyLen;
+
+	if ( !out || outSize == 0 ) {
+		return qfalse;
+	}
+	out[0] = '\0';
+	if ( !info || !key || !key[0] ) {
+		return qfalse;
+	}
+
+	keyLen = strlen( key );
+	if ( *s == '\\' ) {
+		s++;
+	}
+
+	while ( *s ) {
+		const char *k = s;
+		const char *v;
+		size_t klen, vlen;
+
+		while ( *s && *s != '\\' ) {
+			s++;
+		}
+		klen = (size_t)( s - k );
+		if ( *s == '\\' ) {
+			s++;
+		}
+
+		v = s;
+		while ( *s && *s != '\\' ) {
+			s++;
+		}
+		vlen = (size_t)( s - v );
+
+		if ( klen == keyLen && !Q_stricmpn( k, key, (int)keyLen ) ) {
+			size_t i = 0, o = 0;
+
+			while ( i < vlen && o + 1 < outSize ) {
+				if ( v[i] == '%' && i + 2 < vlen ) {
+					int hi = Discord_HexVal( v[i + 1] );
+					int lo = Discord_HexVal( v[i + 2] );
+
+					if ( hi >= 0 && lo >= 0 ) {
+						out[o++] = (char)( ( hi << 4 ) | lo );
+						i += 3;
+						continue;
+					}
+				}
+				out[o++] = v[i++];
+			}
+			out[o] = '\0';
+			return qtrue;
+		}
+
+		if ( *s == '\\' ) {
+			s++;
+		}
+	}
+	return qfalse;
+}
+
+static const char *Discord_NextToken( const char *s, char *out, size_t outSize )
+{
+	size_t len = 0;
+
+	if ( out && outSize ) {
+		out[0] = '\0';
+	}
+
+	while ( *s == ' ' || *s == '\t' ) {
+		s++;
+	}
+	while ( *s && *s != ' ' && *s != '\t' ) {
+		if ( out && len + 1 < outSize ) {
+			out[len++] = *s;
+		}
+		s++;
+	}
+	if ( out && outSize ) {
+		out[len] = '\0';
+	}
+	while ( *s == ' ' || *s == '\t' ) {
+		s++;
+	}
+	return s;
+}
+
+static void Discord_ParseLegacyPassword( const char *s, char *out, size_t outSize )
+{
+	const char *end;
+	size_t len;
+
+	if ( !out || outSize == 0 ) {
+		return;
+	}
+	out[0] = '\0';
+
+	while ( *s == ' ' || *s == '\t' ) {
+		s++;
+	}
+	end = s + strlen( s );
+	while ( end > s && ( end[-1] == ' ' || end[-1] == '\t' || end[-1] == '\r' || end[-1] == '\n' ) ) {
+		end--;
+	}
+
+	len = (size_t)( end - s );
+	if ( len >= 2 && s[0] == '"' && s[len - 1] == '"' ) {
+		s++;
+		len -= 2;
+	}
+	if ( len >= outSize ) {
+		len = outSize - 1;
+	}
+	memcpy( out, s, len );
+	out[len] = '\0';
+}
+
+static qboolean Discord_ParseJoinSecret( const char *secret, char *ip, size_t ipSize,
+	char *game, size_t gameSize, char *password, size_t passwordSize )
+{
+	if ( !ip || !ipSize || !game || !gameSize || !password || !passwordSize ) {
+		return qfalse;
+	}
+	ip[0] = game[0] = password[0] = '\0';
+
+	if ( !secret || !secret[0] ) {
+		return qfalse;
+	}
+
+	if ( secret[0] == '\\' ) {
+		if ( !Discord_SecretValue( secret, "ip", ip, ipSize ) ) {
+			return qfalse;
+		}
+		Discord_SecretValue( secret, "game", game, gameSize );
+		Discord_SecretValue( secret, "pass", password, passwordSize );
+		return ip[0] != '\0';
+	}
+
 	{
-		return va("%sx", cls.servername);
+		const char *rest = Discord_NextToken( secret, ip, ipSize );
+		rest = Discord_NextToken( rest, game, gameSize );
+		Discord_ParseLegacyPassword( rest, password, passwordSize );
 	}
-
-	return NULL;
+	return ip[0] != '\0';
 }
-
-
-
-static const char* BuildServerState(void) {
-	if (cls.state == CA_ACTIVE) {
-		if (clc.demoplaying) {
-			return GetGameType(qfalse);
-		}
-
-		//return va("%d / %d players", cl.discord.playerCount, cl.discord.maxPlayers);
-		return va("%s | %dv%d", GetGameType(qfalse), cl.discord.redTeam, cl.discord.blueTeam);
-	}
-
-	if (cls.state <= CA_DISCONNECTED || cls.state == CA_CINEMATIC)
-		return "";
-
-	return GetState();
-}
-
-static const char* BuildServerDetails(void) {
-	if (cls.state == CA_ACTIVE) {
-		if (cl_discordRichPresence->integer > 1) {
-			return GetServerName();
-		}
-
-		if (clc.demoplaying) {
-			return va("Playing demo - %s", GetServerName());
-		}
-
-		if (com_sv_running->integer) {
-			if (Q_stricmp(Cvar_VariableString("sv_hostname"), "ETHost"))
-				return va("Playing offline - %s\n", GetServerName());
-
-			return "Playing offline";
-		}
-
-		if (cl.snap.valid && ((cl.snap.ps.pm_flags & PMF_FOLLOW) || cl.snap.ps.pm_type == PM_SPECTATOR))
-			return va("Spectating on %s", GetServerName());
-
-		return va("Playing on %s", GetServerName());
-
-		//return GetServerName();
-	}
-
-	if (cls.state > CA_DISCONNECTED && cls.state < CA_ACTIVE)
-		return "";
-
-	if (cls.state <= CA_DISCONNECTED || cls.state == CA_CINEMATIC)
-		return "In Menu";
-
-	return NULL;
-	//return "";
-}
-
 
 static void Discord_OnReady(const DiscordUser* request) {
-	Com_Printf(S_COLOR_CYAN "Discord::OnReady(%s,%s#%s)\n", request->userId, request->username, request->discriminator);
+	Com_DPrintf(S_COLOR_CYAN "Discord::OnReady(%s,%s#%s)\n", request->userId, request->username, request->discriminator);
 }
 
 static void Discord_OnDisconnected(int errorCode, const char* message) {
-	Com_Printf(S_COLOR_CYAN "Discord::OnDisconnected(%d,%s)\n", errorCode, message);
+	Com_DPrintf(S_COLOR_CYAN "Discord::OnDisconnected(%d,%s)\n", errorCode, message);
 }
 
 static void Discord_OnErrored(int errorCode, const char* message) {
@@ -292,49 +782,52 @@ static void Discord_OnErrored(int errorCode, const char* message) {
 
 static void Discord_JoinGame(const char* secret)
 {
-	char ip[60] = { 0 };
-	char fsgame[60] = { 0 };
+	char ip[256];
+	char fsgame[MAX_QPATH];
 	char password[MAX_CVAR_VALUE_STRING];
-	int parsed = 0;
 
-	Com_Printf(S_COLOR_CYAN "Discord::JoinGame(%s)\n", secret);
-
-	parsed = sscanf(secret, "%s %s %s", ip, fsgame, password);
-
-	switch (parsed)
-	{
-	case 3: //ip, password, and fsgame
-		Cbuf_AddText(va("connect %s ; set password %s\n", ip, password));
-		break;
-	case 2://ip and fsgame
-	case 1://ip only
-		Cbuf_AddText(va("connect %s\n", ip));
-		break;
-	default:
-		//Com_Printf("^5Discord: %1Failed to parse server information from join secret\n");
-		Com_Printf( S_COLOR_CYAN "Discord: Failed to parse server information from join secret\n");
-		break;
+	if ( !Discord_ParseJoinSecret( secret, ip, sizeof( ip ), fsgame, sizeof( fsgame ), password, sizeof( password ) ) ) {
+		Com_Printf( S_COLOR_CYAN "Discord: Failed to parse server information from join secret\n" );
+		return;
 	}
-}
 
-static void Discord_SpectateGame(const char* secret)
-{
-	Com_Printf(S_COLOR_CYAN "Discord::SpectateGame(%s)\n", secret);
+	if ( !Discord_IsSafeAddress( ip ) ) {
+		Com_Printf( S_COLOR_CYAN "Discord: Refusing invalid server address from join secret\n" );
+		return;
+	}
+
+	if ( fsgame[0] && FS_InvalidGameDir( fsgame ) ) {
+		Com_Printf( S_COLOR_CYAN "Discord: Refusing invalid game directory from join secret\n" );
+		return;
+	}
+
+	Com_Printf( S_COLOR_CYAN "Discord::JoinGame(%s)\n", ip );
+
+	if ( password[0] ) {
+		Cvar_Set( "password", password );
+	}
+	Cbuf_AddText( va( "connect %s\n", ip ) );
 }
 
 static void Discord_JoinRequest(const DiscordUser* request)
 {
-	int response = -1;
+	int response = DISCORD_REPLY_YES;
 
-	Com_Printf(S_COLOR_CYAN "Discord::JoinRequest(%s,%s#%s)\n",
+	if ( !cls.discordInit || !discordRespond ) {
+		return;
+	}
+
+	if ( cls.state < CA_LOADING || cls.state > CA_ACTIVE || clc.demoplaying || com_sv_running->integer ) {
+		response = DISCORD_REPLY_NO;
+	}
+
+	Com_DPrintf( S_COLOR_CYAN "Discord::JoinRequest(%s,%s#%s)\n",
 		request->userId,
 		request->username,
 		request->discriminator
 	);
 
-	if (response != -1) {
-		discordRespond(request->userId, response);
-	}
+	discordRespond( request->userId, response );
 }
 
 #ifdef USE_DISCORD_DLOPEN
@@ -357,57 +850,65 @@ static void *GPA(const char *str)
 }
 #endif
 
+static void Discord_Unload(void)
+{
+	if ( discordlib ) {
+		Sys_UnloadLibrary( discordlib );
+		discordlib = NULL;
+	}
+	discordRegister = NULL;
+	discordInitialize = NULL;
+	discordShutdown = NULL;
+	discordRunCallbacks = NULL;
+	discordUpdatePresence = NULL;
+	discordClearPresence = NULL;
+	discordRespond = NULL;
+	cls.discordEnabled = qfalse;
+}
+
 static qboolean Discord_Load(void) {
-	if (discordlib) {
+	if (cls.discordEnabled) {
 		return qtrue;
 	}
 
 #ifdef USE_DISCORD_DLOPEN
 	Com_Printf("Loading \"%s\"...", DEFAULT_DISCORD_LIB);
-	if( (discordlib = Sys_LoadLibrary(DEFAULT_DISCORD_LIB)) == 0 )
-	{
-#ifndef _WIN32
+	if ( ( discordlib = Sys_LoadLibrary( DEFAULT_DISCORD_LIB ) ) == 0 ) {
 		char fn[1024];
+
 		Q_strncpyz( fn, Sys_Pwd(), sizeof( fn ) );
-		strncat( fn, "/", sizeof( fn ) - strlen( fn ) - 1 );
-		strncat( fn, DEFAULT_DISCORD_LIB, sizeof( fn ) - strlen( fn ) - 1 );
-		if((discordlib = Sys_LoadLibrary(fn)) == 0)
-		{
+		Q_strcat( fn, sizeof( fn ), "/" );
+		Q_strcat( fn, sizeof( fn ), DEFAULT_DISCORD_LIB );
+		discordlib = Sys_LoadLibrary( fn );
+		if ( !discordlib ) {
 			return qfalse;
 		}
-#else
-		return qfalse;
-#endif
 	}
 	cls.discordEnabled = qtrue;
 
 	discordRegister = GPA("Discord_Register");
-	discordRegisterSteamGame = GPA("Discord_RegisterSteamGame");
 	discordInitialize = GPA("Discord_Initialize");
 	discordShutdown = GPA("Discord_Shutdown");
 	discordRunCallbacks = GPA("Discord_RunCallbacks");
 	discordUpdatePresence = GPA("Discord_UpdatePresence");
 	discordClearPresence = GPA("Discord_ClearPresence");
 	discordRespond = GPA("Discord_Respond");
-	discordUpdateHandlers = GPA("Discord_UpdateHandlers");
 
-	if(!cls.discordEnabled)
+	if (!cls.discordEnabled)
 	{
-		CL_DiscordShutdown();
+		Discord_Unload();
 		Com_Printf("FAIL One or more symbols not found\n");
 		return qfalse;
 	}
 	Com_Printf("OK\n");
 #else
 	discordRegister = Discord_Register;
-	discordRegisterSteamGame = Discord_RegisterSteamGame;
 	discordInitialize = Discord_Initialize;
 	discordShutdown = Discord_Shutdown;
 	discordRunCallbacks = Discord_RunCallbacks;
 	discordUpdatePresence = Discord_UpdatePresence;
 	discordClearPresence = Discord_ClearPresence;
 	discordRespond = Discord_Respond;
-	discordUpdateHandlers = Discord_UpdateHandlers;
 
 	cls.discordEnabled = qtrue;
 #endif
@@ -415,106 +916,199 @@ static qboolean Discord_Load(void) {
 	return qtrue;
 }
 
-static DiscordRichPresence discordPresence;
-static DiscordEventHandlers handlers;
+static void Discord_PresenceBind( discordPresence_t *p )
+{
+	p->presence.state = p->state;
+	p->presence.details = p->details;
+	p->presence.largeImageKey = p->largeImageKey[0] ? p->largeImageKey : NULL;
+	p->presence.largeImageText = p->largeImageText[0] ? p->largeImageText : NULL;
+	p->presence.smallImageKey = p->smallImageKey[0] ? p->smallImageKey : NULL;
+	p->presence.smallImageText = p->smallImageText[0] ? p->smallImageText : NULL;
+	p->presence.partyId = p->partyId[0] ? p->partyId : NULL;
+	p->presence.joinSecret = p->joinSecret[0] ? p->joinSecret : NULL;
+	p->presence.matchSecret = NULL;
+	p->presence.spectateSecret = NULL;
+}
+
+static qboolean Discord_PresenceEquals( const discordPresence_t *a, const discordPresence_t *b )
+{
+	return !strcmp( a->state, b->state ) &&
+		!strcmp( a->details, b->details ) &&
+		!strcmp( a->largeImageKey, b->largeImageKey ) &&
+		!strcmp( a->largeImageText, b->largeImageText ) &&
+		!strcmp( a->smallImageKey, b->smallImageKey ) &&
+		!strcmp( a->smallImageText, b->smallImageText ) &&
+		!strcmp( a->partyId, b->partyId ) &&
+		!strcmp( a->joinSecret, b->joinSecret ) &&
+		a->presence.startTimestamp == b->presence.startTimestamp &&
+		a->presence.endTimestamp == b->presence.endTimestamp &&
+		a->presence.partySize == b->presence.partySize &&
+		a->presence.partyMax == b->presence.partyMax &&
+		a->presence.instance == b->presence.instance;
+}
+
+static void Discord_BuildPresence( discordPresence_t *p )
+{
+	discordCounts_t counts;
+
+	Com_Memset( p, 0, sizeof( *p ) );
+
+	Discord_CountPlayers( &counts );
+
+	Discord_CopyField( p->largeImageKey, sizeof( p->largeImageKey ), GetMapIcon() );
+	Discord_CopyField( p->largeImageText, sizeof( p->largeImageText ), GetMapName() );
+
+	if ( cls.state == CA_ACTIVE ) {
+		Discord_CopyField( p->smallImageKey, sizeof( p->smallImageKey ), GetGameType( qtrue ) );
+		Discord_CopyField( p->smallImageText, sizeof( p->smallImageText ), GetGameType( qfalse ) );
+	} else {
+		const char *state = GetState();
+
+		if ( state[0] ) {
+			Discord_CopyField( p->smallImageKey, sizeof( p->smallImageKey ), state );
+			Discord_CopyField( p->smallImageText, sizeof( p->smallImageText ), state );
+		} else {
+			Discord_CopyField( p->smallImageKey, sizeof( p->smallImageKey ), GetGameType( qtrue ) );
+			Discord_CopyField( p->smallImageText, sizeof( p->smallImageText ), GetGameType( qfalse ) );
+		}
+	}
+
+	Discord_FormatServerState( p->state, sizeof( p->state ), &counts );
+	Discord_FormatServerDetails( p->details, sizeof( p->details ) );
+
+	if ( !clc.demoplaying && !com_sv_running->integer &&
+		cls.state >= CA_LOADING && cls.state <= CA_ACTIVE && s_state.maxPlayers > 0 ) {
+		Discord_BuildPartyId( p->partyId, sizeof( p->partyId ) );
+		p->presence.partySize = counts.playerCount;
+		p->presence.partyMax = s_state.maxPlayers;
+		if ( p->presence.partySize > p->presence.partyMax ) {
+			p->presence.partySize = p->presence.partyMax;
+		}
+		if ( !Discord_BuildJoinSecret( p->joinSecret, sizeof( p->joinSecret ) ) ) {
+			p->joinSecret[0] = '\0';
+		}
+	}
+
+	Discord_PresenceBind( p );
+}
+
 void CL_DiscordInitialize(void) {
+	if (cls.discordInit) {
+		return;
+	}
+
 	if ( !Discord_Load() ) {
+		cls.discordFailed = qtrue;
 		Com_Printf("WARNING: could not load Discord RPC library\n");
 		return;
 	}
-	memset(&handlers, 0, sizeof(handlers));
-	handlers.ready = Discord_OnReady;
-	handlers.errored = Discord_OnErrored;
-	handlers.disconnected = Discord_OnDisconnected;
-	handlers.joinGame = Discord_JoinGame;
-	handlers.spectateGame = Discord_SpectateGame;
-	handlers.joinRequest = Discord_JoinRequest;
+	cls.discordFailed = qfalse;
 
-	discordInitialize(discord_appid, &handlers, 1, "1873030");
-	discordRegister(discord_appid, NULL);
+	Com_Memset(&s_handlers, 0, sizeof(s_handlers));
+	s_handlers.ready = Discord_OnReady;
+	s_handlers.errored = Discord_OnErrored;
+	s_handlers.disconnected = Discord_OnDisconnected;
+	s_handlers.joinGame = Discord_JoinGame;
+	s_handlers.joinRequest = Discord_JoinRequest;
 
-	discordUpdateHandlers(&handlers);
+	discordInitialize(discord_appid, &s_handlers, 1, "1873030");
+	if (discordRegister) {
+		discordRegister(discord_appid, NULL);
+	}
 
-	cl_discordRichPresenceSharePassword = Cvar_Get("cl_discordRichPresenceSharePassword", "1", CVAR_ARCHIVE_ND);
-	Cvar_SetDescription(cl_discordRichPresenceSharePassword, "If set, sends password to Discord friends who request to join your game");
-
-	Q_strncpyz(cl.discord.hostName, "ETHost", sizeof(cl.discord.hostName));
-	Q_strncpyz(cl.discord.mapName, "nomap", sizeof(cl.discord.mapName));
-	Q_strncpyz(cl.discord.gameDir, FS_GetCurrentGameDir(), sizeof(cl.discord.gameDir));
-	if (!Q_stricmp(cl.discord.gameDir, "etf"))
-		cl.discord.isETF = qtrue;
-	else
-		cl.discord.isETF = qfalse;
+	if (!s_state.hostName[0]) {
+		Q_strncpyz(s_state.hostName, "ETHost", sizeof(s_state.hostName));
+	}
+	if (!s_state.mapName[0]) {
+		Q_strncpyz(s_state.mapName, "nomap", sizeof(s_state.mapName));
+	}
+	CL_DiscordSystemInfoChanged();
 
 	cls.discordInit = qtrue;
+	cls.discordUpdateTime = 0;
+	cls.discordCallbackTime = 0;
 }
 
 void CL_DiscordShutdown(void)
 {
-	if( cls.discordEnabled && discordShutdown ) {
-		discordShutdown();
+	if (cls.discordEnabled) {
+		if (discordClearPresence) {
+			discordClearPresence();
+		}
+		if (discordShutdown) {
+			discordShutdown();
+		}
 	}
 
-	if( discordlib ) {
-		Sys_UnloadLibrary( discordlib );
-		discordlib = NULL;
-	}
-	discordRegister = NULL;
-	discordRegisterSteamGame = NULL;
-	discordInitialize = NULL;
-	discordShutdown = NULL;
-	discordRunCallbacks = NULL;
-	discordUpdatePresence = NULL;
-	discordClearPresence = NULL;
-	discordRespond = NULL;
-	discordUpdateHandlers = NULL;
-
+	Discord_Unload();
+	Com_Memset(&s_presence, 0, sizeof(s_presence));
+	s_havePresence = qfalse;
 	cls.discordUpdateTime = 0;
+	cls.discordCallbackTime = 0;
 	cls.discordInit = qfalse;
 	cls.discordEnabled = qfalse;
 }
 
+void CL_DiscordRunCallbacks(void)
+{
+	if (!cls.discordInit || !discordRunCallbacks) {
+		return;
+	}
+	discordRunCallbacks();
+}
+
 void CL_DiscordUpdatePresence(void)
 {
-	const char* partyID = PartyID();
-	const char* joinID = joinSecret();
+	discordPresence_t next;
 
-	if (!cls.discordInit)
+	if (!cls.discordInit || !discordUpdatePresence) {
 		return;
-
-	if (cl.discord.gametype < 0 || cl.discord.gametype >= numGameTypes)
-		cl.discord.gametype = 0;
-
-	Com_Memset(&discordPresence, 0, sizeof(discordPresence));
-
-	discordPresence.state = BuildServerState();
-	discordPresence.details = BuildServerDetails();
-	discordPresence.largeImageKey = GetMapIcon();
-	discordPresence.largeImageText = GetMapName();
-	/*if (cl_discordRichPresence->integer > 1 || cls.state < CA_ACTIVE || cl.discord.gametype == GT_FFA) {
-		discordPresence.smallImageKey = GetState();
-		discordPresence.smallImageText = GetState();
 	}
-	else {*/
-		discordPresence.smallImageKey = GetGameType(qtrue);
-		discordPresence.smallImageText = GetGameType(qfalse);
-	//}
-	if (!clc.demoplaying && !com_sv_running->integer)
-	{ //send join information blank since it won't do anything in this case
-		discordPresence.partyId = partyID; // Server-IP zum abgleichen discordchat - send join request in discord chat
-		/*if (cl_discordRichPresence->integer > 1) {
-			discordPresence.partySize = cls.state == CA_ACTIVE ? 1 : NULL;
-			discordPresence.partyMax = cls.state == CA_ACTIVE ? ((cl.discord.maxPlayers - cl.discord.playerCount) + discordPresence.partySize) : NULL;
-		}
-		else {*/
-			discordPresence.partySize = cls.state >= CA_LOADING ? cl.discord.playerCount : 0;
-			discordPresence.partyMax = cls.state >= CA_LOADING ? cl.discord.maxPlayers : 0;
-		//}
-		discordPresence.joinSecret = joinID; // Server-IP zum discordJoin ausf�hren - serverip for discordjoin to execute
-	}
-	discordUpdatePresence(&discordPresence);
 
-	discordRunCallbacks();
+	Discord_BuildPresence(&next);
+	if (s_havePresence && Discord_PresenceEquals(&s_presence, &next)) {
+		return;
+	}
+
+	s_presence = next;
+	Discord_PresenceBind(&s_presence);
+	discordUpdatePresence(&s_presence.presence);
+	s_havePresence = qtrue;
+}
+
+void CL_DiscordParseServerInfo(void)
+{
+	const char *serverInfo;
+	int gametype, maxPlayers;
+
+	CL_DiscordSystemInfoChanged();
+
+	serverInfo = cl.gameState.stringData + cl.gameState.stringOffsets[CS_SERVERINFO];
+
+	Discord_CleanString(Info_ValueForKey(serverInfo, "sv_hostname"), s_state.hostName, sizeof(s_state.hostName));
+	Discord_CleanString(Info_ValueForKey(serverInfo, "mapname"), s_state.mapName, sizeof(s_state.mapName));
+	Q_strlwr(s_state.mapName);
+
+	maxPlayers = atoi(Info_ValueForKey(serverInfo, "sv_maxclients"));
+	if (maxPlayers < 0) {
+		maxPlayers = 0;
+	} else if (maxPlayers > MAX_CLIENTS) {
+		maxPlayers = MAX_CLIENTS;
+	}
+	s_state.maxPlayers = maxPlayers;
+
+	gametype = atoi(Info_ValueForKey(serverInfo, "g_gametype"));
+	if (gametype < 0 || gametype >= (int)numGameTypes) {
+		gametype = 0;
+	}
+	s_state.gametype = gametype;
+	s_state.needPassword = atoi(Info_ValueForKey(serverInfo, "g_needpass")) != 0 ? qtrue : qfalse;
+}
+
+void CL_DiscordSystemInfoChanged(void)
+{
+	Q_strncpyz(s_state.gameDir, FS_GetCurrentGameDir(), sizeof(s_state.gameDir));
+	s_state.isETF = (FS_GetGameMod() == GAMEMOD_ETF) ? qtrue : qfalse;
 }
 
 #endif

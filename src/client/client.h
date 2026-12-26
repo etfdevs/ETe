@@ -87,20 +87,6 @@ typedef struct {
 	int lastdoubleTap;
 } doubleTap_t;
 
-#ifdef USE_DISCORD
-typedef struct discordState_s {
-	char hostName[MAX_CVAR_VALUE_STRING];
-	char mapName[MAX_QPATH];
-	char gameDir[MAX_QPATH];
-	qboolean isETF;
-	qboolean needPassword;
-	int gametype, timelimit;
-	int playerCount, maxPlayers, botCount, specCount;
-	int redTeam, blueTeam, yellowTeam, greenTeam;
-	int playerClass, playerTeam;
-} discordState_t;
-#endif
-
 /*
 =============================================================================
 
@@ -188,10 +174,6 @@ typedef struct {
 	qboolean cameraMode;
 
 	byte			baselineUsed[MAX_GENTITIES];
-
-#ifdef USE_DISCORD
-	discordState_t	discord;
-#endif
 } clientActive_t;
 
 extern	clientActive_t		cl;
@@ -400,7 +382,9 @@ typedef struct {
 #ifdef USE_DISCORD
 	qboolean	discordEnabled;
 	qboolean	discordInit;
+	qboolean	discordFailed;
 	int			discordUpdateTime;
+	int			discordCallbackTime;
 #endif
 
 	int			numlocalservers;
@@ -537,6 +521,7 @@ extern	cvar_t	*cl_autoRecordDemo;
 
 #ifdef USE_DISCORD
 extern	cvar_t	*cl_discordRichPresence;
+extern	cvar_t	*cl_discordRichPresenceSharePassword;
 #endif
 
 extern	cvar_t	*com_maxfps;
@@ -690,11 +675,6 @@ const char *Key_KeynumToString( int keynum, qboolean bTranslate );
 extern int cl_connectedToPureServer;
 extern int cl_connectedToCheatServer;
 extern int cl_optimizedPatchServer;
-
-#ifdef USE_DISCORD
-void CL_ParseServerInfo(void);
-void CL_ParsePlayerInfo(void);
-#endif
 
 void CL_ParseServerMessage( msg_t *msg );
 
@@ -883,6 +863,9 @@ void CL_CompleteWavName( const char *args, int argNum );
 void CL_DiscordInitialize(void);
 void CL_DiscordShutdown(void);
 void CL_DiscordUpdatePresence(void);
+void CL_DiscordRunCallbacks(void);
+void CL_DiscordParseServerInfo(void);
+void CL_DiscordSystemInfoChanged(void);
 #endif
 
 // base backend functions

@@ -4009,19 +4009,30 @@ void CL_Frame( int msec, int realMsec ) {
 
 #ifdef USE_DISCORD
 	if (cl_discordRichPresence->integer) {
-		if ( cls.realtime >= 5000 && !cls.discordInit )
+		if ( !cls.discordInit && !cls.discordFailed && cls.realtime >= 5000 )
 		{ //we just turned it on
 			CL_DiscordInitialize();
 		}
-	
-		if ( cls.realtime >= cls.discordUpdateTime && cls.discordInit)
-		{
-			CL_DiscordUpdatePresence();
-			cls.discordUpdateTime = cls.realtime + 500;
+
+		if ( cls.discordInit ) {
+			if ( cls.realtime >= cls.discordCallbackTime )
+			{
+				CL_DiscordRunCallbacks();
+				cls.discordCallbackTime = cls.realtime + 100;
+			}
+
+			if ( cls.realtime >= cls.discordUpdateTime )
+			{
+				CL_DiscordUpdatePresence();
+				cls.discordUpdateTime = cls.realtime + 500;
+			}
 		}
 	}
-	else if (cls.discordInit) { //we just turned it off
-		CL_DiscordShutdown();
+	else {
+		if ( cls.discordInit ) { //we just turned it off
+			CL_DiscordShutdown();
+		}
+		cls.discordFailed = qfalse;
 	}
 #endif
 }
@@ -5141,6 +5152,8 @@ void CL_Init( void ) {
 #ifdef USE_DISCORD
 	cl_discordRichPresence = Cvar_Get("cl_discordRichPresence", "0", CVAR_ARCHIVE );
 	Cvar_SetDescription( cl_discordRichPresence, "Allow/disallow sharing current game information on Discord profile status" );
+	cl_discordRichPresenceSharePassword = Cvar_Get("cl_discordRichPresenceSharePassword", "1", CVAR_ARCHIVE_ND);
+	Cvar_SetDescription( cl_discordRichPresenceSharePassword, "If set, sends password to Discord friends who request to join your game" );
 #endif
 
 	// ETJump
