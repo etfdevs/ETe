@@ -16,7 +16,8 @@
 typedef enum {
 	TRIGGER_BRUSH = 0,
 	CLIP_BRUSH,
-	SLICK_BRUSH
+	SLICK_BRUSH,
+	NUM_VIS_BRUSH_TYPES
 } visBrushType_t;
 
 typedef struct {
@@ -41,6 +42,83 @@ typedef struct visBrushNode_s {
 	struct visBrushNode_s *next;
 } visBrushNode_t;
 
+// Chunked bump allocator used for all visible-brush geometry.
+// Blocks never move, so pointers into the arena stay valid for the whole
+// map session; everything is bulk-freed on shutdown/map change.
+#define VIS_ARENA_INITIAL_BLOCK	(64 * 1024)
+#define VIS_ARENA_MAX_BLOCK		(8 * 1024 * 1024)
+#define VIS_ARENA_ALIGNMENT		8
+
+typedef struct visArenaBlock_s {
+	struct visArenaBlock_s *next;
+	size_t size;
+	size_t used;
+	// payload follows, aligned to VIS_ARENA_ALIGNMENT
+} visArenaBlock_t;
+
+typedef struct {
+	visArenaBlock_t *head;
+	visArenaBlock_t *tail;
+	size_t totalSize;
+	size_t totalUsed;
+} visArena_t;
+
+static visArena_t visArena;
+
+static void *visArena_Alloc(visArena_t *arena, size_t size) {
+	const size_t align = VIS_ARENA_ALIGNMENT;
+	const size_t payload = (size + align - 1) & ~(align - 1);
+	const size_t payloadOffset = (sizeof(visArenaBlock_t) + align - 1) & ~(align - 1);
+	visArenaBlock_t *blk = arena->tail;
+	byte *p;
+
+	if (blk == NULL || blk->size - blk->used < payload) {
+		size_t blkSize = payload;
+
+		if (blk != NULL) {
+			size_t grown = blk->size * 2;
+			if (grown > VIS_ARENA_MAX_BLOCK)
+				grown = VIS_ARENA_MAX_BLOCK;
+			if (blkSize < grown)
+				blkSize = grown;
+		} else if (blkSize < VIS_ARENA_INITIAL_BLOCK) {
+			blkSize = VIS_ARENA_INITIAL_BLOCK;
+		}
+
+		blk = Z_TagMalloc(payloadOffset + blkSize, TAG_GENERAL);
+		if (blk == NULL)
+			return NULL;
+		blk->next = NULL;
+		blk->size = blkSize;
+		blk->used = 0;
+
+		if (arena->tail != NULL)
+			arena->tail->next = blk;
+		else
+			arena->head = blk;
+		arena->tail = blk;
+		arena->totalSize += blkSize;
+	}
+
+	p = (byte *)blk + payloadOffset + blk->used;
+	blk->used += payload;
+	arena->totalUsed += payload;
+	return p;
+}
+
+static void visArena_FreeAll(visArena_t *arena) {
+	visArenaBlock_t *blk = arena->head;
+	while (blk != NULL) {
+		visArenaBlock_t *next = blk->next;
+		Z_Free(blk);
+		blk = next;
+	}
+	arena->head = NULL;
+	arena->tail = NULL;
+	arena->totalSize = 0;
+	arena->totalUsed = 0;
+}
+
 
 static void add_triggers(void);
 static void add_clips(void);
@@ -51,7 +129,6 @@ static qboolean point_in_brush(const vec3_t point, const cbrush_t *brush);
 static int winding_cmp(const void *a, const void *b);
 static void add_vert_to_face(visFace_t *face, int maxVerts, const vec3_t vert, const vec4_t color, const vec2_t tex_coords);
 static float *get_uv_coords(vec2_t uv, const vec3_t vert, const vec3_t normal);
-static void free_vis_brushes(visBrushNode_t *brushes);
 static void setup_frustum(const refdef_t *rd);
 static void setup_pvs(const vec3_t vieworg);
 static void compute_node_pvs(visBrushNode_t *node);
@@ -59,11 +136,16 @@ static qboolean node_in_pvs(const visBrushNode_t *node);
 static qboolean cull_bounds(const vec3_t mins, const vec3_t maxs);
 static qboolean bounds_in_frustum(const vec3_t mins, const vec3_t maxs);
 static void draw(visBrushNode_t *brush, qhandle_t shader);
+static void tc_vis_meminfo_f(void);
 
 
 static visBrushNode_t *trigger_head = NULL;
 static visBrushNode_t *clip_head = NULL;
 static visBrushNode_t *slick_head = NULL;
+
+static size_t visBrushTypeAlloc[NUM_VIS_BRUSH_TYPES];
+static const char * const visBrushTypeNames[NUM_VIS_BRUSH_TYPES] = { "trigger", "clip", "slick" };
+static qboolean tcVisMemInfoRegistered = qfalse;
 
 static qboolean trigger_built = qfalse;
 static qboolean clip_built = qfalse;
@@ -96,9 +178,9 @@ static cplane_t vis_frustum[6];
 static const byte *vis_pvs;
 
 void tc_vis_shutdown(void) {
-	free_vis_brushes(trigger_head);
-	free_vis_brushes(clip_head);
-	free_vis_brushes(slick_head);
+	visArena_FreeAll(&visArena);
+	Com_Memset(visBrushTypeAlloc, 0, sizeof(visBrushTypeAlloc));
+
 	trigger_head = NULL;
 	clip_head = NULL;
 	slick_head = NULL;
@@ -115,6 +197,11 @@ void tc_vis_shutdown(void) {
 
 void tc_vis_init(void) {
 	tc_vis_shutdown();
+
+	if (!tcVisMemInfoRegistered) {
+		Cmd_AddCommand("tcVisMemInfo", tc_vis_meminfo_f);
+		tcVisMemInfoRegistered = qtrue;
+	}
 
 	triggers_draw = Cvar_Get("r_drawTriggers", "0", CVAR_ARCHIVE_ND | CVAR_CHEAT);
 	clips_draw = Cvar_Get("r_drawClips", "0", CVAR_ARCHIVE_ND | CVAR_CHEAT);
@@ -187,6 +274,27 @@ void tc_vis_render(const refdef_t *rd) {
 		}
 		draw(slick_head, slick_shader);
 	}
+}
+
+static void tc_vis_meminfo_f(void) {
+	int i, blocks = 0;
+	size_t totalBrushes = 0;
+	visArenaBlock_t *blk;
+
+	for (blk = visArena.head; blk != NULL; blk = blk->next)
+		blocks++;
+
+	Com_Printf("visible brush geometry:\n");
+	for (i = 0; i < NUM_VIS_BRUSH_TYPES; i++) {
+		Com_Printf("%9zu bytes (%6.2f MB) in %s brushes\n", visBrushTypeAlloc[i], visBrushTypeAlloc[i] / (1024.0 * 1024.0), visBrushTypeNames[i]);
+		totalBrushes += visBrushTypeAlloc[i];
+	}
+	Com_Printf("%9zu bytes (%6.2f MB) total in visible brushes\n", totalBrushes, totalBrushes / (1024.0 * 1024.0));
+	Com_Printf("\n");
+	Com_Printf("%9zu bytes (%6.2f MB) total arena\n", visArena.totalSize, visArena.totalSize / (1024.0 * 1024.0));
+	Com_Printf("%9zu bytes (%6.2f MB) arena used\n", visArena.totalUsed, visArena.totalUsed / (1024.0 * 1024.0));
+	Com_Printf("%9zu bytes (%6.2f MB) arena unused\n", visArena.totalSize - visArena.totalUsed, (visArena.totalSize - visArena.totalUsed) / (1024.0 * 1024.0));
+	Com_Printf("%i arena blocks\n", blocks);
 }
 
 // ripped from breadsticks
@@ -309,7 +417,7 @@ static void gen_visible_brush(int brushnum, const vec3_t origin, visBrushType_t 
 	const cbrush_t *brush = &cm.brushes[brushnum];
 	visBrushNode_t *node;
 	visBrushNode_t **head = NULL;
-	size_t facesSize, vertsSize;
+	size_t facesSize, vertsSize, allocSize;
 	polyVert_t *vertPool;
 	int validFaces = 0;
 
@@ -324,7 +432,11 @@ static void gen_visible_brush(int brushnum, const vec3_t origin, visBrushType_t 
 
 	facesSize = (size_t)brush->numsides * sizeof(visFace_t);
 	vertsSize = (size_t)brush->numsides * sideCap * sizeof(polyVert_t);
-	node = Z_Malloc(sizeof(*node) + facesSize + vertsSize);
+	allocSize = sizeof(*node) + facesSize + vertsSize;
+	node = visArena_Alloc(&visArena, allocSize);
+	if (!node)
+		return;
+	visBrushTypeAlloc[type] += allocSize;
 	node->numFaces = brush->numsides;
 	node->faces = (visFace_t *)(node + 1);
 	vertPool = (polyVert_t *)((byte *)node->faces + facesSize);
@@ -397,10 +509,8 @@ static void gen_visible_brush(int brushnum, const vec3_t origin, visBrushType_t 
 		}
 	}
 
-	if (!validFaces) {
-		Z_Free(node);
+	if (!validFaces)
 		return;
-	}
 
 	compute_node_pvs(node);
 
@@ -531,14 +641,6 @@ static float *get_uv_coords(vec2_t uv, const vec3_t vert, const vec3_t normal) {
 	}
 
 	return uv;
-}
-
-static void free_vis_brushes(visBrushNode_t *brushes) {
-	while (brushes != NULL) {
-		visBrushNode_t *next = brushes->next;
-		Z_Free(brushes);
-		brushes = next;
-	}
 }
 
 /*
