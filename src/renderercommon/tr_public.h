@@ -205,6 +205,8 @@ typedef struct {
 
 	const cplane_t *(*GetFrustum)( void );
 
+	// Returns true while the main world scene of the current frame is being
+	// assembled, before RE_RenderScene has been called for that scene.
 	qboolean (*IsMainScene)( void );
 
 	void* (*GetImageBuffer)(int size, bufferMemType_t bufferType);

@@ -7,13 +7,17 @@
 
 #include "client.h"
 #include "../qcommon/cm_local.h"
-#include "../qcommon/cm_patch.h"
 
 // if you dare to exceed this...
 #define MAX_FACE_VERTS 64
 #define MIN_WALK_NORMAL 0.7f
+#define MAX_VIS_BRUSH_CLUSTERS 4
 
-typedef enum {TRIGGER_BRUSH = 0, CLIP_BRUSH, SLICK_BRUSH/*, LANDMINE_BRUSH*/} visBrushType_t;
+typedef enum {
+	TRIGGER_BRUSH = 0,
+	CLIP_BRUSH,
+	SLICK_BRUSH
+} visBrushType_t;
 
 typedef struct {
 	int numVerts;
@@ -26,9 +30,14 @@ typedef struct visBrushNode_s {
 	int numFaces;
 	visFace_t *faces;
 
-	// This is a linked list.
-	// Why? I dont know.
-	// Let me know if you do.
+	vec3_t mins;
+	vec3_t maxs;
+
+	int numClusters;
+	int clusters[MAX_VIS_BRUSH_CLUSTERS];
+	qboolean pvsAlways;
+
+	// Drawn in insertion order; the order has no effect on the result.
 	struct visBrushNode_s *next;
 } visBrushNode_t;
 
@@ -36,21 +45,29 @@ typedef struct visBrushNode_s {
 static void add_triggers(void);
 static void add_clips(void);
 static void add_slicks(void);
-//static void add_landmines(void);
 static void gen_visible_brush(int brushnum, const vec3_t origin, visBrushType_t type, const vec4_t color);
 static qboolean intersect_planes(const cplane_t *p1, const cplane_t *p2, const cplane_t *p3, vec3_t p);
 static qboolean point_in_brush(const vec3_t point, const cbrush_t *brush);
 static int winding_cmp(const void *a, const void *b);
-static void add_vert_to_face(visFace_t *face, const vec3_t vert, const vec4_t color, const vec2_t tex_coords);
+static void add_vert_to_face(visFace_t *face, int maxVerts, const vec3_t vert, const vec4_t color, const vec2_t tex_coords);
 static float *get_uv_coords(vec2_t uv, const vec3_t vert, const vec3_t normal);
 static void free_vis_brushes(visBrushNode_t *brushes);
+static void setup_frustum(const refdef_t *rd);
+static void setup_pvs(const vec3_t vieworg);
+static void compute_node_pvs(visBrushNode_t *node);
+static qboolean node_in_pvs(const visBrushNode_t *node);
+static qboolean cull_bounds(const vec3_t mins, const vec3_t maxs);
+static qboolean bounds_in_frustum(const vec3_t mins, const vec3_t maxs);
 static void draw(visBrushNode_t *brush, qhandle_t shader);
 
 
 static visBrushNode_t *trigger_head = NULL;
 static visBrushNode_t *clip_head = NULL;
 static visBrushNode_t *slick_head = NULL;
-//static visBrushNode_t *landmine_head = NULL;
+
+static qboolean trigger_built = qfalse;
+static qboolean clip_built = qfalse;
+static qboolean slick_built = qfalse;
 
 /* needed for winding_cmp */
 static vec3_t w_center, w_normal, w_ref_vec;
@@ -59,17 +76,14 @@ static float w_ref_vec_len;
 static cvar_t *triggers_draw;
 static cvar_t *clips_draw;
 static cvar_t *slicks_draw;
-//static cvar_t *landmines_draw;
 
 static cvar_t *trigger_shader_setting;
 static cvar_t *clip_shader_setting;
 static cvar_t *slick_shader_setting;
-//static cvar_t *landmine_shader_setting;
 
 static qhandle_t trigger_shader;
 static qhandle_t clip_shader;
 static qhandle_t slick_shader;
-//static qhandle_t landmine_shader;
 
 static const vec4_t trigger_color = { 0, 128, 0, 255 };
 static const vec4_t clip_color = { 128, 0, 0, 255 };
@@ -77,64 +91,102 @@ static const vec4_t clipweap_color       = { 96, 0, 96, 255 };
 static const vec4_t clipweap_metal_color = { 37, 58, 61, 255 };
 static const vec4_t clipweap_wood_color  = { 33, 33, 0, 255 };
 static const vec4_t slick_color = { 0, 64, 128, 255 };
-//static const vec4_t landmine_color = { 255, 140, 0, 255 };
 
-static const cplane_t *frustum;
+static cplane_t vis_frustum[6];
+static const byte *vis_pvs;
 
-void tc_vis_init(void) {
+void tc_vis_shutdown(void) {
 	free_vis_brushes(trigger_head);
 	free_vis_brushes(clip_head);
 	free_vis_brushes(slick_head);
-	//free_vis_brushes(landmine_head);
 	trigger_head = NULL;
 	clip_head = NULL;
 	slick_head = NULL;
-	//landmine_head = NULL;
+
+	trigger_built = qfalse;
+	clip_built = qfalse;
+	slick_built = qfalse;
+
+	trigger_shader = 0;
+	clip_shader = 0;
+	slick_shader = 0;
+	vis_pvs = NULL;
+}
+
+void tc_vis_init(void) {
+	tc_vis_shutdown();
 
 	triggers_draw = Cvar_Get("r_drawTriggers", "0", CVAR_ARCHIVE_ND | CVAR_CHEAT);
 	clips_draw = Cvar_Get("r_drawClips", "0", CVAR_ARCHIVE_ND | CVAR_CHEAT);
 	slicks_draw = Cvar_Get("r_drawSlicks", "0", CVAR_ARCHIVE_ND | CVAR_CHEAT);
-	//landmines_draw = Cvar_Get("r_drawLandmines", "0", CVAR_ARCHIVE_ND | CVAR_CHEAT);
 
 	trigger_shader_setting = Cvar_Get("r_drawTriggersShader", "<tcRender>", CVAR_ARCHIVE_ND | CVAR_LATCH);
 	clip_shader_setting = Cvar_Get("r_drawClipsShader", "<tcRender>", CVAR_ARCHIVE_ND | CVAR_LATCH);
 	slick_shader_setting = Cvar_Get("r_drawSlicksShader", "<tcRender>", CVAR_ARCHIVE_ND | CVAR_LATCH);
-	//landmine_shader_setting = Cvar_Get("r_drawLandminesShader", "<tcRender>", CVAR_ARCHIVE_ND | CVAR_LATCH);
 
 	trigger_shader = re.RegisterShader(trigger_shader_setting->string);
 	clip_shader = re.RegisterShader(clip_shader_setting->string);
 	slick_shader = re.RegisterShader(slick_shader_setting->string);
-	//landmine_shader = re.RegisterShader(landmine_shader_setting->string);
 
-	//if ( !cl_connectedToCheatServer || cls.state < CA_CONNECTED ) {
-	//	return;
-	//}
-
-	add_triggers();
-	add_clips();
-	add_slicks();
-	//add_landmines();
+	// Most players never enable these debug overlays. Build them lazily on
+	// first use instead of doing brush intersection work on every map load.
+	if (triggers_draw->integer) {
+		add_triggers();
+		trigger_built = qtrue;
+	}
+	if (clips_draw->integer) {
+		add_clips();
+		clip_built = qtrue;
+	}
+	if (slicks_draw->integer) {
+		add_slicks();
+		slick_built = qtrue;
+	}
 }
 
-void tc_vis_render(void) {
+void tc_vis_render(const refdef_t *rd) {
 	if ( cls.glconfig.vidWidth == 0 || (Key_GetCatcher() & KEYCATCH_UI) )
 		return;
 
-	if ( !cls.rendererStarted || !re.RegisterShader || !re.GetFrustum || !re.AddPolyToScene )
+	if ( !cls.rendererStarted || !re.RegisterShader || !re.AddPolyToScene || !re.IsMainScene )
 		return;
 
+	if ( (rd->x != 0 || rd->y != 0) ||
+		(rd->rdflags & RDF_NOWORLDMODEL) ||
+		(rd->rdflags & RDF_SKYBOXPORTAL) ||
+		(rd->rdflags & RDF_DRAWINGSKY) )
+		return;
+
+	if ( !re.IsMainScene() )
+		return;
+
+	if ( !triggers_draw->integer && !clips_draw->integer && !slicks_draw->integer )
+		return;
+
+	setup_frustum(rd);
+	setup_pvs(rd->vieworg);
+
 	if (triggers_draw->integer) {
+		if (!trigger_built) {
+			add_triggers();
+			trigger_built = qtrue;
+		}
 		draw(trigger_head, trigger_shader);
 	}
 	if (clips_draw->integer) {
+		if (!clip_built) {
+			add_clips();
+			clip_built = qtrue;
+		}
 		draw(clip_head, clip_shader);
 	}
 	if (slicks_draw->integer) {
+		if (!slick_built) {
+			add_slicks();
+			slick_built = qtrue;
+		}
 		draw(slick_head, slick_shader);
 	}
-	/*if (landmines_draw->integer) {
-		draw(landmine_head, landmine_shader);
-	}*/
 }
 
 // ripped from breadsticks
@@ -153,7 +205,8 @@ static void add_triggers(void) {
 		if (token[0] != '{')
 			Com_Error(ERR_DROP, "map is borked\n");
 
-		for (;;) {
+		for (;;)
+		{
 			token = COM_Parse(&entities);
 
 			if (token[0] == '}')
@@ -176,7 +229,7 @@ static void add_triggers(void) {
 			}
 		}
 
-		if (is_trigger && model > 0) {
+		if (is_trigger && model > 0 && model < cm.numSubModels) {
 			const cLeaf_t *leaf = &cm.cmodels[model].leaf;
 			int i;
 			for (i = 0; i < leaf->numLeafBrushes; i++) {
@@ -190,12 +243,14 @@ static void add_clips(void) {
 	int i, s;
 	for (i = 0; i < cm.numBrushes; i++) {
 		const cbrush_t *brush = &cm.brushes[i];
-        // need to exclude ladders here explicitly since common/ladder is also CONTENTS_PLAYERCLIP
+		if (!brush->numsides)
+			continue;
+		// need to exclude ladders here explicitly since common/ladder is also CONTENTS_PLAYERCLIP
 		if ((brush->contents & CONTENTS_PLAYERCLIP) && !(brush->sides->surfaceFlags & SURF_LADDER)) {
 			gen_visible_brush(i, vec3_origin, CLIP_BRUSH, clip_color);
 		}
 		// this should match weaponclips, although it might also match other shaders.
-                // weaponclips don't have a specific content/surfaceparm, so in reality this is just a hack
+		// weaponclips don't have a specific content/surfaceparm, so in reality this is just a hack
 		// to match parameters used in weaponclip shaders
 		for (s = 0; s < brush->numsides; s++)
 		{
@@ -239,7 +294,7 @@ static void add_slicks(void) {
 			continue;
 		}
 		for (s = 0; s < brush->numsides; s++) {
-			const cbrushside_t* side = &brush->sides[s];
+			const cbrushside_t *side = &brush->sides[s];
 			if ((side->surfaceFlags & SURF_SLICK) ||
 			    (!(side->surfaceFlags & SURF_NODRAW) && !(side->surfaceFlags & SURF_SKY) && angleSlick(side->plane))) {
 				gen_visible_brush(i, vec3_origin, SLICK_BRUSH, slick_color);
@@ -249,46 +304,45 @@ static void add_slicks(void) {
 	}
 }
 
-/*static void add_landmines(void) {
-	int i, s;
-	for (i = 0; i < cm.numBrushes; i++) {
-		cbrush_t *brush = &cm.brushes[i];
-		for (s = 0; s < brush->numsides; s++) {
-			cbrushside_t* side = &brush->sides[s];
-			if (side->surfaceFlags & SURF_LANDMINE) {
-				gen_visible_brush(i, vec3_origin, LANDMINE_BRUSH, landmine_color);
-				break;
-			}
-		}
-	}
-}*/
-
 static void gen_visible_brush(int brushnum, const vec3_t origin, visBrushType_t type, const vec4_t color) {
-	int i;
-	cbrush_t *brush = &cm.brushes[brushnum];
+	int i, sideCap;
+	const cbrush_t *brush = &cm.brushes[brushnum];
 	visBrushNode_t *node;
 	visBrushNode_t **head = NULL;
+	size_t facesSize, vertsSize;
+	polyVert_t *vertPool;
+	int validFaces = 0;
+
 	if ( !brush->numsides )
 		return;
 
-	node = malloc(sizeof(visBrushNode_t));
+	sideCap = brush->numsides;
+	if (sideCap > MAX_FACE_VERTS)
+		sideCap = MAX_FACE_VERTS;
+	if (sideCap < 3)
+		sideCap = 3;
+
+	facesSize = (size_t)brush->numsides * sizeof(visFace_t);
+	vertsSize = (size_t)brush->numsides * sideCap * sizeof(polyVert_t);
+	node = Z_Malloc(sizeof(*node) + facesSize + vertsSize);
 	node->numFaces = brush->numsides;
-	node->faces = malloc(node->numFaces * sizeof(visFace_t));
+	node->faces = (visFace_t *)(node + 1);
+	vertPool = (polyVert_t *)((byte *)node->faces + facesSize);
 	for (i = 0; i < node->numFaces; i++) {
 		node->faces[i].numVerts = 0;
-		node->faces[i].verts = malloc(MAX_FACE_VERTS * sizeof(polyVert_t));
+		node->faces[i].verts = vertPool + (size_t)i * sideCap;
 	}
 
 	for (i = 0; i < brush->numsides; i++) {
-		cplane_t *p1 = brush->sides[i].plane;
+		const cplane_t *p1 = brush->sides[i].plane;
 		int j;
-		for (j = i+1; j < brush->numsides; j++) {
-			cplane_t *p2 = brush->sides[j].plane;
+		for (j = i + 1; j < brush->numsides; j++) {
+			const cplane_t *p2 = brush->sides[j].plane;
 			int k;
-			for (k = j+1; k < brush->numsides; k++) {
+			for (k = j + 1; k < brush->numsides; k++) {
 				vec3_t p, v1, v2, v3;
 				vec2_t uv;
-				cplane_t *p3 = brush->sides[k].plane;
+				const cplane_t *p3 = brush->sides[k].plane;
 				if (!intersect_planes(p1, p2, p3, p))
 					continue;
 
@@ -308,20 +362,21 @@ static void gen_visible_brush(int brushnum, const vec3_t origin, visBrushType_t 
 				VectorAdd(p, v3, v3);
 
 				if (type != SLICK_BRUSH || (brush->sides->surfaceFlags & SURF_SLICK) || angleSlick(p1))
-					add_vert_to_face(&node->faces[i], v1, color, get_uv_coords(uv, p, p1->normal));
+					add_vert_to_face(&node->faces[i], sideCap, v1, color, get_uv_coords(uv, p, p1->normal));
 				if (type != SLICK_BRUSH || (brush->sides->surfaceFlags & SURF_SLICK) || angleSlick(p2))
-					add_vert_to_face(&node->faces[j], v2, color, get_uv_coords(uv, p, p2->normal));
+					add_vert_to_face(&node->faces[j], sideCap, v2, color, get_uv_coords(uv, p, p2->normal));
 				if (type != SLICK_BRUSH || (brush->sides->surfaceFlags & SURF_SLICK) || angleSlick(p3))
-					add_vert_to_face(&node->faces[k], v3, color, get_uv_coords(uv, p, p3->normal));
+					add_vert_to_face(&node->faces[k], sideCap, v3, color, get_uv_coords(uv, p, p3->normal));
 			}
 		}
 	}
 
 	// winding
-	for (i = 0; i < brush->numsides; i++) {
+	ClearBounds(node->mins, node->maxs);
+	for (i = 0; i < node->numFaces; i++) {
 		int j;
 		visFace_t *face = &node->faces[i];
-		if ( !face->numVerts )
+		if (!face->numVerts)
 			continue;
 		VectorCopy(brush->sides[i].plane->normal, w_normal);
 		VectorClear(w_center);
@@ -335,7 +390,19 @@ static void gen_visible_brush(int brushnum, const vec3_t origin, visBrushType_t 
 		w_ref_vec_len = VectorLength(w_ref_vec);
 		if (face->numVerts >= 2)
 			qsort(face->verts, face->numVerts, sizeof(face->verts[0]), winding_cmp);
+		if (face->numVerts >= 3) {
+			validFaces++;
+			AddPointToBounds(face->mins, node->mins, node->maxs);
+			AddPointToBounds(face->maxs, node->mins, node->maxs);
+		}
 	}
+
+	if (!validFaces) {
+		Z_Free(node);
+		return;
+	}
+
+	compute_node_pvs(node);
 
 	switch (type)
 	{
@@ -348,9 +415,6 @@ static void gen_visible_brush(int brushnum, const vec3_t origin, visBrushType_t 
 	case SLICK_BRUSH:
 		head = &slick_head;
 		break;
-	/*case LANDMINE_BRUSH:
-		head = &landmine_head;
-		break;*/
 	};
 	assert(head);
 	node->next = *head;
@@ -427,9 +491,19 @@ static int winding_cmp(const void *a, const void *b) {
 	return 0;
 }
 
-static void add_vert_to_face(visFace_t *face, const vec3_t vert, const vec4_t color, const vec2_t tex_coords) {
-	if (face->numVerts >= MAX_FACE_VERTS)
+static void add_vert_to_face(visFace_t *face, int maxVerts, const vec3_t vert, const vec4_t color, const vec2_t tex_coords) {
+	int i;
+	if (face->numVerts >= maxVerts)
 		return;
+
+	// Plane triples can produce the same corner more than once when a brush
+	// has bevel/duplicate planes. Keep the generated faces free of duplicates.
+	for (i = 0; i < face->numVerts; i++) {
+		if (fabsf(face->verts[i].xyz[0] - vert[0]) < 1e-3f &&
+			fabsf(face->verts[i].xyz[1] - vert[1]) < 1e-3f &&
+			fabsf(face->verts[i].xyz[2] - vert[2]) < 1e-3f)
+			return;
+	}
 
 	VectorCopy(vert, face->verts[face->numVerts].xyz);
 	face->verts[face->numVerts].modulate.rgba[0] = color[0];
@@ -462,34 +536,173 @@ static float *get_uv_coords(vec2_t uv, const vec3_t vert, const vec3_t normal) {
 static void free_vis_brushes(visBrushNode_t *brushes) {
 	while (brushes != NULL) {
 		visBrushNode_t *next = brushes->next;
-		int i;
-		for (i = 0; i < brushes->numFaces; i++)
-			free(brushes->faces[i].verts);
-		free(brushes->faces);
-		free(brushes);
+		Z_Free(brushes);
 		brushes = next;
 	}
 }
 
-static qboolean CullFace(const visFace_t *face) {
-	int i;
-	if (!face->numVerts) return qtrue;
+/*
+================
+setup_frustum
 
-	for (i = 0; i < 6; ++i) {
-		const int s = BoxOnPlaneSide(face->mins, face->maxs, frustum + i);
-		if (s == 2) return qtrue;
+Builds a conservative culling frustum from the refdef passed to
+trap_R_RenderScene. tc_vis_render runs before RE_RenderScene, so the
+renderer's tr.viewParms.frustum still belongs to the previous scene
+(possibly a HUD/grenade scene).
+================
+*/
+static void setup_frustum(const refdef_t *rd) {
+	int i;
+	float fovX = rd->fov_x;
+	float fovY = rd->fov_y;
+	float halfX, halfY, sinX, cosX, sinY, cosY;
+
+	if (fovX < 1.0f)
+		fovX = 1.0f;
+	else if (fovX > 179.0f)
+		fovX = 179.0f;
+	if (fovY < 1.0f)
+		fovY = 1.0f;
+	else if (fovY > 179.0f)
+		fovY = 179.0f;
+
+	halfX = fovX * (M_PI / 360.0f);
+	halfY = fovY * (M_PI / 360.0f);
+	sinX = sinf(halfX);
+	cosX = cosf(halfX);
+	sinY = sinf(halfY);
+	cosY = cosf(halfY);
+
+	VectorScale(rd->viewaxis[0], sinX, vis_frustum[0].normal);
+	VectorMA(vis_frustum[0].normal, cosX, rd->viewaxis[1], vis_frustum[0].normal);
+	VectorScale(rd->viewaxis[0], sinX, vis_frustum[1].normal);
+	VectorMA(vis_frustum[1].normal, -cosX, rd->viewaxis[1], vis_frustum[1].normal);
+
+	VectorScale(rd->viewaxis[0], sinY, vis_frustum[2].normal);
+	VectorMA(vis_frustum[2].normal, cosY, rd->viewaxis[2], vis_frustum[2].normal);
+	VectorScale(rd->viewaxis[0], sinY, vis_frustum[3].normal);
+	VectorMA(vis_frustum[3].normal, -cosY, rd->viewaxis[2], vis_frustum[3].normal);
+
+	for (i = 0; i < 4; i++) {
+		vis_frustum[i].type = PLANE_NON_AXIAL;
+		vis_frustum[i].dist = DotProduct(rd->vieworg, vis_frustum[i].normal);
+	}
+
+	// Keep the far plane loose; the renderer computes its own dynamic far clip.
+	VectorScale(rd->viewaxis[0], -1.0f, vis_frustum[4].normal);
+	vis_frustum[4].type = PLANE_NON_AXIAL;
+	vis_frustum[4].dist = DotProduct(rd->vieworg, vis_frustum[4].normal) - MAX_WORLD_COORD;
+
+	VectorCopy(rd->viewaxis[0], vis_frustum[5].normal);
+	vis_frustum[5].type = PLANE_NON_AXIAL;
+	vis_frustum[5].dist = DotProduct(rd->vieworg, vis_frustum[5].normal) + 1.0f;
+
+	for (i = 0; i < 6; i++) {
+		SetPlaneSignbits(&vis_frustum[i]);
+	}
+}
+
+static void setup_pvs(const vec3_t vieworg) {
+	int leafnum = CM_PointLeafnum(vieworg);
+	if (leafnum >= 0 && leafnum < cm.numLeafs) {
+		vis_pvs = CM_ClusterPVS(CM_LeafCluster(leafnum));
+	} else {
+		vis_pvs = cm.novis;
+	}
+	if (!vis_pvs)
+		vis_pvs = cm.novis;
+}
+
+static void compute_node_pvs(visBrushNode_t *node) {
+	int leafs[16];
+	int lastLeaf = 0;
+	int count, i, j;
+
+	node->numClusters = 0;
+	node->pvsAlways = qfalse;
+
+	count = CM_BoxLeafnums(node->mins, node->maxs, leafs, ARRAY_LEN(leafs), &lastLeaf);
+	if (count <= 0 || count >= ARRAY_LEN(leafs)) {
+		node->pvsAlways = qtrue;
+		return;
+	}
+
+	for (i = 0; i < count; i++) {
+		int cluster = CM_LeafCluster(leafs[i]);
+		if (cluster < 0)
+			continue;
+		if (cluster >= cm.numClusters) {
+			node->pvsAlways = qtrue;
+			return;
+		}
+		for (j = 0; j < node->numClusters; j++) {
+			if (node->clusters[j] == cluster)
+				break;
+		}
+		if (j < node->numClusters)
+			continue;
+		if (node->numClusters >= MAX_VIS_BRUSH_CLUSTERS) {
+			node->pvsAlways = qtrue;
+			return;
+		}
+		node->clusters[node->numClusters++] = cluster;
+	}
+
+	if (node->numClusters == 0)
+		node->pvsAlways = qtrue;
+}
+
+static qboolean node_in_pvs(const visBrushNode_t *node) {
+	int i;
+	if (node->pvsAlways || !vis_pvs)
+		return qtrue;
+
+	for (i = 0; i < node->numClusters; i++) {
+		const int cluster = node->clusters[i];
+		if (vis_pvs[cluster >> 3] & (1 << (cluster & 7)))
+			return qtrue;
 	}
 	return qfalse;
 }
 
+static qboolean cull_bounds(const vec3_t mins, const vec3_t maxs) {
+	int i;
+	for (i = 0; i < 6; i++) {
+		if (BoxOnPlaneSide(mins, maxs, &vis_frustum[i]) == 2)
+			return qtrue;
+	}
+	return qfalse;
+}
+
+static qboolean bounds_in_frustum(const vec3_t mins, const vec3_t maxs) {
+	int i;
+	for (i = 0; i < 6; i++) {
+		if (BoxOnPlaneSide(mins, maxs, &vis_frustum[i]) != 1)
+			return qfalse;
+	}
+	return qtrue;
+}
+
 static void draw(visBrushNode_t *brush, qhandle_t shader) {
-	frustum = re.GetFrustum();
 	while (brush) {
+		visBrushNode_t *node = brush;
+		qboolean allInside;
 		int i;
-		for (i = 0; i < brush->numFaces; ++i) {
-			if (CullFace(brush->faces + i)) continue;
-			re.AddPolyToScene(shader, brush->faces[i].numVerts, brush->faces[i].verts);
-		}
 		brush = brush->next;
+
+		if (!node_in_pvs(node))
+			continue;
+		if (cull_bounds(node->mins, node->maxs))
+			continue;
+
+		allInside = bounds_in_frustum(node->mins, node->maxs);
+		for (i = 0; i < node->numFaces; ++i) {
+			const visFace_t *face = &node->faces[i];
+			if (face->numVerts < 3)
+				continue;
+			if (!allInside && cull_bounds(face->mins, face->maxs))
+				continue;
+			re.AddPolyToScene(shader, face->numVerts, face->verts);
+		}
 	}
 }

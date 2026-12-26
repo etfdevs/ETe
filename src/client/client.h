@@ -861,7 +861,8 @@ aviRecordingState_t CL_VideoRecording( void );
 // cl_tc_vis.c
 //
 void tc_vis_init(void);
-void tc_vis_render(void);
+void tc_vis_shutdown(void);
+void tc_vis_render( const refdef_t *rd );
 
 //
 // cl_jpeg.c

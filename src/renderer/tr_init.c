@@ -1548,7 +1548,11 @@ static const cplane_t *RE_GetFrustum( void )
 
 static qboolean RE_IsMainScene(void)
 {
-	return (tr.viewCount <= 1) ? qtrue : qfalse;
+	// Called by tc_vis_render before RE_RenderScene. frameSceneNum is zeroed
+	// in RE_BeginFrame and incremented by each RE_RenderScene, so it is zero
+	// while the main world scene of the frame is being assembled. Extra 3D
+	// scenes (HUD models, grenade timers, etc.) come after the main scene.
+	return (tr.frameSceneNum == 0) ? qtrue : qfalse;
 }
 
 

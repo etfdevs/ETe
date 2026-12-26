@@ -732,6 +732,7 @@ void CL_ShutdownCGame( void ) {
 	Key_SetCatcher( Key_GetCatcher( ) & ~KEYCATCH_CGAME );
 	cls.cgameStarted = qfalse;
 	Cmd_UnregisterArray( cl_cmds );
+	tc_vis_shutdown();
 	if ( !cgvm ) {
 		VM_ClearSlot( VM_CGAME );
 		FS_VM_CloseFiles( H_CGAME );
@@ -1097,7 +1098,7 @@ static intptr_t CL_CgameSystemCalls( intptr_t *args ) {
 	case CG_R_RENDERSCENE:
 		{
 			const refdef_t *scene_ref = VMA(1);
-			tc_vis_render();
+			tc_vis_render( scene_ref );
 			re.RenderScene( scene_ref );
 		}
 		return 0;
