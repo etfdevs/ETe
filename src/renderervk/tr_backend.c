@@ -1690,6 +1690,27 @@ RB_DrawBuffer
 */
 static const void *RB_DrawBuffer( const void *data ) {
 	const drawBufferCommand_t	*cmd;
+
+	cmd = (const drawBufferCommand_t *)data;
+
+#ifdef USE_VULKAN
+	vk_begin_frame();
+
+	// Make sure the first stage batch of this frame uploads and binds the
+	// uniform descriptor set (with runtime glFog disabled).  Command buffers
+	// start with no descriptor bindings, so frames that never trigger a
+	// uniform update (2D-only loading/menu frames, simple 3D frames) would
+	// otherwise draw with an unbound set 0 and read garbage fog parameters.
+	VK_ResetGLFogState();
+
+	tess.depthRange = DEPTH_RANGE_NORMAL;
+
+	// force depth range and viewport/scissor updates
+	vk.cmd->depth_range = DEPTH_RANGE_COUNT;
+
+	// The debug/fastsky color clear is part of the main render pass clear
+	// value (see vk_get_main_clear_color), before any views are recorded.
+#else
 	// whether the frame being drawn contains a view scene. The frontend has
 	// already built this frame's commands, so the view state is known here
 	// (tr.frameSceneNum), and the clears can key off the frame they actually
@@ -1698,37 +1719,11 @@ static const void *RB_DrawBuffer( const void *data ) {
 	// still be cleared
 	const qboolean frameHasView = ( tr.frameSceneNum != 0 );
 
-	cmd = (const drawBufferCommand_t *)data;
-
-#ifdef USE_VULKAN
-	vk_begin_frame();
-
-	tess.depthRange = DEPTH_RANGE_NORMAL;
-
-	// force depth range and viewport/scissor updates
-	vk.cmd->depth_range = DEPTH_RANGE_COUNT;
-
-	if ( r_clear->integer && vk.clearAttachment && frameHasView ) {
-		const vec4_t color = {1, 0, 0.5, 1};
-		backEnd.projection2D = qtrue; // to ensure we have viewport that occupies entire window
-		vk_clear_color( color );
-		backEnd.projection2D = qfalse;
-	}
-
-	// match the OpenGL back end: the fastsky fullscreen clear runs after the
-	// r_clear debug clear, so it wins
-	if ( r_fastsky->integer && vk.clearAttachment && frameHasView ) {
-		const vec4_t color = {0, 0, 0, 1};
-		backEnd.projection2D = qtrue;
-		vk_clear_color( color );
-		backEnd.projection2D = qfalse;
-	}
-#else
 	qglDrawBuffer( cmd->buffer );
 
 	// clear screen for debugging
-	if ( r_clear->integer && frameHasView ) {
-		qglClearColor( 1, 0, 0.5, 1 );
+	if ( tr.clearDebugEnabled && frameHasView ) {
+		qglClearColor( tr.clearColorDebug[0], tr.clearColorDebug[1], tr.clearColorDebug[2], tr.clearColorDebug[3] );
 		qglClear( GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT );
 	}
 #endif

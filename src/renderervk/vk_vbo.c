@@ -876,6 +876,12 @@ void VBO_RenderIBOItems( void )
 			vk_draw_indexed( vbo->ibo_items[ i ].length, vbo->ibo_items[ i ].offset );
 		}
 	}
+}
+
+
+void VBO_RenderSoftItems( void )
+{
+	const vbo_t *vbo = &world_vbo;
 
 	// from host-visible memory
 	if ( vbo->soft_buffer_indexes )

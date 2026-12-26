@@ -1,5 +1,9 @@
 #version 450
 
+layout(push_constant) uniform Transform {
+	layout(offset = 64) vec4 debug_color;
+};
+
 layout(location = 0) out vec4 out_color;
 
 layout (constant_id = 4) const int color_mode = 0;
@@ -14,6 +18,9 @@ void main()
 	else
 	if ( color_mode == 3 )
 		out_color = vec4( 1.0, 0.33, 0.2, 1.0 ); // red
+	else
+	if ( color_mode == 4 )
+		out_color = debug_color; // custom debug color
 	else
 		out_color = vec4( 0.0, 0.0, 0.0, 1.0 ); // black
 }

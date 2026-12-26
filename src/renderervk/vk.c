@@ -3057,10 +3057,14 @@ static void vk_create_shader_modules( void )
 	vk.modules.frag.light[0][1] = SHADER_MODULE( frag_light_fog );
 	vk.modules.frag.light[1][0] = SHADER_MODULE( frag_light_line );
 	vk.modules.frag.light[1][1] = SHADER_MODULE( frag_light_line_fog );
+	vk.modules.frag.light_dir[0] = SHADER_MODULE( frag_light_dir );
+	vk.modules.frag.light_dir[1] = SHADER_MODULE( frag_light_dir_fog );
 	SET_OBJECT_NAME( vk.modules.frag.light[0][0], "light fragment module", VK_DEBUG_REPORT_OBJECT_TYPE_SHADER_MODULE_EXT );
 	SET_OBJECT_NAME( vk.modules.frag.light[0][1], "light fog fragment module", VK_DEBUG_REPORT_OBJECT_TYPE_SHADER_MODULE_EXT );
 	SET_OBJECT_NAME( vk.modules.frag.light[1][0], "linear light fragment module", VK_DEBUG_REPORT_OBJECT_TYPE_SHADER_MODULE_EXT );
 	SET_OBJECT_NAME( vk.modules.frag.light[1][1], "linear light fog fragment module", VK_DEBUG_REPORT_OBJECT_TYPE_SHADER_MODULE_EXT );
+	SET_OBJECT_NAME( vk.modules.frag.light_dir[0], "directed light fragment module", VK_DEBUG_REPORT_OBJECT_TYPE_SHADER_MODULE_EXT );
+	SET_OBJECT_NAME( vk.modules.frag.light_dir[1], "directed light fog fragment module", VK_DEBUG_REPORT_OBJECT_TYPE_SHADER_MODULE_EXT );
 
 	vk.modules.color_fs = SHADER_MODULE( color_frag_spv );
 	vk.modules.color_vs = SHADER_MODULE( color_vert_spv );
@@ -3221,10 +3225,14 @@ static void vk_alloc_persistent_pipelines( void )
 					for ( l = 0; l < 2; l++ ) {
 						def.abs_light = l;
 						def.shader_type = TYPE_SIGNLE_TEXTURE_LIGHTING;
+						def.state_bits = GLS_SRCBLEND_ONE | GLS_DSTBLEND_ONE | GLS_DEPTHFUNC_EQUAL;
 						vk.dlight_pipelines_x[i][j][k][l] = vk_find_pipeline_ext( 0, &def, qfalse );
 						def.shader_type = TYPE_SIGNLE_TEXTURE_LIGHTING_LINEAR;
+						def.state_bits = GLS_SRCBLEND_ONE | GLS_DSTBLEND_ONE | GLS_DEPTHFUNC_EQUAL;
 						vk.dlight1_pipelines_x[i][j][k][l] = vk_find_pipeline_ext( 0, &def, qfalse );
 						def.shader_type = TYPE_SIGNLE_TEXTURE_LIGHTING_DIRECTED;
+						// BSP directed lights scale the already-lit framebuffer
+						def.state_bits = GLS_SRCBLEND_DST_COLOR | GLS_DSTBLEND_ONE | GLS_DEPTHFUNC_EQUAL;
 						vk.dlight_dir_pipelines_x[i][j][k][l] = vk_find_pipeline_ext( 0, &def, qfalse );
 					}
 				}
@@ -3267,28 +3275,31 @@ static void vk_alloc_persistent_pipelines( void )
 
 	// DrawTris()
 	{
-		unsigned int tris_state_bits[2] = { GLS_POLYMODE_LINE | GLS_DEPTHMASK_TRUE, GLS_POLYMODE_LINE };
+		unsigned int tris_state_bits[2] = { GLS_POLYMODE_LINE, GLS_POLYMODE_LINE | GLS_DEPTHMASK_TRUE };
 		unsigned int alpha_state_bit = GLS_SRCBLEND_SRC_ALPHA | GLS_DSTBLEND_ONE_MINUS_SRC_ALPHA;
-		qboolean polygon_offset[2] = { qfalse, qtrue };
-		cullType_t cull_types[2] = { CT_FRONT_SIDED, CT_BACK_SIDED };
-		int i, j, k;
+		qboolean polygon_offset[2] = { qtrue, qfalse };
+		int cull, mirror, mode, alpha;
 
 		Com_Memset(&def, 0, sizeof(def));
-		def.shader_type = TYPE_SIGNLE_TEXTURE;
+		def.shader_type = TYPE_COLOR_DEBUG;
 
-		for( i = 0; i < 2; i++ )
+		for ( cull = 0; cull < 3; cull++ )
 		{
-			def.face_culling = cull_types[i];
-			for ( j = 0; j < 2; j++ )
+			def.face_culling = (cullType_t)cull;
+			for ( mirror = 0; mirror < 2; mirror++ )
 			{
-				def.state_bits = tris_state_bits[j];
-				def.polygon_offset = polygon_offset[j];
-				for ( k = 0; k < 2; k++ )
+				def.mirror = mirror ? qtrue : qfalse;
+				for ( mode = 0; mode < 2; mode++ )
 				{
-					if ( k )
-						def.state_bits |= alpha_state_bit;
+					def.state_bits = tris_state_bits[mode];
+					def.polygon_offset = polygon_offset[mode];
+					for ( alpha = 0; alpha < 2; alpha++ )
+					{
+						if ( alpha )
+							def.state_bits |= alpha_state_bit;
 
-					vk.tris_debug_pipelines[i][j][k] = vk_find_pipeline_ext( 0, &def, qfalse );
+						vk.tris_debug_pipelines[cull][mirror][mode][alpha] = vk_find_pipeline_ext( 0, &def, qfalse );
+					}
 				}
 			}
 		}
@@ -4468,9 +4479,9 @@ void vk_initialize( void )
 		VkPipelineLayoutCreateInfo desc;
 		VkPushConstantRange push_range;
 
-		push_range.stageFlags = VK_SHADER_STAGE_VERTEX_BIT;
+		push_range.stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
 		push_range.offset = 0;
-		push_range.size = 64; // 16 floats
+		push_range.size = 80; // mat4 mvp + vec4 debug color
 
 		// standard pipelines
 		set_layouts[0] = vk.set_layout_uniform; // fog/dlight parameters
@@ -5883,7 +5894,7 @@ VkPipeline create_pipeline( const Vk_Pipeline_Def *def, renderPass_t renderPassI
 
 		case TYPE_SIGNLE_TEXTURE_LIGHTING_DIRECTED:
 			vs_module = &vk.modules.vert.light_dir[0];
-			fs_module = &vk.modules.frag.light[0][0];
+			fs_module = &vk.modules.frag.light_dir[0];
 			break;
 
 		case TYPE_SIGNLE_TEXTURE_DF:
@@ -6032,6 +6043,7 @@ VkPipeline create_pipeline( const Vk_Pipeline_Def *def, renderPass_t renderPassI
 		case TYPE_COLOR_WHITE:
 		case TYPE_COLOR_GREEN:
 		case TYPE_COLOR_RED:
+		case TYPE_COLOR_DEBUG:
 			vs_module = &vk.modules.color_vs;
 			fs_module = &vk.modules.color_fs;
 			break;
@@ -6060,6 +6072,7 @@ VkPipeline create_pipeline( const Vk_Pipeline_Def *def, renderPass_t renderPassI
 			case TYPE_COLOR_WHITE:
 			case TYPE_COLOR_GREEN:
 			case TYPE_COLOR_RED:
+			case TYPE_COLOR_DEBUG:
 				break;
 			default:
 				// switch to fogged modules
@@ -6114,6 +6127,7 @@ VkPipeline create_pipeline( const Vk_Pipeline_Def *def, renderPass_t renderPassI
 		case TYPE_COLOR_WHITE: frag_spec_data[4].i = 1; break;
 		case TYPE_COLOR_GREEN: frag_spec_data[4].i = 2; break;
 		case TYPE_COLOR_RED:   frag_spec_data[4].i = 3; break;
+		case TYPE_COLOR_DEBUG: frag_spec_data[4].i = 4; break;
 	}
 
 	// abs lighting
@@ -6299,6 +6313,7 @@ VkPipeline create_pipeline( const Vk_Pipeline_Def *def, renderPass_t renderPassI
 		case TYPE_COLOR_WHITE:
 		case TYPE_COLOR_GREEN:
 		case TYPE_COLOR_RED:
+		case TYPE_COLOR_DEBUG:
 			push_bind( 0, sizeof( vec4_t ) );					// xyz array
 			push_attr( 0, 0, VK_FORMAT_R32G32B32A32_SFLOAT );
 			break;
@@ -7089,6 +7104,12 @@ void vk_update_mvp( const float *m ) {
 }
 
 
+void vk_update_debug_color( const vec4_t color ) {
+	qvkCmdPushConstants( vk.cmd->command_buffer, vk.pipeline_layout, VK_SHADER_STAGE_FRAGMENT_BIT, 64, sizeof( vec4_t ), color );
+	vk.stats.push_size += sizeof( vec4_t );
+}
+
+
 static VkBuffer shade_bufs[8];
 static int bind_base;
 static int bind_count;
@@ -7473,11 +7494,11 @@ static void vk_update_depth_range( Vk_Depth_Range depth_range )
 }
 
 
-void vk_draw_geometry( Vk_Depth_Range depth_range, qboolean indexed ) {
+qboolean vk_prepare_geometry_draw( Vk_Depth_Range depth_range ) {
 
 	if ( vk.geometry_buffer_size_new ) {
 		// geometry buffer overflow happened this frame
-		return;
+		return qfalse;
 	}
 
 	vk_bind_descriptor_sets();
@@ -7485,11 +7506,21 @@ void vk_draw_geometry( Vk_Depth_Range depth_range, qboolean indexed ) {
 	// configure pipeline's dynamic state
 	vk_update_depth_range( depth_range );
 
+	return qtrue;
+}
+
+
+void vk_draw_geometry( Vk_Depth_Range depth_range, qboolean indexed ) {
+
+	if ( !vk_prepare_geometry_draw( depth_range ) )
+		return;
+
 	// issue draw call(s)
 #ifdef USE_VBO
-	if ( tess.vboIndex )
+	if ( tess.vboIndex ) {
 		VBO_RenderIBOItems();
-	else
+		VBO_RenderSoftItems();
+	} else
 #endif
 	if ( indexed ) {
 		qvkCmdDrawIndexed( vk.cmd->command_buffer, vk.cmd->num_indexes, 1, 0, 0, 0 );
@@ -7509,28 +7540,7 @@ void vk_draw_geometry( Vk_Depth_Range depth_range, qboolean indexed ) {
 static void vk_get_main_clear_color( vec4_t color ) {
 	const fogParms_t *fog;
 
-	if ( r_fastsky->integer ) {
-		Vector4Copy( tr.clearColor, color );
-		return;
-	}
-
-	// glfogsettings are the OpenGL-equivalent clear color; sky fog wins when
-	// the map defines it, otherwise use the current/map fog
-	if ( glfogsettings[FOG_SKY].registered ) {
-		Vector4Copy( glfogsettings[FOG_SKY].color, color );
-		return;
-	}
-	if ( glfogsettings[FOG_CURRENT].registered ) {
-		Vector4Copy( glfogsettings[FOG_CURRENT].color, color );
-		return;
-	}
-	if ( glfogsettings[FOG_MAP].registered ) {
-		Vector4Copy( glfogsettings[FOG_MAP].color, color );
-		return;
-	}
-
-	// fall back to a global BSP fog (fogparms) for maps that don't drive
-	// glfogsettings through the game module
+	// global BSP fog clears the view background in both fastsky and normal views
 	if ( tr.world && tr.world->globalFog >= 0 && tr.world->fogs[tr.world->globalFog].shader ) {
 		fog = &tr.world->fogs[tr.world->globalFog].shader->fogParms;
 		color[0] = fog->color[0] * tr.identityLight;
@@ -7540,6 +7550,46 @@ static void vk_get_main_clear_color( vec4_t color ) {
 		return;
 	}
 
+	if ( r_fastsky->integer ) {
+		// Fastsky is a flat full-screen background before any view is drawn;
+		// it runs after the r_clear debug clear, so it wins over it.
+		if ( glfogsettings[FOG_CURRENT].registered ) {
+			Vector4Copy( glfogsettings[FOG_CURRENT].color, color );
+			return;
+		}
+		if ( skyboxportal && !r_portalsky->integer ) {
+			color[0] = color[1] = color[2] = 0.5f;
+			color[3] = 1.0f;
+			return;
+		}
+		color[0] = color[1] = color[2] = 0.05f;
+		color[3] = 1.0f;
+		return;
+	}
+
+	// a fog screen clear overrides the debug clear, matching the GL back end
+	if ( glfogsettings[FOG_CURRENT].registered && glfogsettings[FOG_CURRENT].clearscreen ) {
+		Vector4Copy( glfogsettings[FOG_CURRENT].color, color );
+		return;
+	}
+
+	if ( tr.clearDebugEnabled ) {
+		Vector4Copy( tr.clearColorDebug, color );
+		return;
+	}
+
+	// glfogsettings are the OpenGL-equivalent clear color; current fog wins,
+	// with the map fog as a fallback
+	if ( glfogsettings[FOG_CURRENT].registered ) {
+		Vector4Copy( glfogsettings[FOG_CURRENT].color, color );
+		return;
+	}
+	if ( glfogsettings[FOG_MAP].registered ) {
+		Vector4Copy( glfogsettings[FOG_MAP].color, color );
+		return;
+	}
+
+	// fall back to the default clear color
 	Vector4Copy( tr.clearColor, color );
 }
 
@@ -7862,6 +7912,9 @@ static void vk_resize_geometry_buffer( void )
 
 	vk_create_geometry_buffers( vk.geometry_buffer_size_new );
 	vk.geometry_buffer_size_new = 0;
+
+	// the recreated geometry buffer has fresh, uninitialized uniform memory
+	VK_ResetGLFogState();
 
 	for ( i = 0; i < NUM_COMMAND_BUFFERS; i++ )
 		vk_update_uniform_descriptor( vk.tess[ i ].uniform_descriptor, vk.tess[ i ].vertex_buffer );

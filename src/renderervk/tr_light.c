@@ -305,6 +305,67 @@ static void LogLight( const trRefEntity_t *ent ) {
 }
 
 
+#ifdef USE_PMLIGHT
+static qboolean R_AddPmlightShadowDir( vec3_t shadowLightDir, const dlight_t *dl, const vec3_t lightOrigin ) {
+	vec3_t	dir, lightColor;
+	float	d, power, radius;
+
+	if ( dl->shader || ( dl->flags & REF_JUNIOR_DLIGHT ) ) {
+		return qfalse;
+	}
+
+	R_GetDlightColor( dl, lightColor );
+	radius = R_GetDlightRadius( dl );
+
+	if ( dl->flags & REF_DIRECTED_DLIGHT ) {
+		VectorCopy( dl->origin, dir );
+		power = R_GetDlightIntensity( dl );
+	} else if ( dl->linear ) {
+		vec3_t ab;
+		float t;
+
+		VectorSubtract( dl->origin2, dl->origin, ab );
+		t = DotProduct( ab, ab );
+		if ( t <= 0.0f ) {
+			return qfalse;
+		}
+		VectorSubtract( lightOrigin, dl->origin, dir );
+		t = DotProduct( dir, ab ) / t;
+		if ( t < 0.0f ) {
+			t = 0.0f;
+		} else if ( t > 1.0f ) {
+			t = 1.0f;
+		}
+		VectorMA( dl->origin, t, ab, dir );
+		VectorSubtract( dir, lightOrigin, dir );
+		d = VectorNormalize( dir );
+		power = 1.0f - ( d * d ) / ( radius * radius );
+		if ( power <= 0.0f ) {
+			return qfalse;
+		}
+		power *= R_GetDlightIntensity( dl );
+	} else {
+		VectorSubtract( dl->origin, lightOrigin, dir );
+		d = VectorNormalize( dir );
+		power = 1.0f - ( d * d ) / ( radius * radius );
+		if ( power <= 0.0f ) {
+			return qfalse;
+		}
+		power *= R_GetDlightIntensity( dl );
+	}
+
+	// keep the weighting comparable to the 0-255 entity directedLight scale
+	power *= LUMA( lightColor[0], lightColor[1], lightColor[2] ) * 255.0f;
+	if ( power <= 0.0f ) {
+		return qfalse;
+	}
+
+	VectorMA( shadowLightDir, power, dir, shadowLightDir );
+	return qtrue;
+}
+#endif // USE_PMLIGHT
+
+
 /*
 =================
 R_SetupEntityLighting
@@ -313,9 +374,9 @@ Calculates all the lighting values that will be used
 by the Calc_* functions
 =================
 */
-void R_SetupEntityLighting( const trRefdef_t *refdef, trRefEntity_t *ent ) {
+void R_SetupEntityLighting( const trRefdef_t *refdef, trRefEntity_t *ent, qboolean skipDlights ) {
 	int				i;
-	dlight_t		*dl;
+	const dlight_t	*dl;
 	vec3_t			dir;
 	float			d, power;
 	vec3_t			lightDir;
@@ -331,6 +392,9 @@ void R_SetupEntityLighting( const trRefdef_t *refdef, trRefEntity_t *ent ) {
 		return;
 	}
 	ent->lightingCalculated = qtrue;
+#ifdef USE_PMLIGHT
+	ent->shadowLightDirValid = qfalse;
+#endif
 
 	//
 	// trace a sample point down to find ambient light
@@ -346,8 +410,8 @@ void R_SetupEntityLighting( const trRefdef_t *refdef, trRefEntity_t *ent ) {
 
 	// if NOWORLDMODEL, only use dynamic lights (menu system, etc)
 	if ( tr.world && tr.world->lightGridData &&
-		 ( !( refdef->rdflags & RDF_NOWORLDMODEL ) ||
-		   ( ( refdef->rdflags & RDF_NOWORLDMODEL ) && ( ent->e.renderfx & RF_LIGHTING_ORIGIN ) ) ) ) {
+			( !( refdef->rdflags & RDF_NOWORLDMODEL ) ||
+			( ( refdef->rdflags & RDF_NOWORLDMODEL ) && ( ent->e.renderfx & RF_LIGHTING_ORIGIN ) ) ) ) {
 		R_SetupEntityLightingGrid( ent );
 	} else
 	{
@@ -388,33 +452,64 @@ void R_SetupEntityLighting( const trRefdef_t *refdef, trRefEntity_t *ent ) {
 	d = VectorLength( ent->directedLight );
 	VectorScale( ent->lightDir, d, lightDir );
 #ifdef USE_PMLIGHT
-	if ( r_dlightMode->integer == 2 ) {
-		// only direct lights
-		// but we need to deal with shadow light direction
-		VectorCopy( lightDir, shadowLightDir );
-		if ( r_shadows->integer == 2 ) {
+	{
+		qboolean pmlightBsp = skipDlights;
+		qboolean pmlightModel = ( R_GetDlightMode() == 2 && !skipDlights );
+
+		for ( i = 0 ; i < refdef->num_dlights ; i++ ) {
+			dl = &refdef->dlights[i];
+
+			if ( dl->shader ) { //----(SA)	if the dlight has a diff shader specified, you don't know what it does, so don't let it affect entities lighting
+				continue;
+			}
+
+			// junior lights are entity-lighting only in all modes
+			if ( !( dl->flags & REF_JUNIOR_DLIGHT ) ) {
+				if ( pmlightBsp ) {
+					continue;
+				}
+				if ( pmlightModel && !( dl->flags & REF_DIRECTED_DLIGHT ) ) {
+					continue; // ball/linear are applied per-pixel on mode 2 models
+				}
+			}
+
+			// directional dlight, origin is a directional normal
+			if ( dl->flags & REF_DIRECTED_DLIGHT ) {
+				power = dl->intensity * 255.0f;
+				VectorCopy( dl->origin, dir );
+			}
+			// ball dlight
+			else
+			{
+				VectorSubtract( dl->origin, lightOrigin, dir );
+				d = dl->radius - VectorNormalize( dir );
+				if ( d <= 0.0f ) {
+					power = 0;
+				} else {
+					power = dl->intensity * d;
+				}
+			}
+
+			VectorMA( ent->directedLight, power, dl->color, ent->directedLight );
+			VectorMA( lightDir, power, dir, lightDir );
+		}
+
+		// build a shadow direction from the per-pixel dlights. directed
+		// lights on mode 2 models are already included in lightDir above.
+		if ( ( pmlightBsp || pmlightModel ) && r_shadows->integer == 2 ) {
+			VectorCopy( lightDir, shadowLightDir );
 			for ( i = 0 ; i < refdef->num_dlights ; i++ ) {
 				dl = &refdef->dlights[i];
-				if ( dl->linear ) // no support for linear lights atm
-					continue;
-
-				if ( dl->shader ) { //----(SA)	if the dlight has a diff shader specified, you don't know what it does, so don't let it affect entities lighting
+				if ( pmlightModel && ( dl->flags & REF_DIRECTED_DLIGHT ) ) {
 					continue;
 				}
-
-				VectorSubtract( dl->origin, lightOrigin, dir );
-				d = VectorNormalize( dir );
-				power = DLIGHT_AT_RADIUS * ( dl->radius * dl->radius );
-				if ( d < DLIGHT_MINIMUM_RADIUS ) {
-					d = DLIGHT_MINIMUM_RADIUS;
+				if ( R_AddPmlightShadowDir( shadowLightDir, dl, lightOrigin ) ) {
+					ent->shadowLightDirValid = qtrue;
 				}
-				d = power / ( d * d );
-				VectorMA( shadowLightDir, d, dir, shadowLightDir );
 			}
-		} // if ( r_shadows->integer == 2 )
-	}  // if ( r_dlightMode->integer == 2 )
-	else
-#endif
+		}
+	}
+#else
 	for ( i = 0 ; i < refdef->num_dlights ; i++ ) {
 		dl = &refdef->dlights[i];
 
@@ -422,16 +517,6 @@ void R_SetupEntityLighting( const trRefdef_t *refdef, trRefEntity_t *ent ) {
 			continue;
 		}
 
-		#if 0
-		VectorSubtract( dl->origin, lightOrigin, dir );
-		d = VectorNormalize( dir );
-
-		power = DLIGHT_AT_RADIUS * ( dl->radius * dl->radius );
-		if ( d < DLIGHT_MINIMUM_RADIUS ) {
-			d = DLIGHT_MINIMUM_RADIUS;
-		}
-		d = power / ( d * d );
-		#else
 		// directional dlight, origin is a directional normal
 		if ( dl->flags & REF_DIRECTED_DLIGHT ) {
 			power = dl->intensity * 255.0f;
@@ -448,11 +533,11 @@ void R_SetupEntityLighting( const trRefdef_t *refdef, trRefEntity_t *ent ) {
 				power = dl->intensity * d;
 			}
 		}
-		#endif
 
 		VectorMA( ent->directedLight, power, dl->color, ent->directedLight );
 		VectorMA( lightDir, power, dir, lightDir );
 	}
+#endif
 
 	// clamp ambient
 	for ( i = 0 ; i < 3 ; i++ ) {
@@ -464,6 +549,9 @@ void R_SetupEntityLighting( const trRefdef_t *refdef, trRefEntity_t *ent ) {
 	if ( r_debugLight->integer ) {
 		LogLight( ent );
 	}
+
+	// ydnar: test code
+	//%	VectorClear( ent->ambientLight );
 
 	// save out the byte packet version
 	( (byte *)&ent->ambientLightInt )[0] = Q_ftol( ent->ambientLight[0] );
@@ -486,6 +574,7 @@ void R_SetupEntityLighting( const trRefdef_t *refdef, trRefEntity_t *ent ) {
 		d += power;
 		entityLight += 4;
 	}
+
 	// transform the direction to local space
 	VectorNormalize( lightDir );
 	ent->lightDir[0] = DotProduct( lightDir, ent->e.axis[0] );
@@ -498,7 +587,7 @@ void R_SetupEntityLighting( const trRefdef_t *refdef, trRefEntity_t *ent ) {
 	}
 
 #ifdef USE_PMLIGHT
-	if ( r_shadows->integer == 2 && r_dlightMode->integer == 2 ) {
+	if ( r_shadows->integer == 2 && ent->shadowLightDirValid ) {
 		VectorNormalize( shadowLightDir );
 		ent->shadowLightDir[0] = DotProduct( shadowLightDir, ent->e.axis[0] );
 		ent->shadowLightDir[1] = DotProduct( shadowLightDir, ent->e.axis[1] );
@@ -518,7 +607,7 @@ int R_LightForPoint( vec3_t point, vec3_t ambientLight, vec3_t directedLight, ve
 	trRefEntity_t ent;
 
 	if ( tr.world->lightGridData == NULL )
-	  return qfalse;
+		return qfalse;
 
 	Com_Memset(&ent, 0, sizeof(ent));
 	VectorCopy( point, ent.e.origin );
@@ -528,4 +617,63 @@ int R_LightForPoint( vec3_t point, vec3_t ambientLight, vec3_t directedLight, ve
 	VectorCopy(ent.lightDir, lightDir);
 
 	return qtrue;
+}
+
+
+#ifdef USE_PMLIGHT
+/*
+=============
+R_GetDlightRadius / R_GetDlightIntensity / R_GetDlightColor
+
+Return the pmlight-scaled values without baking them into dlight_t, so
+r_dlightMode 1 can keep the original values for entity lighting.
+=============
+*/
+float R_GetDlightRadius( const dlight_t *dl )
+{
+	return dl->radius * r_dlightScale->value;
+}
+
+float R_GetDlightIntensity( const dlight_t *dl )
+{
+	float intensity = dl->intensity;
+
+	if ( dl->linear ) {
+		// linear lights encode their strength in the radius and historically
+		// used r_dlightScale for intensity instead of radius
+		intensity *= r_dlightScale->value;
+	} else if ( !( dl->flags & REF_DIRECTED_DLIGHT ) && r_dlightMaxIntensity->value > 0.0f && intensity > r_dlightMaxIntensity->value ) {
+		// directed lights keep their full intensity so the style/flicker
+		// amplitude matches r_dlightMode 0
+		intensity = r_dlightMaxIntensity->value;
+	}
+
+	return intensity;
+}
+
+void R_GetDlightColor( const dlight_t *dl, vec3_t color )
+{
+	VectorScale( dl->color, r_dlightIntensity->value, color );
+}
+#endif // USE_PMLIGHT
+
+
+/*
+=============
+R_GetDlightMode
+
+Get the dynamic lighting method used
+
+Return 0 for legacy vertex lighting
+       1 for per pixel lighting
+	   2 for per pixel lighting also affecting MD3 models
+=============
+*/
+int R_GetDlightMode( void )
+{
+#ifdef USE_PMLIGHT
+	return r_dlightMode->integer;
+#else
+	return 0;
+#endif
 }

@@ -1837,7 +1837,11 @@ static void R_Register( void )
 	r_dlightMode = ri.Cvar_Get( "r_dlightMode", "1", CVAR_ARCHIVE );
 #endif
 	ri.Cvar_CheckRange( r_dlightMode, "0", "2", CV_INTEGER );
-	ri.Cvar_SetDescription( r_dlightMode, "Dynamic light mode:\n 0: VET 'fake' dynamic lights\n 1: High-quality per-pixel dynamic lights, slightly faster than VET's on modern hardware\n 2: Same as 1 but applies to all MD3/MDC/MDM/IQM models too" );
+	ri.Cvar_SetDescription( r_dlightMode, "Dynamic light mode:\n"
+		" 0: vanilla ET dynamic lights\n"
+		" 1: per-pixel pmlight ball/linear lights on world and brush models; models use entity lighting\n"
+		" 2: same as 1, plus per-pixel pmlight ball/linear lights on MD3/MDC/MDM/MDS/IQM/CMesh models\n"
+		"\nDirected lights keep vanilla-style lighting in all modes: BSP geometry uses the multiplicative directed path, non-BSP models use entity lighting." );
 	r_dlightScale = ri.Cvar_Get( "r_dlightScale", "0.5", CVAR_ARCHIVE_ND );
 	ri.Cvar_CheckRange( r_dlightScale, "0.1", "1", CV_FLOAT );
 	ri.Cvar_SetDescription( r_dlightScale, "Scales dynamic light radius" );
@@ -1846,7 +1850,7 @@ static void R_Register( void )
 	ri.Cvar_SetDescription( r_dlightIntensity, "Adjusts dynamic light intensity but not radius" );
 	r_dlightMaxIntensity = ri.Cvar_Get( "r_dlightMaxIntensity", "1.25", CVAR_ARCHIVE_ND );
 	ri.Cvar_CheckRange( r_dlightMaxIntensity, "0", "8", CV_FLOAT );
-	ri.Cvar_SetDescription( r_dlightMaxIntensity, "Clamps dynamic light intensity in per-pixel modes; values above this no longer brighten the light, matching legacy saturation and suppressing overbright flicker from mods that animate intensity. 0 = unlimited" );
+	ri.Cvar_SetDescription( r_dlightMaxIntensity, "Clamps non-directed dynamic light intensity in per-pixel modes; values above this no longer brighten the light. Directed lights keep their full intensity so their flicker/style amplitude matches r_dlightMode 0. 0 = unlimited" );
 #endif // USE_PMLIGHT
 	r_dlightSaturation = ri.Cvar_Get( "r_dlightSaturation", "1", CVAR_ARCHIVE_ND );
 	ri.Cvar_CheckRange( r_dlightSaturation, "0", "1", CV_FLOAT );
@@ -1962,8 +1966,10 @@ static void R_Register( void )
 		" 0 - Classic ET \\r_showtris 1\n"
 		" 1 - Q3A / ET \\r_showtris 2 style (default)\n" );
 	ri.Cvar_CheckRange( r_trisMode, "0", "1", CV_INTEGER );
-	r_trisColor = ri.Cvar_Get( "r_trisColor", "1.0 1.0 1.0 1.0", CVAR_ARCHIVE_ND | CVAR_LATCH );
-	//R_SetTrisColor();
+	r_trisColor = ri.Cvar_Get( "r_trisColor", "1.0 1.0 1.0 1.0", CVAR_ARCHIVE_ND );
+	ri.Cvar_SetDescription( r_trisColor, "Color of \\r_showtris wireframe, as 0xRRGGBB[AA] hex\n"
+		"or \"r g b [a]\" values from 0 to 1" );
+	R_SetTrisColor();
 	r_trisColor->modified = qfalse;
 	r_showsky = ri.Cvar_Get( "r_showsky", "0", 0 );
 	ri.Cvar_SetDescription( r_showsky, "Forces sky in front of all surfaces" );
@@ -1978,7 +1984,10 @@ static void R_Register( void )
 		"  0 - disable screen clear (recommended)\n" \
 		"  1 - magenta\n" \
 		"  2 - black\n"
-		"  rrr ggg bbb - color format also accepted" );
+		"  rrr ggg bbb - color format also accepted (values from 0 to 1)" );
+
+	R_SetClearColor();
+	r_clear->modified = qfalse;
 
 	r_offsetFactor = ri.Cvar_Get( "r_offsetfactor", "-1", CVAR_CHEAT );
 	ri.Cvar_SetDescription( r_offsetFactor, "Offset factor for shaders with polygonOffset stages" );
@@ -2130,6 +2139,7 @@ void R_Init( void ) {
 
 	// clear all our internal state
 	Com_Memset( &tr, 0, sizeof( tr ) );
+	Vector4Set( tr.clearColorDebug, 0.0f, 0.0f, 0.0f, 1.0f );
 	Com_Memset( &backEnd, 0, sizeof( backEnd ) );
 	Com_Memset( &tess, 0, sizeof( tess ) );
 	Com_Memset( &glState, 0, sizeof( glState ) );

@@ -103,6 +103,169 @@ static void R_BindAnimatedImage( const textureBundle_t *bundle ) {
 
 
 /*
+===============
+R_ParseColorFloats
+
+Parses up to maxComponents floating point color values.
+Returns the number of components parsed, or -1 if the string is invalid.
+===============
+*/
+static int R_ParseColorFloats( const char *s, vec4_t color, int maxComponents ) {
+	int i;
+	const char *token;
+
+	for ( i = 0; i < maxComponents; i++ ) {
+		token = COM_ParseExt( &s, qfalse );
+		if ( !token[0] ) {
+			break;
+		}
+
+		if ( !Q_isanumber( token ) ) {
+			return -1;
+		}
+
+		color[i] = Q_atof( token );
+	}
+
+	// reject trailing junk
+	token = COM_ParseExt( &s, qfalse );
+	if ( token[0] ) {
+		return -1;
+	}
+
+	return i;
+}
+
+
+/*
+===============
+R_ClampColor
+
+Clamps color components to the valid 0..1 range.
+===============
+*/
+static qboolean R_ClampColor( vec4_t color, int components ) {
+	qboolean clamped = qfalse;
+	int i;
+
+	for ( i = 0; i < components; i++ ) {
+		if ( color[i] < 0.0f ) {
+			color[i] = 0.0f;
+			clamped = qtrue;
+		} else if ( color[i] > 1.0f ) {
+			color[i] = 1.0f;
+			clamped = qtrue;
+		}
+	}
+
+	return clamped;
+}
+
+
+/*
+===============
+R_SetTrisColor
+
+Caches the wireframe color used by r_showtris.
+Accepts 0xRRGGBB[AA] or "r g b [a]" values in the 0..1 range.
+===============
+*/
+void R_SetTrisColor( void ) {
+	const char *s = r_trisColor->string;
+	vec4_t color;
+	int components;
+
+	Vector4Set( color, 1.0f, 1.0f, 1.0f, 1.0f );
+
+	if ( s[0] == '0' && ( s[1] == 'x' || s[1] == 'X' ) ) {
+		const char *hex = s + 2;
+		const size_t length = strlen( hex );
+
+		if ( ( length == 6 || length == 8 ) && Q_IsHexColorString( hex ) &&
+			( length == 6 || Q_HexColorStringHasAlpha( hex ) ) ) {
+			color[0] = ( (float)( gethex( hex[0] ) * 16 + gethex( hex[1] ) ) ) / 255.0f;
+			color[1] = ( (float)( gethex( hex[2] ) * 16 + gethex( hex[3] ) ) ) / 255.0f;
+			color[2] = ( (float)( gethex( hex[4] ) * 16 + gethex( hex[5] ) ) ) / 255.0f;
+
+			if ( length == 8 ) {
+				color[3] = ( (float)( gethex( hex[6] ) * 16 + gethex( hex[7] ) ) ) / 255.0f;
+			}
+		} else {
+			ri.Printf( PRINT_WARNING, "R_SetTrisColor: invalid value '%s' for r_trisColor, using white\n", s );
+		}
+	} else {
+		components = R_ParseColorFloats( s, color, 4 );
+
+		if ( components < 3 ) {
+			ri.Printf( PRINT_WARNING, "R_SetTrisColor: invalid value '%s' for r_trisColor, using white\n", s );
+			Vector4Set( color, 1.0f, 1.0f, 1.0f, 1.0f );
+		} else {
+			if ( components == 3 ) {
+				color[3] = 1.0f;
+			}
+
+			if ( R_ClampColor( color, 4 ) ) {
+				ri.Printf( PRINT_WARNING, "R_SetTrisColor: components for r_trisColor must be in the 0..1 range\n" );
+			}
+
+			if ( color[3] <= 0.0f ) {
+				color[3] = 1.0f;
+			}
+		}
+	}
+
+	Vector4Copy( color, tr.trisColor );
+}
+
+
+/*
+===============
+R_SetClearColor
+
+Caches the debug clear color used by r_clear.
+Accepts 0 (disabled), 1 (magenta), 2 (black) or "r g b" values in the 0..1 range.
+===============
+*/
+void R_SetClearColor( void ) {
+	vec4_t color;
+	int components;
+
+	Vector4Set( color, 0.0f, 0.0f, 0.0f, 1.0f );
+	components = R_ParseColorFloats( r_clear->string, color, 4 );
+
+	if ( components == 1 ) {
+		if ( color[0] == 0.0f ) {
+			tr.clearDebugEnabled = qfalse;
+			return;
+		}
+		if ( color[0] == 1.0f ) {
+			Vector4Set( tr.clearColorDebug, 1.0f, 0.0f, 0.5f, 1.0f );
+			tr.clearDebugEnabled = qtrue;
+			return;
+		}
+		if ( color[0] == 2.0f ) {
+			Vector4Set( tr.clearColorDebug, 0.0f, 0.0f, 0.0f, 1.0f );
+			tr.clearDebugEnabled = qtrue;
+			return;
+		}
+	} else if ( components == 3 ) {
+		if ( R_ClampColor( color, 3 ) ) {
+			ri.Printf( PRINT_WARNING, "R_SetClearColor: components for r_clear must be in the 0..1 range\n" );
+		}
+
+		color[3] = 1.0f;
+		Vector4Copy( color, tr.clearColorDebug );
+		tr.clearDebugEnabled = qtrue;
+		return;
+	}
+
+	ri.Printf( PRINT_WARNING, "R_SetClearColor: invalid value '%s' for r_clear, screen clear disabled\n",
+		r_clear->string );
+	tr.clearDebugEnabled = qfalse;
+}
+
+
+/*
 ================
 DrawTris
 
@@ -112,10 +275,14 @@ Draws triangle outlines for debugging
 static void DrawTris( const shaderCommands_t *input ) {
 #ifdef USE_VULKAN
 	uint32_t pipeline;
-	//uint32_t flags;
-	qboolean alpha = qfalse;
+	cullType_t cull;
+	qboolean mirror;
+	qboolean alpha;
+	int mode;
+	Vk_Depth_Range depth_range;
+	vec4_t color;
 
-	if ( r_showtris->integer == 1 && backEnd.drawConsole )
+	if ( r_showtris->integer == 1 && ( backEnd.drawConsole || backEnd.projection2D ) )
 		return;
 
 	if ( tess.numIndexes == 0 )
@@ -124,47 +291,58 @@ static void DrawTris( const shaderCommands_t *input ) {
 	if ( r_fastsky->integer && input->shader->isSky )
 		return;
 
-	GL_Bind( tr.whiteImage );
+#ifdef USE_PMLIGHT
+	tess.dlightUpdateParams = qtrue;
+#endif
 
-	pipeline = vk.tris_debug_pipelines[backEnd.viewParms.portalView == PV_MIRROR][r_trisMode->integer][alpha];
+	alpha = ( tr.trisColor[3] < 1.0f ) ? qtrue : qfalse;
+	mode = r_trisMode->integer ? 1 : 0;
+	cull = input->shader->cullType;
+	mirror = ( backEnd.viewParms.portalView == PV_MIRROR ) ? qtrue : qfalse;
+	depth_range = mode ? DEPTH_RANGE_ZERO : DEPTH_RANGE_NORMAL;
 
-	// color = white / default
+	pipeline = vk.tris_debug_pipelines[cull][mirror][mode][alpha];
 
 #ifdef USE_VBO
 	if ( tess.vboIndex ) {
-#ifdef USE_PMLIGHT
-		if ( tess.dlightPass ) {
-			// color = red
-			;
-		}
-		else
-#endif
-		{
-			// color = green
-			;
-		}
-#endif
+		vec4_t iboColor, softColor;
+
+		// green for IBO items
+		Vector4Set( iboColor, 0.25f, 1.0f, 0.25f, alpha ? tr.trisColor[3] : 1.0f );
+		// cyan for soft-index items
+		Vector4Set( softColor, 0.25f, 1.0f, 0.55f, alpha ? tr.trisColor[3] : 1.0f );
+
+		vk_bind_pipeline( pipeline );
+		vk_bind_geometry( TESS_XYZ );
+		if ( !vk_prepare_geometry_draw( depth_range ) )
+			return;
+
+		vk_update_debug_color( iboColor );
+		VBO_RenderIBOItems();
+
+		vk_update_debug_color( softColor );
+		VBO_RenderSoftItems();
+		return;
 	}
-	else {
-#ifdef USE_PMLIGHT
-		if ( tess.dlightPass ) {
-			// color = red
-			;
-		}
-		else
 #endif
-		{
-			// color = white / default
-			;
-		}
+
+#ifdef USE_PMLIGHT
+	if ( tess.dlightPass ) {
+		Vector4Set( color, 1.0f, 0.33f, 0.2f, tr.trisColor[3] );
+	} else
+#endif
+	{
+		Vector4Copy( tr.trisColor, color );
 	}
 
 	vk_bind_pipeline( pipeline );
-	vk_bind_geometry( TESS_RGBA0 );
-	vk_draw_geometry( r_trisMode->integer ? DEPTH_RANGE_ZERO : DEPTH_RANGE_NORMAL, qtrue );
+	vk_bind_index();
+	vk_bind_geometry( TESS_XYZ );
+	vk_update_debug_color( color );
+	vk_draw_geometry( depth_range, qtrue );
 
 #else
-	if ( r_showtris->integer == 1 && backEnd.drawConsole )
+	if ( r_showtris->integer == 1 && ( backEnd.drawConsole || backEnd.projection2D ) )
 		return;
 
 	GL_ClientState( 0, CLS_NONE );
@@ -287,7 +465,7 @@ void RB_BeginSurface( shader_t *shader, int fogNum ) {
 	}
 
 #ifdef USE_PMLIGHT
-	if ( tess.fogNum != fogNum ) {
+	if ( tess.fogNum != fogNum || tess.shader != state ) {
 		tess.dlightUpdateParams = qtrue;
 	}
 #endif
@@ -809,7 +987,7 @@ void R_ComputeColors( const int b, color4ub_t *dest, const shaderStage_t *pStage
 	//
 	// fog adjustment for colors to fade out as fog increases
 	//
-	if ( tess.fogNum )
+	if ( tess.fogNum && !tess.shader->noFog )
 	{
 		switch ( pStage->bundle[b].adjustColorsForFog )
 		{
@@ -1054,6 +1232,8 @@ static void RB_IterateStagesGeneric( const shaderCommands_t *input )
 	uint32_t pipeline;
 	int fog_stage;
 	qboolean pushUniform;
+	qboolean glFogActive;
+	float glFogMode;
 
 	vk_bind_index();
 
@@ -1063,7 +1243,8 @@ static void RB_IterateStagesGeneric( const shaderCommands_t *input )
 
 #ifdef USE_VULKAN
 	{
-		qboolean glFogActive = VK_SetGLFogParams( &uniform );
+		glFogActive = VK_SetGLFogParams( &uniform );
+		glFogMode = glFogActive ? uniform.glFogParams[3] : -1.0f;
 
 		if ( glFogActive ) {
 			// eye-plane fog depth is computed in gen_vert from this eye position
@@ -1074,9 +1255,6 @@ static void RB_IterateStagesGeneric( const shaderCommands_t *input )
 			// push once to turn the shader path off, including after a restart
 			pushUniform = qtrue;
 		}
-
-		s_glFogWasActive = glFogActive;
-		s_glFogStateValid = qtrue;
 	}
 #endif
 
@@ -1131,9 +1309,21 @@ static void RB_IterateStagesGeneric( const shaderCommands_t *input )
 			}
 		}
 
-		if ( pushUniform ) {
-			pushUniform = qfalse;
-			VK_PushUniform( &uniform );
+		{
+			qboolean wantFog = glFogActive && pStage->fogEnabled;
+
+			if ( wantFog != s_glFogWasActive ) {
+				pushUniform = qtrue;
+			}
+			uniform.glFogParams[3] = wantFog ? glFogMode : -1.0f;
+
+			if ( pushUniform ) {
+				pushUniform = qfalse;
+				if ( VK_PushUniform( &uniform ) != ~0U ) {
+					s_glFogWasActive = wantFog;
+					s_glFogStateValid = qtrue;
+				}
+			}
 		}
 
 		GL_SelectTexture( 0 );
@@ -1222,7 +1412,10 @@ static void RB_IterateStagesGeneric( const shaderCommands_t *input )
 
 void VK_SetFogParams( vkUniform_t *uniform, int *fogStage )
 {
-	if ( tess.fogNum && tess.shader->fogPass ) {
+	// same gates as RB_FogPass / GL ARB_SetupLightParams
+	if ( tess.fogNum && tess.shader->fogPass &&
+		!( ( tr.refdef.rdflags & RDF_SNOOPERVIEW ) || tess.shader->noFog || !r_wolffog->integer ) &&
+		!( backEnd.refdef.rdflags & RDF_NOWORLDMODEL ) ) {
 		const fogProgramParms_t *fp = RB_CalcFogProgramParms();
 		// vertex data
 		Vector4Copy( fp->fogDistanceVector, uniform->fogDistanceVector );
@@ -1244,18 +1437,17 @@ void VK_SetFogParams( vkUniform_t *uniform, int *fogStage )
 
 #ifdef USE_PMLIGHT
 static void VK_SetLightParams( vkUniform_t *uniform, const dlight_t *dl ) {
-	float radius;
+	float radius = R_GetDlightRadius( dl );
+	float intensity = R_GetDlightIntensity( dl );
+
+	R_GetDlightColor( dl, uniform->light.color );
 
 #ifdef USE_VULKAN
 	if ( !glConfig.deviceSupportsGamma && !vk.fboActive )
 #else
 	if ( !glConfig.deviceSupportsGamma )
 #endif
-		VectorScale( dl->color, 2 * powf( r_intensity->value, r_gamma->value ), uniform->light.color);
-	else
-		VectorCopy( dl->color, uniform->light.color );
-
-	radius = dl->radius;
+		VectorScale( uniform->light.color, 2 * powf( r_intensity->value, r_gamma->value ), uniform->light.color );
 
 	// vertex data
 	VectorCopy( backEnd.orientation.viewOrigin, uniform->eyePos ); uniform->eyePos[3] = 0.0f;
@@ -1268,7 +1460,7 @@ static void VK_SetLightParams( vkUniform_t *uniform, const dlight_t *dl ) {
 		// direction, there is no distance attenuation and intensity is applied
 		// by the per-pixel shader
 		uniform->light.color[3] = 0.0f;
-		uniform->light.vector[3] = dl->intensity;
+		uniform->light.vector[3] = intensity;
 	}
 	else if ( dl->linear )
 	{
@@ -1283,7 +1475,7 @@ static void VK_SetLightParams( vkUniform_t *uniform, const dlight_t *dl ) {
 		uniform->light.color[3] = 1.0f / Square( radius );
 		// the per-pixel shader applies intensity and clamps the contribution
 		// the same way legacy dynamic lights do
-		uniform->light.vector[3] = dl->intensity;
+		uniform->light.vector[3] = intensity;
 	}
 }
 #endif
@@ -1344,11 +1536,13 @@ void VK_LightingPass( void )
 	const shaderStage_t *pStage;
 	cullType_t cull;
 	int abs_light;
+	int stage, bundle;
 
-	if ( tess.shader->lightingStage < 0 )
+	stage = R_GetDlightStage( tess.shader, &bundle );
+	if ( stage < 0 )
 		return;
 
-	pStage = tess.xstages[ tess.shader->lightingStage ];
+	pStage = tess.xstages[ stage ];
 
 	// we may need to update programs for fog transitions
 	if ( tess.dlightUpdateParams ) {
@@ -1388,18 +1582,18 @@ void VK_LightingPass( void )
 		pipeline = vk.dlight_pipelines_x[cull][tess.shader->polygonOffset][fog_stage][abs_light];
 
 	GL_SelectTexture( 0 );
-	R_BindAnimatedImage( &pStage->bundle[ tess.shader->lightingBundle ] );
+	R_BindAnimatedImage( &pStage->bundle[ bundle ] );
 
 #ifdef USE_VBO
 	if ( tess.vboIndex == 0 )
 #endif
 	{
-		R_ComputeTexCoords( tess.shader->lightingBundle, &pStage->bundle[ tess.shader->lightingBundle ] );
+		R_ComputeTexCoords( bundle, &pStage->bundle[ bundle ] );
 	}
 
 	vk_bind_pipeline( pipeline );
 	vk_bind_index();
-	vk_bind_lighting( tess.shader->lightingStage, tess.shader->lightingBundle );
+	vk_bind_lighting( stage, bundle );
 	vk_draw_geometry( tess.depthRange, qtrue );
 }
 #endif // USE_PMLIGHT
@@ -1433,7 +1627,9 @@ void RB_StageIteratorGeneric( void )
 #endif
 
 #ifdef USE_FOG_COLLAPSE
-	fogCollapse = tess.fogNum && tess.shader->fogPass && tess.shader->fogCollapse;
+	fogCollapse = tess.fogNum && tess.shader->fogPass && tess.shader->fogCollapse &&
+		!( ( tr.refdef.rdflags & RDF_SNOOPERVIEW ) || tess.shader->noFog || !r_wolffog->integer ) &&
+		!( backEnd.refdef.rdflags & RDF_NOWORLDMODEL );
 #endif
 
 	// call shader function

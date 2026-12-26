@@ -344,7 +344,7 @@ void R_AddMDCSurfaces( trRefEntity_t *ent ) {
 	// set up lighting now that we know we aren't culled
 	//
 	if ( !personalModel || r_shadows->integer > 1 ) {
-		R_SetupEntityLighting( &tr.refdef, ent );
+		R_SetupEntityLighting( &tr.refdef, ent, qfalse );
 	}
 
 #ifdef USE_PMLIGHT
@@ -353,6 +353,8 @@ void R_AddMDCSurfaces( trRefEntity_t *ent ) {
 		R_TransformDlights( tr.viewParms.num_dlights, tr.viewParms.dlights, &tr.orientation );
 		for ( n = 0; n < tr.viewParms.num_dlights; n++ ) {
 			dl = &tr.viewParms.dlights[ n ];
+			if ( dl->flags & REF_DIRECTED_DLIGHT )
+				continue; // directed models stay on entity lighting
 			if ( !R_LightCullBounds( dl, bounds[0], bounds[1] ) ) 
 				dlights[ numDlights++ ] = dl;
 		}
@@ -451,7 +453,7 @@ void R_AddMDCSurfaces( trRefEntity_t *ent ) {
 		}
 
 #ifdef USE_PMLIGHT
-		if ( numDlights && shader->lightingStage >= 0 ) {
+		if ( numDlights && R_ShaderCanDlight( shader ) ) {
 			for ( n = 0; n < numDlights; n++ ) {
 				dl = dlights[n];
 				tr.light = dl;

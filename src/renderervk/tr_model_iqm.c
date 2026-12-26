@@ -965,12 +965,13 @@ qboolean R_LoadIQM( model_t *mod, void *buffer, int filesize, const char *mod_na
 R_CullIQM
 =============
 */
-static int R_CullIQM( iqmData_t *data, trRefEntity_t *ent ) {
-	vec3_t		bounds[2];
+static int R_CullIQM( iqmData_t *data, trRefEntity_t *ent, vec3_t bounds[] ) {
 	vec_t		*oldBounds, *newBounds;
 	int		i;
 
 	if (!data->bounds) {
+		bounds[0][0] = bounds[0][1] = bounds[0][2] = -8;
+		bounds[1][0] = bounds[1][1] = bounds[1][2] = 8;
 		tr.pc.c_box_cull_md3_clip++;
 		return CULL_CLIP;
 	}
@@ -1056,6 +1057,7 @@ Add all surfaces of this model
 =================
 */
 void R_AddIQMSurfaces( trRefEntity_t *ent ) {
+	vec3_t			bounds[2];
 	iqmData_t		*data;
 	srfIQModel_t		*surface;
 	int			i, j;
@@ -1064,6 +1066,12 @@ void R_AddIQMSurfaces( trRefEntity_t *ent ) {
 	int			fogNum;
 	shader_t		*shader;
 	skin_t			*skin;
+#ifdef USE_PMLIGHT
+	dlight_t		*dl;
+	int			n;
+	dlight_t		*dlights[ ARRAY_LEN( backEndData->dlights ) ];
+	int			numDlights;
+#endif
 
 	data = tr.currentModel->model.iqm;
 	surface = data->surfaces;
@@ -1097,7 +1105,7 @@ void R_AddIQMSurfaces( trRefEntity_t *ent ) {
 	// cull the entire model if merged bounding box of both frames
 	// is outside the view frustum.
 	//
-	cull = R_CullIQM ( data, ent );
+	cull = R_CullIQM ( data, ent, bounds );
 	if ( cull == CULL_OUT ) {
 		return;
 	}
@@ -1106,8 +1114,22 @@ void R_AddIQMSurfaces( trRefEntity_t *ent ) {
 	// set up lighting now that we know we aren't culled
 	//
 	if ( !personalModel || r_shadows->integer > 1 ) {
-		R_SetupEntityLighting( &tr.refdef, ent );
+		R_SetupEntityLighting( &tr.refdef, ent, qfalse );
 	}
+
+#ifdef USE_PMLIGHT
+	numDlights = 0;
+	if ( R_GetDlightMode() >= 2 && ( !personalModel || tr.viewParms.portalView != PV_NONE ) ) {
+		R_TransformDlights( tr.viewParms.num_dlights, tr.viewParms.dlights, &tr.orientation );
+		for ( n = 0; n < tr.viewParms.num_dlights; n++ ) {
+			dl = &tr.viewParms.dlights[ n ];
+			if ( dl->flags & REF_DIRECTED_DLIGHT )
+				continue; // directed models stay on entity lighting
+			if ( !R_LightCullBounds( dl, bounds[0], bounds[1] ) )
+				dlights[ numDlights++ ] = dl;
+		}
+	}
+#endif
 
 	//
 	// see if we are in a fog volume
@@ -1157,6 +1179,16 @@ void R_AddIQMSurfaces( trRefEntity_t *ent ) {
 			R_AddDrawSurf( (void *)surface, shader, fogNum, 0 );
 			tr.needScreenMap |= shader->hasScreenMap;
 		}
+
+#ifdef USE_PMLIGHT
+		if ( numDlights && R_ShaderCanDlight( shader ) ) {
+			for ( n = 0; n < numDlights; n++ ) {
+				dl = dlights[n];
+				tr.light = dl;
+				R_AddLitSurf( (void *)surface, shader, fogNum );
+			}
+		}
+#endif
 
 		surface++;
 	}

@@ -2794,6 +2794,52 @@ static void FindLightingBundle( void )
 		}
 	}
 }
+
+
+/*
+====================
+R_GetDlightStage
+
+Returns the stage/bundle used by the per-pixel dlight pass. Falls back to the
+first drawable stage for model shaders that never got a lighting stage because
+they have no lightmap stage.
+====================
+*/
+int R_GetDlightStage( const shader_t *dl_shader, int *bundle )
+{
+	int i;
+
+	if ( dl_shader->lightingStage >= 0 ) {
+		*bundle = dl_shader->lightingBundle;
+		return dl_shader->lightingStage;
+	}
+
+	if ( dl_shader->isSky || ( dl_shader->surfaceFlags & ( SURF_NODLIGHT | SURF_SKY ) ) ) {
+		return -1;
+	}
+
+	if ( dl_shader->sort == SS_ENVIRONMENT || dl_shader->sort >= SS_FOG ) {
+		return -1;
+	}
+
+	for ( i = 0; i < dl_shader->numUnfoggedPasses; i++ ) {
+		const shaderStage_t *st = dl_shader->stages[i];
+		if ( st && st->active && !st->bundle[0].isLightmap && st->bundle[0].image[0] ) {
+			*bundle = 0;
+			return i;
+		}
+	}
+
+	return -1;
+}
+
+
+qboolean R_ShaderCanDlight( const shader_t *dl_shader )
+{
+	int bundle;
+
+	return R_GetDlightStage( dl_shader, &bundle ) >= 0 ? qtrue : qfalse;
+}
 #endif // USE_PMLIGHT
 
 
@@ -3564,7 +3610,7 @@ static shader_t *FinishShader( void ) {
 #ifdef USE_VULKAN
 
 #ifdef USE_FOG_COLLAPSE
-	if ( vk.maxBoundDescriptorSets >= 6 && !(shader.contentFlags & CONTENTS_FOG) && shader.fogPass != FP_NONE ) {
+	if ( vk.maxBoundDescriptorSets >= 6 && !shader.noFog && !(shader.contentFlags & CONTENTS_FOG) && shader.fogPass != FP_NONE ) {
 		fogCollapse = qtrue;
 		if ( stage == 1 ) {
 			// we can always fog-collapse single-stage shaders
@@ -3904,6 +3950,14 @@ static shader_t *FinishShader( void ) {
 				}
 			}
 		}
+	}
+
+	// precompute the per-stage runtime fog enable used by the backend
+	for ( i = 0; i < shader.numUnfoggedPasses; i++ ) {
+		if ( !stages[i].active ) {
+			continue;
+		}
+		stages[i].fogEnabled = ( !shader.noFog || stages[i].isFogged );
 	}
 
 	// determine which stage iterator function is appropriate

@@ -53,6 +53,7 @@ typedef enum {
 	TYPE_COLOR_WHITE,
 	TYPE_COLOR_GREEN,
 	TYPE_COLOR_RED,
+	TYPE_COLOR_DEBUG,
 	TYPE_FOG_ONLY,
 	TYPE_DOT,
 
@@ -289,6 +290,7 @@ void vk_bind_index( void );
 void vk_bind_index_ext( const int numIndexes, const uint32_t*indexes );
 void vk_bind_geometry( uint32_t flags );
 void vk_bind_lighting( int stage, int bundle );
+qboolean vk_prepare_geometry_draw( Vk_Depth_Range depth_range );
 void vk_draw_geometry( Vk_Depth_Range depth_range, qboolean indexed );
 
 void vk_read_pixels( byte* buffer, uint32_t width, uint32_t height ); // screenshots
@@ -297,6 +299,7 @@ void vk_set_clearcolor( void );
 
 qboolean vk_alloc_vbo( const byte *vbo_data, int vbo_size );
 void vk_update_mvp( const float *m );
+void vk_update_debug_color( const vec4_t color );
 
 uint32_t vk_tess_index( uint32_t numIndexes, const void *src );
 void vk_bind_index_buffer( VkBuffer buffer, uint32_t offset );
@@ -313,6 +316,7 @@ const char *vk_format_string( VkFormat format );
 
 void VBO_PrepareQueues( void );
 void VBO_RenderIBOItems( void );
+void VBO_RenderSoftItems( void );
 void VBO_ClearQueue( void );
 
 typedef struct vk_tess_s {
@@ -525,6 +529,7 @@ typedef struct {
 			VkShaderModule fixed[2][2];  // tx[0,1], fog[0,1]
 			VkShaderModule ent[1][2];    // tx[0], fog[0,1]
 			VkShaderModule light[2][2];  // linear[0,1] fog[0,1]
+			VkShaderModule light_dir[2]; // fog[0,1]
 		} frag;
 
 		VkShaderModule color_fs;
@@ -583,10 +588,11 @@ typedef struct {
 #endif
 
 	// debug visualization pipelines
-	// dim 0 is normal debug and mirror
-	// dim 1 is r_trisMode 0 vs 1
-	// dim 2 is r_trisColor full opaque vs alpha value is < 1.f 
-	uint32_t tris_debug_pipelines[2][2][2];
+	// dim 0 is cullType (CT_FRONT_SIDED, CT_BACK_SIDED, CT_TWO_SIDED)
+	// dim 1 is normal vs mirror
+	// dim 2 is r_trisMode 0 vs 1
+	// dim 3 is r_trisColor full opaque vs alpha value is < 1.f
+	uint32_t tris_debug_pipelines[3][2][2][2];
 
 #if 0
 	uint32_t tris_debug_pipeline;

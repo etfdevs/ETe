@@ -488,6 +488,16 @@ void RE_BeginFrame( stereoFrame_t stereoFrame ) {
 	tr.frameCount++;
 	tr.frameSceneNum = 0;
 
+	// refresh cached debug colors when their cvars change
+	if ( r_trisColor->modified ) {
+		R_SetTrisColor();
+		r_trisColor->modified = qfalse;
+	}
+	if ( r_clear->modified ) {
+		R_SetClearColor();
+		r_clear->modified = qfalse;
+	}
+
 #ifndef USE_BUFFER_CLEAR
 	if ( r_fastsky->modified && vk.clearAttachment ) {
 #else

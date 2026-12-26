@@ -138,6 +138,7 @@ typedef struct {
 	float brightness;
 #ifdef USE_PMLIGHT
 	vec3_t		shadowLightDir;	// normalized direction towards light
+	qboolean	shadowLightDirValid;
 #endif
 	qboolean	intShaderTime;
 } trRefEntity_t;
@@ -388,6 +389,7 @@ typedef struct {
 
 	qboolean		isDetail;
 	qboolean		isFogged;              // used only for shaders that have fog disabled, so we can enable it for individual stages
+	qboolean		fogEnabled;            // precomputed: this stage receives runtime fog
 	qboolean		depthFragment;
 
 #ifdef USE_VULKAN
@@ -1534,6 +1536,9 @@ typedef struct {
 	compressionState_t		allowCompress; // temporary variable for shader parsing
 
 	vec4_t					clearColor;
+	vec4_t					clearColorDebug;
+	qboolean				clearDebugEnabled;
+	vec4_t					trisColor;
 } trGlobals_t;
 
 
@@ -1641,7 +1646,7 @@ extern	cvar_t	*r_lightmap;					// render lightmaps only
 
 extern	cvar_t	*r_showtris;					// enables wireframe rendering of the world
 extern	cvar_t	*r_trisMode;
-extern	cvar_t	*r_trisColor;					// enables modifying of the wireframe colour (in 0xRRGGBB[AA] format, alpha defaults to FF)
+extern	cvar_t	*r_trisColor;					// wireframe colour: 0xRRGGBB[AA] or "r g b [a]" (0..1)
 extern	cvar_t	*r_showsky;						// forces sky in front of all surfaces
 extern	cvar_t	*r_shownormals;					// draws wireframe normals
 extern	cvar_t	*r_normallength;                 // length of the normals
@@ -1941,6 +1946,7 @@ void RB_ShowImages( void );
 void RB_DrawBounds( vec3_t mins, vec3_t maxs ); // ydnar
 
 void R_SetTrisColor( void );
+void R_SetClearColor( void );
 
 /*
 ============================================================
@@ -1980,7 +1986,7 @@ LIGHTS
 void R_TransformDlights( int count, dlight_t *dl, orientationr_t *orientation );
 //void R_CullDlights( void );
 void R_DlightBmodel( bmodel_t *bmodel );
-void R_SetupEntityLighting( const trRefdef_t *refdef, trRefEntity_t *ent );
+void R_SetupEntityLighting( const trRefdef_t *refdef, trRefEntity_t *ent, qboolean skipDlights );
 int R_LightForPoint( vec3_t point, vec3_t ambientLight, vec3_t directedLight, vec3_t lightDir );
 
 #ifdef USE_PMLIGHT
@@ -1988,6 +1994,12 @@ void VK_LightingPass( void );
 void VK_DisableGLFog( void );
 void VK_ResetGLFogState( void );
 qboolean R_LightCullBounds( const dlight_t* dl, const vec3_t mins, const vec3_t maxs );
+int R_GetDlightStage( const shader_t *dl_shader, int *bundle );
+qboolean R_ShaderCanDlight( const shader_t *dl_shader );
+float R_GetDlightRadius( const dlight_t *dl );
+float R_GetDlightIntensity( const dlight_t *dl );
+void R_GetDlightColor( const dlight_t *dl, vec3_t color );
+int R_GetDlightMode( void );
 #endif // USE_PMLIGHT
 
 void R_DrawElements( int numIndexes, const glIndex_t *indexes );

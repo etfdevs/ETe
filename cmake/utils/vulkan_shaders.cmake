@@ -142,6 +142,10 @@ function(_vulkan_shader_add_template_variants)
         "-DUSE_LINE" "vk.modules.frag.light[1][0]")
     _vulkan_shader_add_task("frag_light_line_fog" "light_frag.tmpl" "frag"
         "-DUSE_LINE -DUSE_FOG" "vk.modules.frag.light[1][1]")
+    _vulkan_shader_add_task("frag_light_dir" "light_frag.tmpl" "frag"
+        "-DUSE_DIRECTED" "vk.modules.frag.light_dir[0]")
+    _vulkan_shader_add_task("frag_light_dir_fog" "light_frag.tmpl" "frag"
+        "-DUSE_DIRECTED -DUSE_FOG" "vk.modules.frag.light_dir[1]")
 
     _vulkan_shader_add_task("vert_light_dir" "light_vert.tmpl" "vert"
         "-DUSE_DIRECTED" "vk.modules.vert.light_dir[0]")
