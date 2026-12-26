@@ -65,7 +65,6 @@ static void R_CalcShadowEdges( void ) {
 	int		c, c2;
 	int		j, k;
 	int		i2;
-	color4ub_t *colors;
 
 	tess.numIndexes = 0;
 
@@ -119,12 +118,6 @@ static void R_CalcShadowEdges( void ) {
 
 #ifdef USE_VULKAN
 	tess.numVertexes *= 2;
-
-	colors = &tess.svars.colors[0][0]; // we need at least 2x SHADER_MAX_VERTEXES there
-
-	for ( i = 0; i < tess.numVertexes; i++ ) {
-		Vector4Set( colors[i].rgba, 50, 50, 50, 255 );
-	}
 #endif
 }
 
@@ -212,8 +205,6 @@ void RB_ShadowTessEnd( void ) {
 
 	// draw the silhouette edges
 #ifdef USE_VULKAN
-	GL_Bind( tr.whiteImage );
-
 	// mirrors have the culling order reversed
 	if ( backEnd.viewParms.portalView == PV_MIRROR ) {
 		pipeline[0] = vk.shadow_volume_pipelines[0][1];
@@ -225,7 +216,7 @@ void RB_ShadowTessEnd( void ) {
 	}
 	vk_bind_pipeline( pipeline[0] ); // back-sided
 	vk_bind_index();
-	vk_bind_geometry( TESS_XYZ | TESS_RGBA0 );
+	vk_bind_geometry( TESS_XYZ );
 	vk_draw_geometry( DEPTH_RANGE_NORMAL, qtrue );
 	vk_bind_pipeline( pipeline[1] ); // front-sided
 	vk_draw_geometry( DEPTH_RANGE_NORMAL, qtrue );
@@ -292,6 +283,7 @@ overlap and double darken.
 void RB_ShadowFinish( void ) {
 #ifdef USE_VULKAN
 	float tmp[16];
+	vec4_t shadow_color = { 0.6f, 0.6f, 0.6f, 1.0f };
 	int i;
 #endif
 	static const vec3_t verts[4] = {
@@ -315,12 +307,9 @@ void RB_ShadowFinish( void ) {
 	}
 
 #ifdef USE_VULKAN
-	GL_Bind( tr.whiteImage );
-
 	for ( i = 0; i < 4; i++ )
 	{
 		VectorCopy( verts[i], tess.xyz[i] );
-		Vector4Set( tess.svars.colors[0][i].rgba, 153, 153, 153, 255 );
 	}
 
 	tess.numVertexes = 4;
@@ -337,7 +326,8 @@ void RB_ShadowFinish( void ) {
 
 	vk_update_mvp( NULL );
 
-	vk_bind_geometry( TESS_XYZ | TESS_RGBA0 /*| TESS_ST0 */ );
+	vk_bind_geometry( TESS_XYZ );
+	vk_update_debug_color( shadow_color );
 	vk_draw_geometry( DEPTH_RANGE_NORMAL, qfalse );
 
 	Com_Memcpy( vk_world.modelview_transform, tmp, 64 );

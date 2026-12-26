@@ -414,7 +414,6 @@ void R_AddAnimSurfaces( trRefEntity_t *ent ) {
 		// stencil shadows can't do personal models unless I polyhedron clip
 		if ( !personalModel
 			 && r_shadows->integer == 2
-			 && fogNum == 0
 			 && !( ent->e.renderfx & ( RF_NOSHADOW | RF_DEPTHHACK ) )
 			 && shader->sort == SS_OPAQUE ) {
 			R_AddDrawSurf( (void *)surface, tr.shadowShader, 0, 0 );
@@ -422,7 +421,6 @@ void R_AddAnimSurfaces( trRefEntity_t *ent ) {
 
 		// projection shadows work fine with personal models
 		if ( r_shadows->integer == 3
-			 && fogNum == 0
 			 && ( ent->e.renderfx & RF_SHADOW_PLANE )
 			 && shader->sort == SS_OPAQUE ) {
 			R_AddDrawSurf( (void *)surface, tr.projectionShadowShader, 0, 0 );

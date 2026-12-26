@@ -432,6 +432,26 @@ void R_MDM_AddAnimSurfaces( trRefEntity_t *ent ) {
 			shader = R_GetShaderByHandle( surface->shaderIndex );
 		}
 
+		// stencil shadows can't do personal models unless I polyhedron clip
+		if ( !personalModel
+			 && r_shadows->integer == 2
+			 && !( ent->e.renderfx & ( RF_NOSHADOW | RF_DEPTHHACK ) )
+			 && shader->sort == SS_OPAQUE ) {
+			R_AddDrawSurf( (void *)surface, tr.shadowShader, 0, 0 );
+		}
+
+		// projection shadows work fine with personal models
+		if ( r_shadows->integer == 3
+			 && ( ent->e.renderfx & RF_SHADOW_PLANE )
+			 && shader->sort == SS_OPAQUE ) {
+			R_AddDrawSurf( (void *)surface, tr.projectionShadowShader, 0, 0 );
+		}
+
+		// for testing polygon shadows (on /all/ models)
+		if ( r_shadows->integer == 4 ) {
+			R_AddDrawSurf( (void *)surface, tr.projectionShadowShader, 0, 0 );
+		}
+
 		// don't add third_person objects if not viewing through a portal
 		if ( !personalModel ) {
 			R_AddDrawSurf( (void *)surface, shader, fogNum, 0 );
@@ -773,9 +793,7 @@ static void R_CalcBone( const int torsoParent, const refEntity_t *refent, int bo
 	if ( thisBoneInfo->torsoWeight ) {
 		cTBonePtr = &cBoneListTorso[boneNum];
 		isTorso = qtrue;
-		if ( thisBoneInfo->torsoWeight == 1.0f ) {
-			fullTorso = qtrue;
-		}
+		fullTorso = ( thisBoneInfo->torsoWeight == 1.0f ) ? qtrue : qfalse;
 	} else {
 		isTorso = qfalse;
 		fullTorso = qfalse;
@@ -918,9 +936,7 @@ static void R_CalcBoneLerp( const int torsoParent, const refEntity_t *refent, in
 		cTBonePtr = &cBoneListTorso[boneNum];
 		cOldTBonePtr = &cOldBoneListTorso[boneNum];
 		isTorso = qtrue;
-		if ( thisBoneInfo->torsoWeight == 1.0f ) {
-			fullTorso = qtrue;
-		}
+		fullTorso = ( thisBoneInfo->torsoWeight == 1.0f ) ? qtrue : qfalse;
 	} else {
 		isTorso = qfalse;
 		fullTorso = qfalse;
@@ -1109,8 +1125,8 @@ static void R_CalcBoneLerp( const int torsoParent, const refEntity_t *refent, in
 			ingles[ 2 ] = 0;
 			LocalIngleVector( ingles, v2 );         // new
 
-			ingles[ 0 ] = sh[ 0 ];
-			ingles[ 1 ] = sh[ 1 ];
+			ingles[ 0 ] = sh2[ 0 ];
+			ingles[ 1 ] = sh2[ 1 ];
 			ingles[ 2 ] = 0;
 			LocalIngleVector( ingles, vec );        // old
 			#endif
@@ -1245,7 +1261,7 @@ static void R_CalcBones( const refEntity_t *refent, int *boneList, int numBones 
 		frontlerp = 1.0f - backlerp;
 	}
 
-	if ( refent->oldTorsoFrame == refent->torsoFrame && refent->oldTorsoFrameModel == refent->oldframeModel ) {
+	if ( refent->oldTorsoFrame == refent->torsoFrame && refent->oldTorsoFrameModel == refent->torsoFrameModel ) {
 		torsoBacklerp = 0;
 		torsoFrontlerp = 1;
 	} else {

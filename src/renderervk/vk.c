@@ -4207,7 +4207,7 @@ static void vk_alloc_persistent_pipelines( void )
 		Com_Memset(&def, 0, sizeof(def));
 		def.polygon_offset = qfalse;
 		def.state_bits = 0;
-		def.shader_type = TYPE_SIGNLE_TEXTURE;
+		def.shader_type = TYPE_COLOR_BLACK;
 		def.shadow_phase = SHADOW_EDGES;
 
 		for (i = 0; i < 2; i++) {
@@ -4220,10 +4220,10 @@ static void vk_alloc_persistent_pipelines( void )
 	}
 	{
 		Com_Memset( &def, 0, sizeof( def ) );
-		def.face_culling = CT_FRONT_SIDED;
+		def.face_culling = CT_TWO_SIDED;
 		def.polygon_offset = qfalse;
 		def.state_bits = GLS_DEPTHMASK_TRUE | GLS_SRCBLEND_DST_COLOR | GLS_DSTBLEND_ZERO;
-		def.shader_type = TYPE_SIGNLE_TEXTURE;
+		def.shader_type = TYPE_COLOR_DEBUG;
 		def.mirror = qfalse;
 		def.shadow_phase = SHADOW_FS_QUAD;
 		def.primitives = TRIANGLE_STRIP;
@@ -8200,7 +8200,7 @@ VkPipeline create_pipeline( const Vk_Pipeline_Def *def, renderPass_t renderPassI
 		depth_stencil_state.front.depthFailOp = VK_STENCIL_OP_KEEP;
 		depth_stencil_state.front.compareOp = VK_COMPARE_OP_NOT_EQUAL;
 		depth_stencil_state.front.compareMask = 255;
-		depth_stencil_state.front.writeMask = 255;
+		depth_stencil_state.front.writeMask = 0;
 		depth_stencil_state.front.reference = 0;
 
 		depth_stencil_state.back = depth_stencil_state.front;
