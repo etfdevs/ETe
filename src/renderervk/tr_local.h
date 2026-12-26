@@ -640,7 +640,7 @@ typedef struct image_s {
 	VkImage		handle;
 	VkImageView	view;
 	// Descriptor set that contains single descriptor used to access the given image.
-	// It is updated only once during image initialization.
+	// Replaced together with the image storage when the image is recreated.
 	VkDescriptorSet descriptor;
 #else
 	GLuint		texnum;				// gl texture binding

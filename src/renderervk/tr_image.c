@@ -152,6 +152,7 @@ void GL_TextureMode( const char *string ) {
 		return;
 	}
 	vk_wait_idle();
+	vk_flush_pending_frees( qtrue );
 	vk_destroy_samplers();
 
 	vk.samplers.filter_min = gl_filter_min;

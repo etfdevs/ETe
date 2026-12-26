@@ -14,6 +14,9 @@
 #define VK_PIPELINE_KEYS_MAX 1024
 #define MAX_VK_PIPELINES (((1024 + 128) * 2) + VK_PIPELINE_KEYS_MAX)
 
+#define VK_PENDING_FREE_MAX 512
+#define VK_DESCRIPTOR_POOL_HEADROOM 256
+
 #define VERTEX_BUFFER_SIZE     (4 * 1024 * 1024)  /* by default */
 #define VERTEX_BUFFER_SIZE_HI  (8 * 1024 * 1024)
 
@@ -199,6 +202,14 @@ typedef struct VK_Pipeline {
 	VkPipeline handle[ RENDER_PASS_COUNT ];
 } VK_Pipeline_t;
 
+// image/view/descriptor resources waiting for the frames that used them to finish
+typedef struct {
+	VkImage image;
+	VkImageView view;
+	VkDescriptorSet descriptor;
+	uint64_t hold_serial;
+} Vk_Pending_Free;
+
 // serializable pipeline key used for startup prewarming
 typedef struct {
 	uint32_t shader_type;
@@ -278,9 +289,11 @@ void vk_queue_wait_idle( void );
 // Resources allocation.
 //
 void vk_create_image( image_t *image, int width, int height, int mip_levels );
+void vk_flush_pending_frees( qboolean force );
 void vk_upload_image_data( image_t *image, int x, int y, int width, int height, int miplevels, byte *pixels, int size, qboolean update );
 void vk_update_descriptor_set( image_t *image, qboolean mipmap );
 void vk_destroy_image_resources( VkImage *image, VkImageView *imageView );
+void vk_retire_image_resources( VkImage *image, VkImageView *imageView, VkDescriptorSet *descriptor );
 void vk_update_attachment_descriptors( void );
 void vk_destroy_samplers( void );
 
@@ -348,6 +361,7 @@ typedef struct vk_tess_s {
 #endif
 	VkFence rendering_finished_fence;
 	qboolean waitForFence;
+	uint64_t submit_serial;
 
 	VkBuffer vertex_buffer;
 	byte *vertex_buffer_ptr; // pointer to mapped vertex buffer
@@ -540,6 +554,8 @@ typedef struct {
 		uint64_t upload_bytes;
 		uint32_t upload_batches;
 		uint32_t upload_waits;
+		uint32_t deferred_frees;
+		uint32_t pending_free_max;
 	} stats;
 
 	//
@@ -656,6 +672,11 @@ typedef struct {
 	VkPipeline bloom_blend_pipeline;
 
 	uint32_t frame_count;
+	uint64_t frame_serial;
+	uint64_t completed_frame_serial;
+	qboolean frame_recording;
+	Vk_Pending_Free pendingFree[ VK_PENDING_FREE_MAX ];
+	uint32_t numPendingFree;
 	qboolean active;
 	qboolean wideLines;
 	qboolean samplerAnisotropy;

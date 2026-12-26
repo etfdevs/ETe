@@ -18,7 +18,8 @@ Renderer-side support for the client-owned Nuklear UI.
 
 UI textures are plain RGBA Vulkan images owned by this file. They are not
 registered in the world image hash, so replacing the font atlas/cursor (for
-example after changing the UI scale) can delete the old textures immediately.
+example after changing the UI scale) can retire the old textures and free them
+once frames still using them have completed.
 
 The client hands the renderer a renderer-agnostic indexed triangle batch with
 per-command texture and scissor rectangles. Drawing uses the generic
@@ -50,23 +51,18 @@ uint32_t VK_PushUniform( const vkUniform_t *uniform );
 ==============
 R_UI_DestroyTextureSlot
 
-Destroys the Vulkan image/view for a slot. The descriptor set is kept so the
-same slot can be reused without exhausting the descriptor pool; the caller
-must make sure the GPU is idle first.
+Retires the Vulkan image/view/descriptor for a slot. The GPU may still be
+referencing them from a frame in flight, so they are destroyed later.
 ==============
 */
 static void R_UI_DestroyTextureSlot( uiTexture_t *slot ) {
-	if ( slot->image.handle == VK_NULL_HANDLE && slot->image.view == VK_NULL_HANDLE ) {
+	if ( slot->image.handle == VK_NULL_HANDLE && slot->image.view == VK_NULL_HANDLE &&
+		slot->image.descriptor == VK_NULL_HANDLE ) {
 		slot->active = qfalse;
 		return;
 	}
 
-	if ( vk.device != VK_NULL_HANDLE ) {
-		vk_destroy_image_resources( &slot->image.handle, &slot->image.view );
-	} else {
-		slot->image.handle = VK_NULL_HANDLE;
-		slot->image.view = VK_NULL_HANDLE;
-	}
+	vk_retire_image_resources( &slot->image.handle, &slot->image.view, &slot->image.descriptor );
 
 	slot->active = qfalse;
 }
@@ -81,19 +77,6 @@ bumps the generation so the client re-uploads the font atlas and cursor.
 */
 void R_UI_Init( void ) {
 	int i;
-	qboolean any = qfalse;
-
-	for ( i = 0; i < MAX_UI_TEXTURES; i++ ) {
-		if ( s_uiTextures[i].image.handle != VK_NULL_HANDLE ||
-			s_uiTextures[i].image.view != VK_NULL_HANDLE ) {
-			any = qtrue;
-			break;
-		}
-	}
-
-	if ( any && vk.device != VK_NULL_HANDLE ) {
-		vk_wait_idle();
-	}
 
 	for ( i = 0; i < MAX_UI_TEXTURES; i++ ) {
 		R_UI_DestroyTextureSlot( &s_uiTextures[i] );
@@ -120,23 +103,9 @@ required because UI images are not part of tr.images[].
 */
 void R_UI_Shutdown( void ) {
 	int i;
-	qboolean any = qfalse;
-
-	for ( i = 0; i < MAX_UI_TEXTURES; i++ ) {
-		if ( s_uiTextures[i].image.handle != VK_NULL_HANDLE ||
-			s_uiTextures[i].image.view != VK_NULL_HANDLE ) {
-			any = qtrue;
-			break;
-		}
-	}
-
-	if ( any && vk.device != VK_NULL_HANDLE ) {
-		vk_wait_idle();
-	}
 
 	for ( i = 0; i < MAX_UI_TEXTURES; i++ ) {
 		R_UI_DestroyTextureSlot( &s_uiTextures[i] );
-		// The descriptor pool is reset by vk_release_resources().
 		Com_Memset( &s_uiTextures[i], 0, sizeof( s_uiTextures[i] ) );
 	}
 
@@ -154,7 +123,6 @@ the shader/image hashes and can be destroyed individually.
 */
 qhandle_t RE_CreateUITexture( const char *name, const byte *rgba, int width, int height ) {
 	uiTexture_t *slot;
-	VkDescriptorSet descriptor;
 	int i;
 
 	if ( !tr.registered || !rgba || width <= 0 || height <= 0 ) {
@@ -173,16 +141,8 @@ qhandle_t RE_CreateUITexture( const char *name, const byte *rgba, int width, int
 	}
 
 	slot = &s_uiTextures[i];
-	if ( slot->image.handle != VK_NULL_HANDLE || slot->image.view != VK_NULL_HANDLE ) {
-		if ( vk.device != VK_NULL_HANDLE ) {
-			vk_wait_idle();
-		}
-		R_UI_DestroyTextureSlot( slot );
-	}
-
-	descriptor = slot->image.descriptor;
+	R_UI_DestroyTextureSlot( slot );
 	Com_Memset( &slot->image, 0, sizeof( slot->image ) );
-	slot->image.descriptor = descriptor;
 
 	Q_strncpyz( slot->name, ( name && name[0] ) ? name : "*ui", sizeof( slot->name ) );
 	slot->image.imgName = slot->name;
@@ -221,9 +181,6 @@ void RE_DestroyUITexture( qhandle_t handle ) {
 		return;
 	}
 
-	if ( vk.device != VK_NULL_HANDLE ) {
-		vk_wait_idle();
-	}
 	R_UI_DestroyTextureSlot( slot );
 }
 

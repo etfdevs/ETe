@@ -1126,6 +1126,103 @@ static void allocate_and_bind_image_memory(VkImage image) {
 }
 
 
+void vk_flush_pending_frees( qboolean force )
+{
+	uint32_t i, kept;
+
+	if ( vk.device == VK_NULL_HANDLE || vk.numPendingFree == 0 )
+		return;
+
+	kept = 0;
+	for ( i = 0; i < vk.numPendingFree; i++ ) {
+		Vk_Pending_Free *entry = &vk.pendingFree[i];
+
+		if ( force || entry->hold_serial <= vk.completed_frame_serial ) {
+			if ( entry->descriptor != VK_NULL_HANDLE && vk.descriptor_pool != VK_NULL_HANDLE ) {
+				qvkFreeDescriptorSets( vk.device, vk.descriptor_pool, 1, &entry->descriptor );
+			}
+			if ( entry->view != VK_NULL_HANDLE ) {
+				qvkDestroyImageView( vk.device, entry->view, NULL );
+			}
+			if ( entry->image != VK_NULL_HANDLE ) {
+				qvkDestroyImage( vk.device, entry->image, NULL );
+			}
+			Com_Memset( entry, 0, sizeof( *entry ) );
+		} else {
+			if ( kept != i ) {
+				vk.pendingFree[kept] = *entry;
+			}
+			kept++;
+		}
+	}
+
+	vk.numPendingFree = kept;
+}
+
+
+static void vk_queue_pending_free( VkImage image, VkImageView view, VkDescriptorSet descriptor )
+{
+	Vk_Pending_Free *entry;
+
+	if ( image == VK_NULL_HANDLE && view == VK_NULL_HANDLE && descriptor == VK_NULL_HANDLE )
+		return;
+
+	if ( vk.numPendingFree >= VK_PENDING_FREE_MAX ) {
+		// Reclaim resources retired by already completed frames.
+		vk_wait_idle();
+		if ( vk.numPendingFree >= VK_PENDING_FREE_MAX ) {
+			if ( !vk.frame_recording ) {
+				vk_flush_pending_frees( qtrue );
+			} else {
+				ri.Error( ERR_DROP, "Vulkan: pending resource free queue overflow" );
+				return;
+			}
+		}
+	}
+
+	entry = &vk.pendingFree[ vk.numPendingFree++ ];
+	entry->image = image;
+	entry->view = view;
+	entry->descriptor = descriptor;
+	// +1 also covers work recorded into the current (not yet submitted) frame
+	entry->hold_serial = vk.frame_serial + 1;
+
+	vk.stats.deferred_frees++;
+	if ( vk.numPendingFree > vk.stats.pending_free_max ) {
+		vk.stats.pending_free_max = vk.numPendingFree;
+	}
+}
+
+
+void vk_retire_image_resources( VkImage *image, VkImageView *imageView, VkDescriptorSet *descriptor )
+{
+	VkImage oldImage = VK_NULL_HANDLE;
+	VkImageView oldView = VK_NULL_HANDLE;
+	VkDescriptorSet oldDescriptor = VK_NULL_HANDLE;
+
+	if ( image != NULL ) {
+		oldImage = *image;
+		*image = VK_NULL_HANDLE;
+	}
+	if ( imageView != NULL ) {
+		oldView = *imageView;
+		*imageView = VK_NULL_HANDLE;
+	}
+	if ( descriptor != NULL ) {
+		oldDescriptor = *descriptor;
+		*descriptor = VK_NULL_HANDLE;
+	}
+
+	if ( oldImage == VK_NULL_HANDLE && oldView == VK_NULL_HANDLE && oldDescriptor == VK_NULL_HANDLE )
+		return;
+
+	if ( vk.device == VK_NULL_HANDLE )
+		return;
+
+	vk_queue_pending_free( oldImage, oldView, oldDescriptor );
+}
+
+
 static void vk_clean_staging_buffer( void )
 {
 	if ( vk.staging_buffer.handle != VK_NULL_HANDLE ) {
@@ -4943,7 +5040,7 @@ void vk_initialize( void )
 		uint32_t maxSets;
 
 		pool_size[0].type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-		pool_size[0].descriptorCount = MAX_DRAWIMAGES + 1 + 1 + 1 + VK_NUM_BLOOM_PASSES * 2; // color, screenmap, bloom descriptors
+		pool_size[0].descriptorCount = MAX_DRAWIMAGES + 1 + 1 + 1 + VK_NUM_BLOOM_PASSES * 2 + VK_DESCRIPTOR_POOL_HEADROOM; // color, screenmap, bloom descriptors and replaced images
 
 		pool_size[1].type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
 		pool_size[1].descriptorCount = NUM_COMMAND_BUFFERS;
@@ -4960,7 +5057,7 @@ void vk_initialize( void )
 
 		desc.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
 		desc.pNext = NULL;
-		desc.flags = 0;
+		desc.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
 		desc.maxSets = maxSets;
 		desc.poolSizeCount = ARRAY_LEN( pool_size );
 		desc.pPoolSizes = pool_size;
@@ -5294,6 +5391,11 @@ void vk_shutdown( refShutdownCode_t code )
 		goto __cleanup;
 	}
 
+	if ( vk.device != VK_NULL_HANDLE ) {
+		vk_wait_idle();
+		vk_flush_pending_frees( qtrue );
+	}
+
 	ri.Printf( PRINT_DEVELOPER, "...pipelines created: %i, total %.1f ms\n",
 		vk.pipeline_create_count, vk.pipeline_create_msec );
 
@@ -5453,6 +5555,9 @@ void vk_wait_idle( void )
 	vk_upload_discard();
 #endif
 	VK_CHECK( qvkDeviceWaitIdle( vk.device ) );
+
+	vk.completed_frame_serial = vk.frame_serial;
+	vk_flush_pending_frees( qfalse );
 }
 
 
@@ -5466,6 +5571,8 @@ void vk_release_resources( void ) {
 	int i, j;
 
 	vk_wait_idle();
+
+	vk_flush_pending_frees( qtrue );
 
 	for (i = 0; i < vk_world.num_image_chunks; i++)
 		qvkFreeMemory(vk.device, vk_world.image_chunks[i].memory, NULL);
@@ -5535,19 +5642,39 @@ static void record_buffer_memory_barrier(VkCommandBuffer cb, VkBuffer buffer, Vk
 }
 #endif
 
+static VkDescriptorSet vk_alloc_image_descriptor( void ) {
+	VkDescriptorSetAllocateInfo desc;
+	VkDescriptorSet descriptor = VK_NULL_HANDLE;
+	VkResult res;
+
+	desc.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+	desc.pNext = NULL;
+	desc.descriptorPool = vk.descriptor_pool;
+	desc.descriptorSetCount = 1;
+	desc.pSetLayouts = &vk.set_layout_sampler;
+
+	res = qvkAllocateDescriptorSets( vk.device, &desc, &descriptor );
+	if ( res != VK_SUCCESS ) {
+		// reclaim descriptors retired by completed frames and retry once
+		vk_wait_idle();
+		if ( !vk.frame_recording ) {
+			vk_flush_pending_frees( qtrue );
+		}
+		res = qvkAllocateDescriptorSets( vk.device, &desc, &descriptor );
+	}
+	VK_CHECK( res );
+
+	return descriptor;
+}
+
+
 void vk_create_image( image_t *image, int width, int height, int mip_levels ) {
 
 	VkFormat format = image->internalFormat;
 
-	if ( image->handle ) {
-		qvkDestroyImage( vk.device, image->handle, NULL );
-		image->handle = VK_NULL_HANDLE;
-	}
-
-	if ( image->view ) {
-		qvkDestroyImageView( vk.device, image->view, NULL );
-		image->view = VK_NULL_HANDLE;
-	}
+	// The previous image, view and descriptor may still be referenced by a
+	// frame in flight: detach them and let the GPU finish before destroying.
+	vk_retire_image_resources( &image->handle, &image->view, &image->descriptor );
 
 	// create image
 	{
@@ -5601,15 +5728,7 @@ void vk_create_image( image_t *image, int width, int height, int mip_levels ) {
 
 	// create associated descriptor set
 	if ( image->descriptor == VK_NULL_HANDLE ) {
-		VkDescriptorSetAllocateInfo desc;
-
-		desc.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
-		desc.pNext = NULL;
-		desc.descriptorPool = vk.descriptor_pool;
-		desc.descriptorSetCount = 1;
-		desc.pSetLayouts = &vk.set_layout_sampler;
-
-		VK_CHECK( qvkAllocateDescriptorSets( vk.device, &desc, &image->descriptor ) );
+		image->descriptor = vk_alloc_image_descriptor();
 	}
 
 	vk_update_descriptor_set( image, mip_levels > 1 ? qtrue : qfalse );
@@ -8346,7 +8465,12 @@ void vk_begin_frame( void )
 			}
 		}
 		VK_CHECK( qvkResetFences( vk.device, 1, &vk.cmd->rendering_finished_fence ) );
+		if ( vk.cmd->submit_serial > vk.completed_frame_serial ) {
+			vk.completed_frame_serial = vk.cmd->submit_serial;
+		}
 	}
+
+	vk_flush_pending_frees( qfalse );
 
 	if ( !ri.CL_IsMinimized() && !vk.cmd->swapchain_image_acquired ) {
 		qboolean retry = qfalse;
@@ -8373,6 +8497,7 @@ _retry:
 	begin_info.pInheritanceInfo = NULL;
 
 	VK_CHECK( qvkBeginCommandBuffer( vk.cmd->command_buffer, &begin_info ) );
+	vk.frame_recording = qtrue;
 
 	if ( vk.swapchain_images_inited[ vk.cmd->swapchain_image_index ] == qfalse ) {
 		// perform initial swapchain image layout transition
@@ -8442,6 +8567,7 @@ static void vk_resize_geometry_buffer( void )
 	vk_end_render_pass();
 
 	VK_CHECK( qvkEndCommandBuffer( vk.cmd->command_buffer ) );
+	vk.frame_recording = qfalse;
 
 	qvkResetCommandBuffer( vk.cmd->command_buffer, 0 );
 
@@ -8533,6 +8659,7 @@ void vk_end_frame( void )
 	vk_end_render_pass();
 
 	VK_CHECK( qvkEndCommandBuffer( vk.cmd->command_buffer ) );
+	vk.frame_recording = qfalse;
 
 #ifndef USE_UPLOAD_QUEUE
 	if ( !ri.CL_IsMinimized() ) {
@@ -8607,6 +8734,8 @@ void vk_end_frame( void )
 	}
 
 	VK_CHECK( qvkQueueSubmit( vk.queue, 1, &submit_info, vk.cmd->rendering_finished_fence ) );
+	vk.frame_serial++;
+	vk.cmd->submit_serial = vk.frame_serial;
 #ifndef USE_UPLOAD_QUEUE
 	if ( uploadSubmitted ) {
 		vk.upload_semaphore_pending = qfalse;

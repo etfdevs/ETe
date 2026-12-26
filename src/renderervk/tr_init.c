@@ -1672,6 +1672,8 @@ static void VkInfo_f( void )
 	ri.Printf(PRINT_ALL, "max_draw_calls: %i\n", vk.stats.draw_calls_max );
 	ri.Printf(PRINT_ALL, "upload_batches: %i, upload_bytes: %iKb, upload_waits: %i\n",
 		vk.stats.upload_batches, (int)((vk.stats.upload_bytes + 1023) / 1024), vk.stats.upload_waits );
+	ri.Printf(PRINT_ALL, "deferred_frees: %i, pending: %i, pending_max: %i\n",
+		vk.stats.deferred_frees, vk.numPendingFree, vk.stats.pending_free_max );
 
 	ri.Printf(PRINT_ALL, "pipeline handles: %i\n", vk.pipeline_create_count );
 	ri.Printf(PRINT_ALL, "pipeline creation time: %.1f ms\n", vk.pipeline_create_msec );
