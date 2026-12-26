@@ -5229,8 +5229,7 @@ void CL_Shutdown( const char *finalmsg, qboolean quit ) {
 	Cmd_UnregisterModule( MODULE_CLIENT );
 
 #ifdef USE_DISCORD
-	if (cl_discordRichPresence->integer || cls.discordInit)
-		CL_DiscordShutdown();
+	CL_DiscordShutdown();
 #endif
 
 	CL_ShutdownInput();

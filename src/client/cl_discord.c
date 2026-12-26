@@ -1041,12 +1041,15 @@ void CL_DiscordShutdown(void)
 	}
 
 	Discord_Unload();
+	Com_Memset(&s_state, 0, sizeof(s_state));
+	Com_Memset(&s_handlers, 0, sizeof(s_handlers));
 	Com_Memset(&s_presence, 0, sizeof(s_presence));
 	s_havePresence = qfalse;
 	cls.discordUpdateTime = 0;
 	cls.discordCallbackTime = 0;
 	cls.discordInit = qfalse;
 	cls.discordEnabled = qfalse;
+	cls.discordFailed = qfalse;
 }
 
 void CL_DiscordRunCallbacks(void)
