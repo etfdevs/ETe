@@ -4838,6 +4838,7 @@ static void vk_alloc_persistent_pipelines( void )
 						vk.dlight_dir_pipelines_x[i][j][k][l] = vk_find_pipeline_ext( 0, &def, qfalse );
 
 						if ( vk.maxBoundDescriptorSets >= VK_DESC_COUNT ) {
+							// directed lights stay on entity lighting for models
 							def.skin = qtrue;
 							def.md3 = qfalse;
 							def.shader_type = TYPE_SIGNLE_TEXTURE_LIGHTING;
@@ -4845,20 +4846,13 @@ static void vk_alloc_persistent_pipelines( void )
 							vk.dlight_skin_pipelines_x[i][j][k][l] = vk_find_pipeline_ext( 0, &def, qfalse );
 							def.shader_type = TYPE_SIGNLE_TEXTURE_LIGHTING_LINEAR;
 							vk.dlight1_skin_pipelines_x[i][j][k][l] = vk_find_pipeline_ext( 0, &def, qfalse );
-							def.shader_type = TYPE_SIGNLE_TEXTURE_LIGHTING_DIRECTED;
-							def.state_bits = GLS_SRCBLEND_DST_COLOR | GLS_DSTBLEND_ONE | GLS_DEPTHFUNC_EQUAL;
-							vk.dlight_dir_skin_pipelines_x[i][j][k][l] = vk_find_pipeline_ext( 0, &def, qfalse );
 
 							def.skin = qfalse;
 							def.md3 = qtrue;
 							def.shader_type = TYPE_SIGNLE_TEXTURE_LIGHTING;
-							def.state_bits = GLS_SRCBLEND_ONE | GLS_DSTBLEND_ONE | GLS_DEPTHFUNC_EQUAL;
 							vk.dlight_md3_pipelines_x[i][j][k][l] = vk_find_pipeline_ext( 0, &def, qfalse );
 							def.shader_type = TYPE_SIGNLE_TEXTURE_LIGHTING_LINEAR;
 							vk.dlight1_md3_pipelines_x[i][j][k][l] = vk_find_pipeline_ext( 0, &def, qfalse );
-							def.shader_type = TYPE_SIGNLE_TEXTURE_LIGHTING_DIRECTED;
-							def.state_bits = GLS_SRCBLEND_DST_COLOR | GLS_DSTBLEND_ONE | GLS_DEPTHFUNC_EQUAL;
-							vk.dlight_dir_md3_pipelines_x[i][j][k][l] = vk_find_pipeline_ext( 0, &def, qfalse );
 							def.md3 = qfalse;
 						}
 					}

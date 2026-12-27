@@ -2062,9 +2062,8 @@ void VK_LightingPass( void )
 	if ( tess.numSkinDraws > 0 ) {
 		int i;
 
-		if ( tess.light->flags & REF_DIRECTED_DLIGHT )
-			pipeline = vk.dlight_dir_skin_pipelines_x[cull][poly][fog_stage][abs_light];
-		else if ( tess.light->linear )
+		// directed lights use entity lighting for models, not this pass
+		if ( tess.light->linear )
 			pipeline = vk.dlight1_skin_pipelines_x[cull][poly][fog_stage][abs_light];
 		else
 			pipeline = vk.dlight_skin_pipelines_x[cull][poly][fog_stage][abs_light];
@@ -2085,9 +2084,7 @@ void VK_LightingPass( void )
 	if ( tess.numMd3GpuDraws > 0 ) {
 		int i;
 
-		if ( tess.light->flags & REF_DIRECTED_DLIGHT )
-			pipeline = vk.dlight_dir_md3_pipelines_x[cull][poly][fog_stage][abs_light];
-		else if ( tess.light->linear )
+		if ( tess.light->linear )
 			pipeline = vk.dlight1_md3_pipelines_x[cull][poly][fog_stage][abs_light];
 		else
 			pipeline = vk.dlight_md3_pipelines_x[cull][poly][fog_stage][abs_light];

@@ -185,11 +185,7 @@ void main() {
 #ifdef USE_LIGHTING
 	frag_tex_coord = uv;
 	N = normal;
-	if ( lightColor.w == 0.0 ) {
-		L = vec4( normalize( lightPos.xyz ), 0.0 );
-	} else {
-		L = lightPos - vec4( pos, 1.0 );
-	}
+	L = lightPos - vec4( pos, 1.0 );
 	V = eyePos - vec4( pos, 1.0 );
 #else
 	vec4 color;

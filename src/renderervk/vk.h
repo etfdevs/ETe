@@ -761,10 +761,8 @@ typedef struct {
 	uint32_t dlight_dir_pipelines_x[3][2][2][2];
 	uint32_t dlight_skin_pipelines_x[3][2][2][2];
 	uint32_t dlight1_skin_pipelines_x[3][2][2][2];
-	uint32_t dlight_dir_skin_pipelines_x[3][2][2][2];
 	uint32_t dlight_md3_pipelines_x[3][2][2][2];
 	uint32_t dlight1_md3_pipelines_x[3][2][2][2];
-	uint32_t dlight_dir_md3_pipelines_x[3][2][2][2];
 #endif
 
 	// debug visualization pipelines
